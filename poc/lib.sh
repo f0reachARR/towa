@@ -174,8 +174,13 @@ fc_boot() { local n=$1 tid=$2 mem=${3:-1024} r; r=$(fc_root "$n")
 # address as a Firecracker guest; tw-<n> SNATs it exactly as for Firecracker.
 RUNSC_ROOT=$RUN/runsc
 runsc_() { sudo "$BIN/runsc" --root "$RUNSC_ROOT" --debug-log "$RUN/runsc-%COMMAND%.log" "$@" </dev/null >/dev/null 2>&1; }
+# runsc takes the address off eth0 into its own netstack, so put it back
+# before every run and restore.
+gv_net_reset() { local g=tw-$1-g
+  sudo ip netns exec "$g" bash -c "ip addr flush dev eth0; ip addr add $GUEST_IP/24 dev eth0; ip link set eth0 up; ip route replace default via $GUEST_GW"
+}
 netns_gvisor() { local n=$1 ns=tw-$1 g=tw-$1-g a=gv${1}a
-  ip netns list | grep -qw "$g" && return 0
+  if ip netns list | grep -q "^$g\b"; then gv_net_reset "$n"; return 0; fi
   sudo ip netns add "$g"
   sudo ip netns exec "$ns" ip link add "$a" type veth peer name eth0 netns "$g"
   sudo ip netns exec "$ns" ip addr add "$GUEST_GW/24" dev "$a"

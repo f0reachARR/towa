@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Item 3: runsc checkpoint/restore with the rootfs on a host-mounted thin volume.
-# Usage: 13-gvisor.sh <n> <overlay2: root:self|none> <gap seconds>
+# Usage: 13-gvisor.sh <n> <overlay2: root:self|none> <gap seconds> [same|snap]
+# "snap" restores on the thin snapshot taken at checkpoint time (fork-like).
 source "$(dirname "$0")/env.sh"; source "$(dirname "$0")/lib.sh"
-n=${1:-20}; ov=${2:-root:self}; gap=${3:-5}; cid=gv$n
+n=${1:-20}; ov=${2:-root:self}; gap=${3:-5}; from=${4:-same}; cid=gv$n
 now() { date +%s.%N; }
 RF=(--overlay2="$ov")
 pool_up; host_net_up
@@ -29,6 +30,14 @@ echo "checkpoint_s: $(echo "$t2-$t1"|bc) image_size: $(sudo du -sh "$P" | cut -f
 sudo ls -la "$P" | sed 's/^/image_entry: /'
 runsc_ delete -force "$cid" >/dev/null 2>&1 || true
 sleep "$gap"
+if [ "$from" = snap ]; then
+  gv_umount "$n"; thin_activate "$disk_snap"; sudo mount "$(thin_dev "$disk_snap")" "$B/rootfs"
+  echo "restoring_on: thin $disk_snap"
+  # The snapshot carries the running sandbox's overlay filestore; runsc refuses
+  # to create it again. Its contents are in the checkpoint's pages, so drop it.
+  [ "${DROP_FILESTORE:-1}" = 1 ] && sudo rm -f "$B/rootfs"/.gvisor.filestore.* && echo "dropped_filestore"
+fi
+gv_net_reset "$n"
 t3=$(now); runsc_ "${RF[@]}" restore --detach --bundle "$B" --image-path "$P" "$cid"; t4=$(now)
 wait_ssh "$n" || echo "SSH_FAILED_AFTER_RESTORE"
 echo "restore_s: $(echo "$t4-$t3"|bc)"
