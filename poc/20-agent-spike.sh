@@ -22,11 +22,11 @@ if [ ! -f "$S/ubuntu.ext4" ]; then
   truncate -s 2G "$S/ubuntu.ext4"; sudo mkfs.ext4 -q -F -d "$S/u" "$S/ubuntu.ext4"
   sudo chown "$(id -u)" "$S/ubuntu.ext4"; sudo rm -rf "$S/u" "$S/ubuntu.tar"
 fi
-cp --sparse=always "$S/ubuntu.ext4" "$S/disk.ext4"
+sudo rm -f "$S/disk.ext4"; cp --sparse=always "$S/ubuntu.ext4" "$S/disk.ext4"
 
 R=$J/firecracker/$ID/root
 start_jail() { # start_jail <label>: an empty Firecracker in a fresh jail, console to a log
-  sudo pkill -9 -f "firecracker --id $ID " || true; sleep 0.2
+  sudo pkill -9 -f "^/firecracker --id $ID " || true; sleep 0.2
   sudo rm -rf "$J/firecracker/$ID"; sudo mkdir -p "$J"
   ip netns list | grep -qw "$NS" || sudo ip netns add "$NS"
   sudo setsid "$BIN/jailer" --id "$ID" --exec-file "$BIN/firecracker" --uid $U --gid $U \
@@ -68,7 +68,7 @@ agent info
 echo "-- /etc/os-release:"; agent "exec cat /etc/os-release" | sed -n 1,3p
 echo "-- tools in the Image:"; agent "sh for t in ip sshd systemctl getcap; do command -v \$t >/dev/null && echo \$t:yes || echo \$t:no; done"
 echo "-- network devices:"; agent "exec ls /sys/class/net"
-echo "-- rng and vmgenid:"; agent "sh cat /sys/class/misc/hw_random/rng_current 2>&1; ls /sys/bus/acpi/devices 2>/dev/null | grep -ci vmgenid || echo 'vmgenid: not listed under acpi'"
+echo "-- rng and vmgenid:"; agent "sh echo rng=\$(cat /sys/class/misc/hw_random/rng_current); echo vmgenid_driver_bound=\$(ls /sys/bus/acpi/drivers/vmgenid 2>/dev/null | grep -c :)"
 sleeper=$(agent "sh sleep 100000 >/dev/null 2>&1 & echo \$!" | sed -n 2p)
 echo "background sleep pid: $sleeper"
 boot_id=$(agent info | sed -n 's/^boot_id=//p')
@@ -77,7 +77,7 @@ echo "== snapshot, then restore into a fresh jail"
 api PATCH /vm '{"state":"Paused"}'
 api PUT /snapshot/create '{"snapshot_type":"Full","snapshot_path":"/vm.snap","mem_file_path":"/vm.mem"}'
 sudo rm -rf "$S/snap"; sudo mkdir -p "$S/snap"; sudo ln "$R/vm.snap" "$R/vm.mem" "$S/snap/"
-sudo pkill -9 -f "firecracker --id $ID " || true; sleep 2
+sudo pkill -9 -f "^/firecracker --id $ID " || true; sleep 2
 start_jail restore
 link_in_jail "$S/snap/vm.snap" vm.snap; link_in_jail "$S/snap/vm.mem" vm.mem
 link_in_jail "$S/disk.ext4" disk.ext4; link_in_jail "$S/disk.ext4" disk-restored.ext4
@@ -92,4 +92,4 @@ agent info
 [ "$(agent info | sed -n 's/^boot_id=//p')" = "$boot_id" ] && echo "SAME_BOOT" || echo "DIFFERENT_BOOT"
 agent "sh kill -0 $sleeper && echo background_sleep_alive || echo background_sleep_gone"
 agent "exec cat /etc/hostname" >/dev/null && echo "exec_after_restore: ok"
-sudo pkill -9 -f "firecracker --id $ID " || true
+sudo pkill -9 -f "^/firecracker --id $ID " || true

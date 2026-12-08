@@ -200,3 +200,4 @@ PoC は sagit で行う（2026-12-08 に決定）。
 | 7 | 20 台の同時の restore が 6.6 秒で終わる | [07-mass-restore.md](07-mass-restore.md) |
 | 8 | 合格（towa-guest-agent は自己完結にする、commit で固有の状態を消す） | [08-images.md](08-images.md) |
 | 9 | 割り当ての変更は開いている接続にもすぐ効く | [09-kanata-secret-change.md](09-kanata-secret-change.md) |
+| 10 | 合格（initramfs の towa-guest-agent、vsock、restore のあとのつなぎ直し） | [10-initramfs-agent.md](10-initramfs-agent.md) |
