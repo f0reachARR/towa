@@ -1,0 +1,320 @@
+# towa 計画
+
+towa は、エージェント基盤のインフラ部分である。
+人と AI の両方に、隔離されたマシン（Firecracker の microVM や gVisor のサンドボックス）を API で貸し出す。
+Slack や Web からエージェントを呼ぶ仕組み、コーディングエージェントを動かす仕組み、AI がマシンを操作する仕組みは、どれも towa の API の上に作る。
+towa 自身はエージェントの段取り（どのエージェントに何をさせるか）を持たない。
+
+関連する文書は次のとおりである。
+
+- [chloe からの教訓](lessons-from-chloe.md)：この計画の前提になっている、先行プロジェクトの設計上の失敗。
+- [ADR 1：ディスクのモデル](adr/0001-disk-model.md)
+- [ADR 2：egress の身元と kanata の管理](adr/0002-egress-identity.md)
+- [ADR 3：望む状態と操作](adr/0003-state-and-operations.md)
+- [ADR 4：環境構築済みのディスク（Image）](adr/0004-images.md)
+- [ADR 5：誰のために動いているかを egress に反映すること](adr/0005-principal-egress.md)
+
+## 責務の線引き
+
+| towa が持つ | 上位層が持つ |
+| --- | --- |
+| マシンの作成、起動、停止、suspend、復元、フォーク、削除 | どのエージェントに何をさせるかの判断、会話、プロンプト |
+| マシン内の操作（exec、PTY セッション、ファイル、ポート） | SSH の入口、Slack のボット、Web のチャット画面 |
+| egress とシークレットの設定と、その権限（実際の処理は kanata） | 人への質問や承認依頼を、どこにどう出すか |
+| 呼び出し元の認証と権限（人、サービス、AI） | エージェントの作業が終わったかの判定 |
+| イベントの記録と配信（状態の変化、egress の拒否など） | 作業の再試行、ワークフロー |
+| API と、その薄い変換としての MCP | |
+
+API が唯一の正である。
+MCP の変換は towa のリポジトリに置くが、制御プレーンの外の別のプロセスとして作り、API だけを呼ぶ。
+SSH は上位層の一つのアプリとして、同じ API の PTY セッションを使って作る。
+
+人の承認について、towa は通信を途中で止めて待つ仕組みを持たない。
+人の返事は分単位で届くが、HTTP クライアントのタイムアウトは秒単位なので、待つ形は成り立たないためである。
+代わりに、次の流れを作るためのプリミティブを提供する。
+
+1. kanata が通信を拒否し、towa が拒否をイベントとして記録する（kanata の `GET /v1/logs?follow=true&decision=blocked` を読む）。拒否の応答には、kanata の profile の `hint` で「承認を依頼できる」ことを書ける。
+2. 上位層がイベントを受けて、人に承認を求める。
+3. 承認されたら、上位層が towa の API で期限つきの許可を与える。towa はそれを、そのマシンの kanata のクライアントに付ける期限つきの ruleset として配る。
+4. エージェントが再試行する。
+
+これは今の kanata の機能だけで作れる。
+
+## 決めたこと
+
+- **sandstorm は中核に使わない**：理由は次のとおりである。
+  - メモリが足りないと、ノードが自分で使われていないサンドボックスを追い出す（sandstorm の ADR 0009）。これは Lease の意味と両立しない。
+  - アイドルのポリシーが全体で一つで、マシンごとに持てない。
+  - API のトークンが一つで、テナントを表せない。
+  - 独自の DB を持つ制御プレーンなので、上に towa を重ねると、状態の持ち主が二か所になる（[教訓 2](lessons-from-chloe.md#2-状態の持ち主が三か所に割れている)）。
+  - egress が宛先アドレスの nftables で、kanata とは別のモデルである。
+
+  sandstorm を実行環境の一つとして後から足すことも考えない。足すと、配置と追い出しの仕組みが二重になる。
+  一方で、ノードの部分のコードは参考にし、towa-node に取り込んでよい（下の「sandstorm から取り込むもの」）。
+- **towa のライセンスは Apache-2.0**：sandstorm と同じなので、ノードのコードをそのまま取り込める。
+- **実行環境は Firecracker と gVisor**：二つを段階 1 から実装し、二つの実物で interface を確かめる。スナップショットをランタイムのあいだで使い回すことは考えない。AWS Lambda のようなマネージド環境は、今は扱わない（末尾の「今は扱わないこと」）。
+- **ディスクは CoW の層で持つ**：dm-thin などのドライバーをノードに入れてよい（[ADR 1](adr/0001-disk-model.md)）。
+- **egress とシークレットは kanata に任せ、設定は towa が正を持って配る**：マシンのアドレスはノードどうしで重なりうるので、kanata はノードごとに置き、towa が各ノードの kanata の設定を調停する（[ADR 2](adr/0002-egress-identity.md)）。
+- **スナップショットからの復元は目標に含める**：実行中のマシンを suspend にし、プロセスと egress の身元を保ったまま戻す。
+- **環境構築済みのディスクを Image として使い回す**：OCI イメージからの取り込み、`docker export` の tar からの取り込み、stopped のマシンからの commit で作る。ビルドの書式は Dockerfile で、ビルド用のマシンの中の Docker でビルドし、`docker export` で取り込む。ビルダーは API だけを呼ぶ別の部品にする（[ADR 4](adr/0004-images.md)）。
+- **マシンは egress の Principal（誰のために動くか）を持つ**：Principal の資格情報（Credential）をマシンに明示的に結びつけ、towa が kanata のクライアントの設定に組み立てる。方針に固定の層は作らない（[ADR 5](adr/0005-principal-egress.md)）。
+
+## 構成
+
+```text
+ 上位層（別リポジトリ）: SSH の入口、Slack ボット、Web、エージェントのオーケストレーション
+        │ HTTPS（スコープつきトークン）            │ 端末、exec の出力、ポート
+        ▼                                          │ （短い期限のトークン）
+ ┌─────────────────────── towa ───────────────────┼──────────────┐
+ │ towa-api（制御プレーン）                        │              │
+ │   認証と権限、望む状態、操作、Lease、           │              │
+ │   イベント、kanata の設定の正、DB               │              │
+ │      │ mTLS（ノードのプロトコル）               │              │
+ │ towa-mcp（API の MCP 変換。API だけを呼ぶ）     │              │
+ │ towa-build（Image のビルダー。API だけを呼ぶ）  │              │
+ │ towa-broker（kanata の secret source。段階 2）  │              │
+ └──────┼─────────────────────────────────────────┼──────────────┘
+        ▼                                          ▼
+ ノード
+   towa-node: 制御（VMM、ネットワーク、CoW のディスク、引き取り）
+              データプレーンの入口（端末、exec のストリーム、ポートの転送）
+   kanata: ノードに一つ。設定は towa-api が配る
+   マシン: Firecracker VM か gVisor のサンドボックス（中に towa-guest-agent）
+```
+
+towa を構成する部品は次のとおりである。
+
+- **towa-api**：制御プレーン。望む状態と操作を DB に持ち、ノードの報告と突き合わせる制御ループを回す（[ADR 3](adr/0003-state-and-operations.md)）。アイドルでの suspend などの期限も DB に持ち、プロセスのタイマーには頼らない。kanata の設定の正もここに持つ。
+- **towa-node**：ノードのデーモン。VMM の API ソケットを直接握り、マシンごとの状態機械を Rust で持つ（起動をシェルスクリプトに任せない）。Firecracker と gVisor を同じデーモンが扱い、どちらを使うかはマシンのランタイムクラスで決める。towa-node の側から登録、ハートビート、容量の報告を送る。VM は towa-node の子にせず、再起動のあとは引き取る。
+- **データプレーンの入口**：towa-node の中の、端末、exec のストリーム、ポートの転送の入口。上位層は towa-api が発行した短い期限のトークンで、ここに直接つなぐ。こうすると、towa-api を再起動しても端末は切れない。
+- **towa-guest-agent**：マシンの中で、exec、PTY セッション、ファイル、時刻合わせ、プレースホルダーの読み込み（kanata の `proxy.internal` から）を担う。PTY セッションの実体（PTY と出力のバッファ）はここが持ち、出力の位置を指定して再開できるようにする。Image に焼き込まず、読み込み専用の別のドライブで起動のたびに渡す。プレースホルダーは tmpfs にだけ書き、kanata の CA は起動のたびに信頼ストアに入れる（[ADR 4](adr/0004-images.md)）。
+- **towa-build**：ビルド用のマシン（Firecracker、Docker 入り）を作り、その中で Dockerfile を `docker build` して `docker export` し、tar を API で取り込んで Image にする。Docker のキャッシュは Project ごとの Volume に置く。
+- **towa-broker**：kanata の `grpc` の secret source。問い合わせのたびに、クライアント（マシン）に Credential が結びついているかを確かめて値を返す（段階 2）。
+
+ノードとのプロトコルとゲストとのプロトコルは、どちらも自己記述の形式（protobuf など）で別のクレートに定義し、接続の最初に版と capability を交換する。
+誤りには種類を持たせる（「すでに動いている」「容量がない」「イメージがない」を区別する）。
+スナップショットから戻したマシンは古い towa-guest-agent を抱え続けるので、版のずれは普通の状態として扱う。
+towa-guest-agent はテナントが置き換えられる場所で動くので、ゲストが報告する版や状態をセキュリティの判断に使わない。
+
+差し替えの境界は、towa-api の中のトレイトではなく、ノードのプロトコルに置く。
+今の実装はノードを持つ形だけなので、towa-api の中に実装が一つしかないトレイトを作ると、その実装の形に固まってしまう。
+ランタイムの違いは towa-node の中に閉じ込め、Firecracker と gVisor の両方に同じ適合テストを通す。
+
+## sandstorm から取り込むもの
+
+sandstorm の `crates/sandstorm-core` のうち、ノードの部分（`src/node/` など）を towa-node の出発点にする。
+制御プレーン（`src/master/`、`src/state.rs`）と、ノードが自分で状態を変える仕組みは取り込まない。
+towa の決定と合わない部分は、取り込むときに書き換える。
+
+| sandstorm の部分 | 扱い | 理由 |
+| --- | --- | --- |
+| `node/firecracker.rs` | 取り込んで書き換える | VMM の API の扱いと、スナップショットを再開せずに読み込んでドライブを指し直す手順を使える。jailer は使っていないので足す（[教訓 16](lessons-from-chloe.md#16-ホストの隔離に後回しの穴がある)）。ディスクは reflink した raw のファイルなので、dm-thin（[ADR 1](adr/0001-disk-model.md)）に替える |
+| `node/backend.rs`、`node/bundle.rs` | 取り込んで書き換える | runsc の OCI の spec を node 側で作り、Template に安全に関わる部分を持たせない設計を使う。Volume とディスクを dm-thin に替える |
+| `node/runtime.rs` の checkpoint と restore | 一部を取り込む | runsc の checkpoint と restore の手順と測定。tier の段階（hot、frozen など）は持ち込まない |
+| `node/net.rs` | 取り込んで書き換える | netns ごとの隔離と固定のゲストのアドレス。kanata の横取りを妨げる INPUT の規則と、宛先アドレスでの egress の規則は外す（[ADR 2](adr/0002-egress-identity.md)） |
+| `node/images.rs` | 取り込む | Docker なしでレジストリから取り込み、ext4 を作る。`docker export` の tar の取り込みにも使う（[ADR 4](adr/0004-images.md)） |
+| `node/host.rs`、`node/runtime.rs` の指紋 | 取り込む | ホストの能力の調べ方と、復元できるノードを絞る指紋 |
+| `identity.rs` の master と node のあいだの mTLS | 参考にする | towa-api と towa-node のあいだの認証に近い |
+| `node/tags.rs`、`node/wake.rs` | 段階 3 と 4 で参考にする | スナップショットをノードのあいだで運ぶこと、外からの接続でマシンを起こすこと |
+| `node/mod.rs` の追い出し（`evict_one`）、tier の自動の遷移 | 取り込まない | ノードが自分でマシンを追い出す仕組みは、Lease と両立しない |
+| `node/reclaim.rs` | 段階 1 のあとで検討する | 動いているマシンの使われていないページを、メモリの圧力を見ながら回収する。マシンの状態は変えないので Lease とは衝突しないが、Firecracker で効くかは確かめていない |
+| `master/`、`state.rs`、E2B 互換の API | 取り込まない | 状態の持ち主が二か所になる |
+| ゲストのエージェント（Python） | 取り込まない | towa-guest-agent は版と capability を交換するプロトコルを持つ別物にする |
+
+取り込むときは、ファイルごとに元のコミット（取り込みの最初は `f9b5a4f`、2026-12-04）を記録し、変更したことを書き添える。
+sandstorm の `NOTICE` の内容は towa の `NOTICE` に引き継ぐ。
+取り込んだあとは towa のコードとして持ち、sandstorm の upstream の変更には追従しない。
+
+## 中核の概念
+
+| 概念 | 意味 |
+| --- | --- |
+| Principal | 呼び出し元。人、サービス、AI エージェントを区別せず、スコープつきのトークンで表す。外部の IdP（GitHub、Slack、OIDC）との対応づけは Principal の属性であり、所有の単位ではない |
+| Token | Principal が持つ資格情報。Project、マシン、操作、期限で範囲を狭めて発行できる。誰の代わりに動くか（委任の元）を持ち、監査に残す |
+| Project | 所有、権限、割り当て量の単位。マシン、Image、Template、Volume、Checkpoint、Credential、egress の資源は Project に属する（個人の Credential は Principal に属する） |
+| Image | 変更しないディスクの内容。CoW の元になる。OCI イメージからの取り込み、マシンからの commit、ビルドで作る。親と出どころを記録し、タグは付け替えられる別名にする |
+| Template | Image（または Checkpoint）、ランタイムクラス、既定の大きさ |
+| Machine | 一台のマシン。望む状態と世代を持つ。egress の身元（kanata に見せるアドレス）と egress の Principal を削除まで保持する |
+| Credential | Principal か Project が持つ資格情報への参照。値は secret source にあり、使える ruleset の slot を登録のときに決める。マシンに明示的に結びつける |
+| Volume | CoW のディスク。一度に一台のマシンにだけつなぐ |
+| Checkpoint | 利用者に見える不変のスナップショット。フォークとマシンの作成の元になる。子が参照しているあいだは消せない |
+| Operation | Checkpoint の作成、フォークなどの長い操作。冪等キーと取り消しを持つ |
+| Session | マシン内の PTY セッション。複数のクライアントが接続でき、切断してもセッションは残る |
+| Lease | 「このマシンを使っている」という宣言。期限つき。接続中のセッションと実行中の exec は暗黙の Lease として数える |
+| Event | 状態の変化、操作の完了、egress の拒否など。連番つきで DB に書き、カーソルで読み直せる。SSE か Webhook で配信する。監査ログはこの写しにする |
+
+資源はすべて不透明な ID を主キーにし、人が読む名前は別名として扱う。
+振る舞いを決める設定（既定の大きさ、アイドルのポリシー、割り当て量など）もすべて API の資源にし、値には出どころ（既定、継承、明示）を添えて返す。
+ファイルに置く設定は、起動に要るもの（待ち受け、DB、鍵）だけにする。
+
+マシンの寿命は次のとおりである。
+
+```text
+creating ─> running ─> suspended ─> running（復元）
+               │  │        │
+               │  └─> stopped（ディスクだけ残る）
+               └───────────┴─> deleted
+```
+
+どの遷移も API で明示的に要求できる。
+自動の遷移（Lease がすべて切れたあとのアイドルでの suspend、期限切れでの削除）はポリシーとして設定し、遷移のたびにイベントを出す。
+Lease が止めるのは自動の遷移だけで、明示の遷移は権限があれば行える。
+
+### 権限
+
+kanata の管理 API には呼び出し元ごとの権限がないので、towa の権限モデルが egress についても唯一の認可の層になる（[ADR 2](adr/0002-egress-identity.md)）。
+
+- マシンを操作するスコープと、egress の資源を書くスコープを分ける。egress の中でも、ruleset を書く権限と、シークレットを profile に割り当てる権限を分ける。
+- シークレットが届く宛先が増える変更（kanata の `reach_growth` が空でないもの）には、確認を求める。
+- egress の Principal の Credential を持つマシンは、その Principal と委任を受けたトークンだけが操作できる。ほかの Principal に使わせるには明示的に共有する（[ADR 5](adr/0005-principal-egress.md)）。
+- マシンの中の AI が towa の API を呼ぶ場合は、towa のトークンを kanata のシークレットにしてプレースホルダーで渡す。本物のトークンはゲストに入らない。
+
+### 割り当て量
+
+AI の呼び出し元が Lease を更新し続けたりマシンを作り続けたりすると、費用が際限なく増える。
+Project ごとに、マシンの数、メモリ、ディスク（Image を含む）、Checkpoint と suspend のイメージの容量、Lease の最長期間に上限を設ける。
+
+## ランタイムの能力
+
+ランタイムは、必須の操作と、能力（capability）として申告する任意の操作を持つ。
+API は能力を見て、使えない操作を明示的に拒否する（黙って別の動作に置き換えない）。
+ネットワークの方針とシークレットは、ランタイムの能力に含めない（ランタイムはネットワークの身元を用意するだけで、方針は kanata が持つ）。
+
+| 操作、能力 | Firecracker | gVisor |
+| --- | --- | --- |
+| 作成、削除、状態の取得（必須） | ○ | ○ |
+| exec（必須） | ○ | ○ |
+| PTY セッション | ○ | ○ |
+| suspend と復元 | ○ | ○（`runsc checkpoint` と `restore`） |
+| フォーク | ○ | ○ |
+| Volume | ○（ブロックデバイス） | ○（ホストでマウントしたディレクトリ） |
+| 外から届くポート | ○ | ○ |
+| VM の中の Docker | ○ | △ |
+| egress の身元 | 送信元アドレス（マシンごと） | 送信元アドレス（マシンごと） |
+
+## スナップショットの設計
+
+chloe の PoC（段階 7）で、Firecracker の Full スナップショットから戻せること、プロセスが同じ PID で動き続けることは確認済みである。
+ディスクの扱いは [ADR 1](adr/0001-disk-model.md)、egress の身元の扱いは [ADR 2](adr/0002-egress-identity.md) で決める。
+そのほかは、sandstorm の Firecracker 実装（ADR 0011）を参考に次のようにする。
+
+- netns ごとにゲストのアドレスと tap の MAC を固定し、ノード側のアドレスとの対応は NAT で取る。そうすれば、スナップショットをどの netns に戻してもネットワークの設定が正しい。
+- 復元では、`snapshot/load` を再開せずに読み込み、ドライブを指し直してから再開する（sandstorm と同じ手順。towa では jailer の chroot の中のパスと、復元先の thin のボリュームに合わせるために要る）。
+- 復元の直後に、towa-guest-agent でゲストの時刻を合わせる。
+- 差分のスナップショットを使い、メモリと同じ大きさのファイルがマシンごとに積み上がるのを抑える。
+- スナップショットは一時的な名前で書き、書き終えてから名前を変える。
+
+### 互換と配置
+
+sandstorm は、ランタイムの版の差や CPU の機能の差で実際に復元に失敗し、ホストのカーネル、CPU、エンジンの版から指紋を計算して配置に使うようになった（sandstorm の ADR 0006）。
+gVisor のファイルシステムのスナップショットも、作った runsc と同じバイナリでしか戻せない。
+
+- suspend のイメージと Checkpoint に、ランタイムクラス、ランタイムの版、カーネル、CPU の機能から計算した指紋を記録し、戻せるノードを指紋で絞る。
+- 復元には方針を持たせる。「必ず戻す（戻せなければ失敗にする）」と「コールドブートを許す」のどちらかで、コールドブートになったときはイベントを出す。黙ってコールドブートすると、保つと約束したプロセスを失うためである。
+- ノードの VMM や runsc を上げるときは、古い版を並べて残すか、上げる前に suspended のマシンを戻して止めるかの手順を決める（未決事項）。
+- 最初の版では、suspend のイメージはノードを越えない。ノードを越えるのは Checkpoint だけにする。
+
+### 容量
+
+towa は sandstorm のような自動の追い出しを持たないので、ノードが running のマシンで埋まると、そこで眠っているマシンを戻せなくなる。
+
+- 復元の受け付けを制御し、一度に戻す数を絞る（sandstorm は絞らずにノードを長時間メモリ不足にした。ADR 0009）。
+- suspended のマシンを戻すためのメモリをどう確保するか（予約するか、戻すときに別のノードを選べるようにするか）は未決事項とする。
+- dm-thin の pool の空きを監視し、閾値を下回ったら新しい作成と suspend を断る（[ADR 1](adr/0001-disk-model.md)）。
+
+## 段階
+
+### 段階 0：前提の確認（PoC）
+
+設計の前提を崩しうる点を、使い捨てのスクリプトで一台のホストで確かめる。手順と合格の基準は [PoC の手順書](design/poc/README.md) に定める。
+
+1. Firecracker：thin のボリュームを使った suspend と restore。jailer と cgroup の上限の中で、ドライブを指し直してから再開できること。プロセス、時刻、外への通信が戻ること。
+2. Firecracker：差分のスナップショットが、読み込んだあとに書いたページだけを含むこと。
+3. gVisor：rootfs と overlay の上の層を thin のボリュームに置いたまま、checkpoint と restore でファイルの内容とプロセスが保たれること。
+4. Firecracker と gVisor を同じノードで同時に動かせること。
+5. フォークを同時にいくつか行えること。Volume をつないだ状態での suspend とフォーク。
+6. kanata：起動したあとに増えた tap や veth からの通信が横取りされ、遮断されること。suspend と restore のあとも同じクライアントとして扱われ、TLS が通ること。クライアントを作り直したあと、`POST /v1/placeholders` で値を引き継げること。
+7. 同時にたくさん restore したときのノードの振る舞い。
+8. Image：同じ ext4 の Image から Firecracker と gVisor の両方を起動できること。子が残っているあいだに親の thin のボリュームを消せること。commit を数十段重ねても読み書きが遅くならないこと。commit した Image から作ったマシンが、元のマシンのプレースホルダーと machine-id を持たないこと。
+9. kanata：動いているクライアントの `secrets` を変えたとき、プレースホルダーと接続がどうなるか。
+
+結果は `docs/design/poc/` に記録し、ADR 1、2、4、5 を確定する。
+
+### 段階 1：一台のノードでエージェントを動かす
+
+一台のノードで、エージェントを実際に動かせるところまでを作る。
+次の小さな段階に分け、それぞれの完了条件を満たしてから次に進む。
+egress の段階（1e）を suspend の段階（1f）より前に置くのは、suspend の完了条件に egress の身元が含まれるためである。
+
+#### 1a：towa-node と Firecracker
+
+- ノードのプロトコルと、それを直接呼ぶテスト用のクライアント（towa-api はまだ作らない）。
+- sandstorm のノードの部分を取り込み、dm-thin と towa のプロトコルに合わせて書き換える。
+- OCI イメージから Image を取り込み、dm-thin の上に置く。
+- マシンの作成、exec、停止、削除。towa-guest-agent の exec。
+- 完了条件：Firecracker を jailer と cgroup の上限つきで動かすこと。ネットワークの遮断を起動のたびに検証すること。必須の操作の適合テストとプロトコルの契約テストを CI で回すこと。
+
+#### 1b：gVisor
+
+- 同じ towa-node で gVisor を扱う。
+- 完了条件：1a の適合テストが gVisor でも通ること。二つのランタイムのマシンを同じノードで同時に動かせること。
+
+#### 1c：towa-api の骨格
+
+- Principal とトークン（委任と範囲の絞り込みを含む）、Project、Template、Machine の望む状態、冪等キーつきの Operation、制御ループ、Event（SSE とカーソル）、最小の CLI。
+- 完了条件：towa-node と towa-api をそれぞれ再起動してもマシンが止まらず、状態が望む状態に収束すること。同じ冪等キーで操作を送り直しても、二重に実行されないこと。
+
+#### 1d：マシンの中の操作
+
+- PTY セッション（出力の位置を指定した再開）、ファイル、データプレーンの入口と短い期限のトークン、Lease。
+- 完了条件：towa-api を再起動しても端末が切れないこと。切断したあと、続きの出力から再開できること。
+
+#### 1e：egress
+
+- ノードごとの kanata、設定の配布と調停、マシンに固定した身元、egress の権限と `reach_growth` の確認、拒否のイベント。
+- egress の Principal と、secret source を参照する Credential の結びつけ（broker は段階 2）。
+- 完了条件：許していない宛先が遮断され、拒否がイベントとして読めること。プレースホルダーが本物の値に置き換わり、本物の値がゲストに入らないこと。Credential を取り消すと、次の調停で置き換えが止まること。
+
+#### 1f：suspend と復元
+
+- 同じノードでの suspend と復元（二つのランタイム）、Firecracker の差分のスナップショット、時刻合わせ、指紋と復元の方針、復元の受け付けの制御、Lease を見たアイドルでの自動の suspend。
+- 完了条件：suspend と復元をまたいで、tmux と開発用サーバーのプロセスが残り、同じプレースホルダーで外への通信が続くこと。suspended のあいだに towa-node を再起動しても復元できること。
+
+#### 1g：Image の commit
+
+- stopped のマシンからの commit、Image からの Template、タグ、commit で持ち込まないものの扱い。
+- 完了条件：commit した Image から作ったマシンが、新しい machine-id と egress の身元で起動し、元のマシンのプレースホルダーを持たないこと。
+
+### 段階 2：上位層とつなぐ
+
+- 上位層の最初のアプリとして、SSH の入口を別リポジトリで作る。
+- towa-mcp（AI がマシンを操作するための MCP 変換）。
+- Webhook によるイベントの配信。
+- 拒否、イベント、期限つきの許可、再試行による承認の流れ。
+- towa-broker（Credential を使うときに確かめる secret source、利用者ごとの OAuth のトークン）。
+- assertion を受けたサービスが、マシンの egress の Principal を引ける API。
+
+### 段階 3：資源を広げる
+
+- フォークと Checkpoint。Checkpoint を元にした Template。
+- towa-build（Dockerfile のビルドと `docker export` での取り込み）。
+- 後からつなぐ Volume。
+
+### 段階 4：複数ノード
+
+- 配置（指紋、容量、隔離の強さと同居させる相手の制約）。
+- Checkpoint をノードのあいだで運ぶこと。Image を OCI のアーティファクトとしてレジストリに書き出すこと。
+
+## 未決事項
+
+- Docker から作った Image の `Cmd` と `Entrypoint` を、起動のときに実行する選択肢を設けるか。
+- 使われなくなった Image を消す期限やポリシー。
+- dm-thin を LVM thin pool で扱うか、`dmsetup` で直接扱うか。
+- suspend のイメージのメモリのファイルを暗号化するか。
+- ノードの VMM や runsc を上げるときの、suspended のマシンの扱い。
+- suspended のマシンを戻すためのメモリの確保の方法。
+- 上位層のリポジトリの切り方（SSH の入口、Slack、Web を一つにするか分けるか）。
+
+## 今は扱わないこと
+
+- **Lambda のようなマネージド環境**：現時点では、実行中の状態のスナップショット、PTY セッション、実行環境ごとの送信元アドレスが得られない（VPC の外向き通信は、サブネットとセキュリティグループの組み合わせごとに共有される Hyperplane ENI を通る）。制限が緩んだら改めて検討する。ノードのプロトコルを境界にしているので、そのときは「ノードを持たない実装」をプロトコルの相手として足すことになる。
