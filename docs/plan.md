@@ -257,11 +257,12 @@ egress の段階（1e）を suspend の段階（1f）より前に置くのは、
 - sandstorm のノードの部分を取り込み、dm-thin と towa のプロトコルに合わせて書き換える。
 - OCI イメージから Image を取り込み、dm-thin の上に置く。
 - マシンの作成、exec、停止、削除。towa-guest-agent の exec。
+- ゲストのカーネル（chloe の設定から）のビルドと、towa-guest-agent を入れた initramfs。towa-node との vsock の通信路。
 - 完了条件：Firecracker を jailer と cgroup の上限つきで動かすこと。ネットワークの遮断を起動のたびに検証すること。必須の操作の適合テストとプロトコルの契約テストを CI で回すこと。
 
 #### 1b：gVisor
 
-- 同じ towa-node で gVisor を扱う。
+- 同じ towa-node で gVisor を扱う（`overlay2=none`、版ごとの bind mount の towa-guest-agent、Unix ソケットの通信路）。`overlay2=none` と既定の設定の速さを比べる。
 - 完了条件：1a の適合テストが gVisor でも通ること。二つのランタイムのマシンを同じノードで同時に動かせること。
 
 #### 1c：towa-api の骨格
@@ -276,7 +277,7 @@ egress の段階（1e）を suspend の段階（1f）より前に置くのは、
 
 #### 1e：egress
 
-- ノードごとの kanata、設定の配布と調停、マシンに固定した身元、egress の権限と `reach_growth` の確認、拒否のイベント。
+- ノードごとの kanata、設定の全体の配布と調停（towa-node がローカルのソケットで `PUT /v1/config`）、マシンに固定した身元、egress の権限と `reach_growth` の確認、拒否のイベント（ログのファイルを追う）、kanata からノードへの接続を落とす規則、期限つきの許可を towa-node が外すこと。
 - egress の Principal と、secret source を参照する Credential の結びつけ（broker は段階 2）。
 - 完了条件：許していない宛先が遮断され、拒否がイベントとして読めること。プレースホルダーが本物の値に置き換わり、本物の値がゲストに入らないこと。Credential を取り消すと、次の調停で置き換えが止まること。
 
