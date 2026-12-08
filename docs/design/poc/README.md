@@ -197,4 +197,5 @@ PoC は sagit で行う（2026-12-08 に決定）。
 | 4 | 合格 | [04-coexist.md](04-coexist.md) |
 | 5 | 合格（dm-thin の pool の操作を直列にする必要がある） | [05-fork-volume.md](05-fork-volume.md) |
 | 6 | 合格 | [06-kanata.md](06-kanata.md) |
-| 7〜9 | 未実施 | |
+| 7、8 | 未実施 | |
+| 9 | 割り当ての変更は開いている接続にもすぐ効く | [09-kanata-secret-change.md](09-kanata-secret-change.md) |
