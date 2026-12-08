@@ -20,20 +20,25 @@ pool_up() {
   sudo dmsetup create "$THIN_POOL" --table "0 $sectors thin-pool $m $d 128 32768 1 skip_block_zeroing"
 }
 
-thin_next_id() { local f=$POOL_DIR/next_id; local n; n=$(cat "$f" 2>/dev/null || echo 1); echo $((n + 1)) > "$f"; echo "$n"; }
+# Pool metadata operations are serialised with a lock: concurrent create_snap
+# with a racing id counter once sent a malformed message, the metadata commit
+# failed and the whole pool switched to read-only with needs_check (item 5).
+pool_lock() { exec {POOL_LOCK_FD}>>"$POOL_DIR/lock"; flock "$POOL_LOCK_FD"; }
+pool_unlock() { flock -u "$POOL_LOCK_FD"; exec {POOL_LOCK_FD}>&-; }
+thin_next_id() { local f=$POOL_DIR/next_id n; n=$(cat "$f" 2>/dev/null || echo 1); [ -n "$n" ] || { echo "empty id counter" >&2; return 1; }; echo $((n + 1)) > "$f"; echo "$n"; }
 thin_name() { echo "towa-poc-t$1"; }
 thin_dev() { echo "/dev/mapper/$(thin_name "$1")"; }
 
 thin_create() { # -> id of a new empty thin volume (inactive)
-  local id; id=$(thin_next_id)
-  sudo dmsetup message "$POOL_DEV" 0 "create_thin $id"; echo "$id"
+  local id; pool_lock; id=$(thin_next_id)
+  sudo dmsetup message "$POOL_DEV" 0 "create_thin $id"; pool_unlock; echo "$id"
 }
 thin_activate() { local id=$1
   [ -e "$(thin_dev "$id")" ] || sudo dmsetup create "$(thin_name "$id")" --table "0 $THIN_SECTORS thin $POOL_DEV $id"
 }
 thin_deactivate() { local id=$1; [ -e "$(thin_dev "$id")" ] && sudo dmsetup remove "$(thin_name "$id")" || true; }
 thin_snap() { # thin_snap origin_id -> new id. Suspends the origin if active.
-  local o=$1 id; id=$(thin_next_id)
+  local o=$1 id; pool_lock; id=$(thin_next_id)
   if [ -e "$(thin_dev "$o")" ]; then
     sudo dmsetup suspend "$(thin_name "$o")"
     sudo dmsetup message "$POOL_DEV" 0 "create_snap $id $o"
@@ -41,10 +46,17 @@ thin_snap() { # thin_snap origin_id -> new id. Suspends the origin if active.
   else
     sudo dmsetup message "$POOL_DEV" 0 "create_snap $id $o"
   fi
-  echo "$id"
+  pool_unlock; echo "$id"
 }
-thin_delete() { local id=$1; thin_deactivate "$id"; sudo dmsetup message "$POOL_DEV" 0 "delete $id"; }
+thin_delete() { local id=$1; thin_deactivate "$id"; pool_lock; sudo dmsetup message "$POOL_DEV" 0 "delete $id"; pool_unlock; }
 pool_usage() { sudo dmsetup status "$THIN_POOL"; }
+# Tear the pool down completely (PoC data is disposable).
+pool_destroy() {
+  local d; for d in $(sudo dmsetup ls | awk '/^towa-poc-t/ {print $1}'); do sudo dmsetup remove "$d" || true; done
+  sudo dmsetup remove "$THIN_POOL" 2>/dev/null || true
+  for d in $(losetup -j "$POOL_DIR/data" | cut -d: -f1) $(losetup -j "$POOL_DIR/meta" | cut -d: -f1); do sudo losetup -d "$d"; done
+  rm -f "$POOL_DIR/data" "$POOL_DIR/meta" "$POOL_DIR/next_id" "$POOL_DIR/origin"
+}
 
 # The origin image: thin volume holding rootfs.ext4. Id kept in $POOL_DIR/origin.
 origin_id() {
