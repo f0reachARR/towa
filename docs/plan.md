@@ -311,6 +311,7 @@ egress の段階（1e）を suspend の段階（1f）より前に置くのは、
 
 - Docker から作った Image の `Cmd` と `Entrypoint` を、起動のときに実行する選択肢を設けるか。
 - 使われなくなった Image を消す期限やポリシー。
+- egress の ruleset を誰が書けるか、コードと画面のどちらで持つか、期限つきの許可の上限（[egress の設定がマシンにどう効くか](design/egress-config.md#決めていないこと)）。
 - suspend のイメージのメモリのファイルを暗号化するか。
 - ノードの VMM や runsc を上げるときの、suspended のマシンの扱い。
 - suspended のマシンを戻すためのメモリの確保の方法。

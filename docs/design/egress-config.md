@@ -148,3 +148,116 @@ ruleset と profile の変更は、適用の前に towa が kanata の `dry_run`
 - EgressRuleset と EgressProfile の変更の `dry_run`：影響を受けるマシンと、シークレットの届く先の増加。
 - egress の資源の変更履歴：towa の DB の世代として持ち、イベントとして記録する。
 - 拒否のイベント：kanata のログの、決めた規則と理由をそのまま載せる。
+
+## 利用者から見た管理の流れ
+
+上の約束のもとで、誰が何を触るかを想定する。
+普段の作業では、ほとんどの人が規則そのものを書かない形を目指す。
+
+| 役割 | 触るもの | 頻度 |
+| --- | --- | --- |
+| 運用者（基盤の管理者） | EgressRuleset と EgressProfile の中身 | まれ |
+| Project の持ち主 | その Project で選べる profile、既定の profile、Project で共有する Credential | まれ |
+| 利用者（人、Slack や Web の上位層） | マシンを作るときの profile の選択と、自分の Credential の結びつけ | マシンを作るたび（多くは既定のまま） |
+| 承認者 | 拒否されたアクセスへの期限つきの許可 | その都度 |
+
+### 運用者は ruleset と profile をコードで持つ
+
+ruleset と profile は数が少なく、変更の影響が広い。
+そこで、ファイルとしてリポジトリに置き、レビューを通してから towa の CLI で適用する形を想定する。
+
+```toml
+# egress/rulesets/github.toml
+[slots.token]
+placeholder = "ghp_{id}"
+hints = { env = ["GH_TOKEN"] }
+
+[[allow]]
+hosts = ["github.com", "api.github.com", "codeload.github.com"]
+
+[[inject]]
+slot = "token"
+hosts = ["api.github.com", "github.com"]
+header = "authorization"
+```
+
+```toml
+# egress/profiles/web-dev.toml
+rulesets = ["base", "github", "npm", "pypi"]
+hint = "Slack の #agent-access で許可を依頼してください"
+```
+
+```text
+$ towa egress diff egress/
+ruleset npm: allow に registry.yarnpkg.com を追加
+  影響するマシン: 42 台（profile web-dev: 40、追加の ruleset: 2）
+  シークレットの届く先の増加: なし
+$ towa egress apply egress/
+```
+
+判定は順序に依存しないので、運用者が見るのは「この ruleset を変えると、どのマシンで何が通るようになるか」だけである。
+
+### Project の持ち主は選べる profile を決める
+
+```yaml
+project: team-a
+egress:
+  allowed_profiles: [web-dev, data-science]
+  default_profile: web-dev
+  shared_credentials: [cred_team_a_npm]   # Project のメンバーなら誰のマシンでも使える
+```
+
+Project の持ち主は規則を書かず、運用者が用意した profile から選ぶ。
+
+### 利用者は既定のまま使い、自分の Credential だけ足す
+
+多くの利用者は、何も指定せずにマシンを作る（Project の既定の profile になる）。
+自分の権限で GitHub に push したいときだけ、自分の Credential を結びつける。
+
+```text
+# 一度だけ：上位層の画面で GitHub と連携すると、Credential が登録される
+# マシンを作るとき
+$ towa machine create --credential github.token=cred_alice_github
+```
+
+slot の名前（`github.token`）は利用者に見せず、上位層が「自分の GitHub として動く」のような選択肢に読み替える。
+
+### 承認者は期限つきで許可し、繰り返すものは ruleset に上げる
+
+日常で最も多い操作はこれだと想定する。
+
+1. エージェントの通信が拒否される。拒否の応答には profile の `hint` が出る。
+2. towa が拒否のイベントを出し、上位層が承認者に「マシン m-123 が registry.yarnpkg.com へのアクセスを求めています［1 時間許可］［拒否］」のように尋ねる。
+3. 承認されたら、上位層が towa の API で、allow だけを持つ期限つきの ruleset をそのマシンに足す。
+4. エージェントが再試行する。
+
+同じ宛先への許可が繰り返されるなら、運用者がそれを ruleset に書き、profile に入れる。
+期限つきの許可はその場の判断、ruleset は恒久的な方針という役割分担である。
+許可はイベントとして残るので、よく許可される宛先を集計して ruleset の候補にできる。
+
+### 通らない理由を調べる
+
+```text
+$ towa machine egress m-123
+profile: web-dev
+追加の ruleset: grant-7f3a（あと 42 分）
+Credential: github.token = cred_alice_github
+効いている規則:
+  base/allow/0        *.ubuntu.com           allow
+  github/allow/0      api.github.com, ...    allow
+  npm/allow/0         registry.npmjs.org     allow
+  grant-7f3a/allow/0  registry.yarnpkg.com   allow（期限つき）
+シークレットの届く先:
+  cred_alice_github → api.github.com:443, github.com:443
+
+$ towa machine egress m-123 evaluate https://pypi.org/simple/
+blocked: not-allowed（当てはまる allow がない）
+```
+
+一台のマシンに効いているものが、層を辿らずに一画面で分かる。
+
+### 決めていないこと
+
+- **ruleset を誰が書けるか**：運用者だけにするか、Project の持ち主にも Project 専用の ruleset を書かせるか。書かせる場合は、inject rule を持たない ruleset（allow と deny だけ）に限る。ruleset を書ける者は、シークレットを任意の宛先に送れるためである（kanata の `docs/deployment.md` の「Who may change what」）。
+- **コードで持つか、画面で持つか**：towa の API が唯一の正なので、どちらからも変えられる。両方を許すとリポジトリと実際の設定がずれるので、最初はどちらか一方に決める。
+- **期限つきの許可の上限**：「マシンが消えるまで」を許すか、最長の期限を Project ごとに決めるか。
