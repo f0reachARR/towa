@@ -50,7 +50,9 @@ PoC は `dmsetup` だけで行い、LVM thin pool とは比べていない。番
 - スナップショットと複製は、どちらも thin のスナップショットで、大きさによらず短い時間で終わる（PoC では 40 ms 前後）。親のボリュームを消しても子は壊れず、スナップショットを 30 段重ねても読み書きの一貫した劣化は見えなかった（[項目 8](../design/poc/08-images.md)）。
 - Firecracker の suspend では、最初は Full、以後は Diff のスナップショットを取り、`snapshot-editor` で重ねて一つにまとめる（[項目 2](../design/poc/02-fc-diff-snapshot.md)）。
 
-storage backend は towa-node の中の interface にし、ほかの実装（XFS か btrfs の reflink で raw のファイルを複製する方式、ZFS の zvol と clone）に差し替えられるようにする。
+storage backend は towa-node の中の interface にし、ほかの実装（XFS か btrfs の reflink で raw のファイルを複製する方式、ZFS の zvol と clone、k8s の CSI が渡すネットワークのブロックデバイス）に差し替えられるようにする。
+interface には、dm-thin の番号や pool のような実装の詳細を出さない。スナップショットと複製の速さは実装ごとに大きく違う（dm-thin は 40 ms 前後、ネットワークのブロックデバイスでは遅いことが多い）ので、実装が capability として申告し、towa-api が suspend とフォークの方針に使えるようにする。
+ノードが壊れてもディスクを失わない構成（[計画](../plan.md#段階-4複数ノード)の 3 の段）は、この interface に CSI の実装を足して得る。
 ZFS は、将来ノードをまたいでディスクを送る（send と receive）ときの候補になる。
 
 ## 結果
