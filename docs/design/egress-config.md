@@ -120,7 +120,7 @@ profile と ruleset は参照なので、その中身を変えると、それを
 
 - 期限つきの許可（[計画](../plan.md#責務の線引き)の承認の流れ）の ruleset は、allow だけを持つ。inject rule も deny も持たないので、足しても外しても、通る宛先が増減するだけである。
 - Credential は、登録のときに `<ruleset>.<slot>` を一つ決める。マシンに Credential を結びつけるとき、その ruleset がマシンの profile か追加の ruleset に入っていなければ拒否する（towa が ruleset を黙って足すことはしない）。
-- 同じ宛先の同じヘッダーに書く inject rule を、一台のマシンに効く二つの ruleset が持つ場合は、towa が拒否する。kanata には今この警告がないので、kanata の検証に警告を足すことを検討する（kanata は同じ持ち主のリポジトリである）。
+- 同じ宛先の同じヘッダーに書く inject rule を、一台のマシンに効く二つの ruleset が持つ場合は、towa が拒否する。当てはまる範囲が重なる rewrite rule も同じく拒否する。kanata には今この警告がないので、kanata の検証に警告を足すことを要望する（[kanata への要望](kanata-requests.md)）。
 
 この約束のもとでは、マシンに何が許されているかは「profile と追加の ruleset の規則の和。deny が勝つ」で決まり、シークレットは「slot ごとに、マシンの割り当てがあればそれ、なければ profile のもの」で決まる。
 
@@ -128,11 +128,11 @@ profile と ruleset は参照なので、その中身を変えると、それを
 
 | 変えるもの | 効く範囲 | いつ効くか |
 | --- | --- | --- |
-| EgressRuleset の中身 | その ruleset を profile か追加の ruleset に持つすべてのマシン | towa が各ノードの kanata に配った直後。開いている接続も次のリクエストから |
+| EgressRuleset の中身 | その ruleset を profile か追加の ruleset に持つすべてのマシン | towa-node が各ノードの kanata に設定の全体を適用した直後。開いている接続も次のリクエストから |
 | EgressProfile の中身 | その profile を使うすべてのマシン | 同上 |
 | マシンの egress の欄 | そのマシンだけ | 同上 |
 | Credential の取り消し | その Credential を結びつけたすべてのマシン（割り当てを外す） | 同上 |
-| 期限つきの許可の期限切れ | そのマシンだけ（towa が追加の ruleset から外す） | 期限の時刻のあとの最初の調停 |
+| 期限つきの許可の期限切れ | そのマシンだけ（towa-node が追加の ruleset から外す） | 期限の時刻に towa-node が外す。towa-api が止まっていても外れる |
 
 ruleset と profile の変更は、適用の前に towa が kanata の `dry_run` を各ノードにかけ、影響を受けるクライアントをマシンに読み替えて返す。
 `reach_growth` が空でない変更と、上の約束に反する変更は、確認か拒否にする。

@@ -1,6 +1,6 @@
 # 5. マシンの egress に、誰のために動いているかを反映する
 
-- 状態：承認（段階 0 の PoC の結果を反映した）
+- 状態：承認（2026-12-08 に改訂。設計レビューの指摘を反映した。末尾の「改訂の記録」）
 - 日付：2026-12-08
 
 ## 背景
@@ -56,7 +56,7 @@ Credential を結びつけると、その値が届く宛先が増えるので、
 - profile は作成のときにマシンの欄に名前で書き込み、Project の既定が後から変わっても追従しない。
 - 期限つきの許可の ruleset は allow だけを持つ。
 - Credential の ruleset がマシンの profile か追加の ruleset に入っていなければ、結びつけを拒否する（towa が ruleset を黙って足さない）。
-- 一台のマシンに効く二つの ruleset が、同じ宛先の同じヘッダーに書く inject rule を持つ場合は拒否する。
+- 一台のマシンに効く二つの ruleset が、同じ宛先の同じヘッダーに書く inject rule を持つ場合は拒否する。当てはまる範囲が重なる rewrite rule を持つ場合も拒否する。
 
 こうすると、kanata の中で順序が効く場面（inject rule と rewrite rule）が生じず、マシンに許されていることは「規則の和。deny が勝つ」だけで決まる。
 誰が何を結びつけてよいかは、towa の権限モデルで決める。
@@ -81,7 +81,7 @@ suspended のマシンでは、復元の前に結びつきを確かめ直す。
 段階 2 で、towa が kanata の `grpc` の secret source として broker（towa-broker）を持つ。
 
 - broker は、クライアントの名前からマシンを引き、そのマシンに Credential が結びついているかを、問い合わせのたびに確かめる。kanata の設定に誤りがあっても、別のマシンに値は渡らない。
-- 取り消しは、次の問い合わせから効く（kanata のキャッシュの期限は broker の `ttl` で縮められる）。
+- kanata は broker への問い合わせを、クライアントごとに毎秒 20 回（瞬間的に 40 回、同時に 8 本）までに制限している。`ttl` を 0 にして毎回問い合わせると、この上限に当たる。そこで、broker は短い `ttl` を返し、Credential を取り消したときは towa が設定を配り直して kanata のキャッシュを捨てさせる（`POST /v1/secrets/{name}/refresh`）。取り消しは、配り直した時点から効く。
 - 利用者ごとの OAuth のトークンを、上位層が登録して broker から渡せる。kanata の rewrite rule を使えば、マシンの中で OAuth のログインを行っても、本物のトークンはゲストに入らない。
 
 段階 1 では、broker を使わず、secret source を参照する Credential だけを扱う。
@@ -89,6 +89,7 @@ suspended のマシンでは、復元の前に結びつきを確かめ直す。
 ### 届いた先で、誰の作業かを確かめる
 
 社内のサービスは、kanata の assertion（`x-kanata-assertion`）の `sub` でクライアント、つまりマシンを確かめられる。
+ただし、assertion が付くのは `route = { to = "https://...", assertion = true }` の規則で送ったリクエストだけで、ふつうの allow で通したリクエストには付かない。WebSocket にも付かない。assertion を使いたいサービスへの通信は、そのサービスへの route を持つ ruleset で通す。
 そのマシンの egress の Principal を知りたいサービスのために、towa の API で引けるようにする（それ専用のスコープを持つトークンに限る）。
 
 ## 結果
@@ -106,3 +107,11 @@ PoC の[項目 9](../design/poc/09-kanata-secret-change.md) で、動いてい�
 - 同じ secret を同じホストの別のヘッダーに書く変更は、`reach_growth` に出なかった。Credential と slot の組み合わせの確認は、towa が自分で行う。
 
 利用者から見た管理の流れは、[egress の設定がマシンにどう効くか](../design/egress-config.md#利用者から見た管理の流れ)に書いた。
+
+## 改訂の記録
+
+2026-12-08、設計レビューの指摘を受けて次を直した。
+
+- assertion が route の規則に限られ、WebSocket に付かないことを書いた。
+- broker の問い合わせの上限に合わせて、`ttl` を 0 にせず、短い `ttl` と取り消し時の配り直しを組み合わせることにした。
+- 順序が効く場面を作らないための拒否に、rewrite rule の重なりを足した。

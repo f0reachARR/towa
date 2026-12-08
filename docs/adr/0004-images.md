@@ -1,6 +1,6 @@
 # 4. 環境構築済みのディスクを Image として保存し、使い回せるようにする
 
-- 状態：承認（段階 0 の PoC の結果を反映した）
+- 状態：承認（2026-12-08 に改訂。設計レビューの指摘を反映した。末尾の「改訂の記録」）
 - 日付：2026-12-08
 
 ## 背景
@@ -44,6 +44,7 @@ Template は、Image の代わりに Checkpoint を元にすることもでき�
 
 1 と 2 は、どちらも「ファイルシステムの層を一つの ext4 にする」処理で、ノードの同じ部品で行う。
 sandstorm の `node/images.rs` が、Docker なしでレジストリから取り込んで ext4 を作る実装を持っているので、これを出発点にする。
+ただし、この実装はプライベートなレジストリに対応しておらず、tar を展開するときに拡張属性（`security.capability` などのファイルの capability）を落とす。`ping` や `newuidmap` が動かなくなるので、拡張属性を保つ処理と、レジストリの認証を足す。
 
 commit は stopped のマシンだけに許す。
 動いているマシンのファイルシステムを止める（fsfreeze）にはゲストの協力が要るが、ゲストの報告は信用できないため、最初の版では扱わない。
@@ -60,11 +61,13 @@ Dockerfile の `RUN` は利用者の任意のコードであり、ホストの D
 手順は次のとおりである。
 
 1. towa-build が、Docker を入れたビルド用の Template からマシンを作る。
-2. マシンの中で `docker build --network host` を行い、できたイメージから `docker create` でコンテナを作って、`docker export` で tar にする。`docker inspect` でイメージの設定（`Env`、`WorkingDir`、`User`、`Cmd`、`Entrypoint`）も読む。
+2. マシンの中で `docker build` を行い、できたイメージから `docker create` でコンテナを作って、`docker export` で tar にする。`docker inspect` でイメージの設定（`Env`、`WorkingDir`、`User`、`Cmd`、`Entrypoint`）も読む。
 3. towa-build が tar を towa の API で取り込み、イメージの設定を Image の属性として記録する。
 4. ビルド用のマシンを消す。
 
-`--network host` にするのは、ビルド用のマシンでは VM そのものが隔離の境界で、ビルドのコンテナごとのブリッジが要らないためである（Firecracker の CI のゲストのカーネルには iptables の `raw` テーブルがなく、ブリッジでは Docker 29 の `RUN` が失敗した）。
+PoC では、Firecracker の CI のゲストのカーネルに iptables の `raw` テーブルと nf_tables がなく、ブリッジのネットワークで Docker 29 の `RUN` が失敗したので、BuildKit を使わない古いビルダーと `--network host` で回避した。
+towa は、chloe で使っていたゲストのカーネルの設定（nf_tables、`IP_NF_RAW`、overlayfs、bridge、Landlock を含む）を段階 1a から使うので、ビルドは BuildKit の既定のネットワークのまま行う。
+BuildKit で `--network host` を使うには `network.host` の entitlement を明示的に許す必要があり、この回避に頼らずに済む。
 
 ビルドの外への通信も、ほかのマシンと同じく kanata を通る。
 プライベートなレジストリの資格情報は、[ADR 5](0005-principal-egress.md) の Credential としてプレースホルダーで渡す。
@@ -83,10 +86,37 @@ towa の API が持つのは、tar の取り込みと commit だけである。
 また、Docker のイメージは一つのプロセスを動かす前提で作られており、init もカーネルも持たない。
 そこで、Docker から作った Image を次のように扱う。
 
-- マシンの PID 1 は towa-guest-agent とする（読み込み専用の別のドライブから起動する）。towa-guest-agent は、Image の中の道具（`ip`、sshd、シェル）に頼らない自己完結のバイナリにし、ネットワークの設定（netlink を直接使う）、PTY、exec を自分で行う。`ubuntu:24.04` のような Docker のイメージには `ip` も sshd も入っていないためである。systemd を持つ Image では、systemd を起動するように Template で選べる。
+- マシンの PID 1 は towa-guest-agent とする（渡し方は次の節）。towa-guest-agent は、Image の中の道具（`ip`、sshd、シェル）に頼らない自己完結のバイナリにし、ネットワークの設定（netlink を直接使う）、PTY、exec を自分で行う。`ubuntu:24.04` のような Docker のイメージには `ip` も sshd も入っていないためである。systemd を持つ Image では、towa-guest-agent が準備を終えたあとに systemd を起動するように Template で選べる。
 - `Env`、`WorkingDir`、`User` は、exec と PTY セッションの既定の値にする。
 - `Cmd` と `Entrypoint` は記録するが、最初の版では起動のときに実行しない。マシンはコーディングエージェントの作業場所であって、一つのサービスを動かす箱ではないためである。
 - `/etc/hosts`、`/etc/resolv.conf`、`/etc/hostname` は、Docker がコンテナの実行時に差し込むもので、tar の中の内容は使えない。towa-guest-agent が起動のたびに書く。
+
+### towa-guest-agent の渡し方と通信路
+
+towa-guest-agent は Image に入れず、ノードが版ごとに持つバイナリを渡す。
+渡し方は、次の二つの条件を満たす必要がある。
+
+- Linux のカーネルは root のデバイスから init を探すので、Image に手を入れずに別のドライブのバイナリを PID 1 にすることはできない。
+- suspend したマシンは、動いている towa-guest-agent のバイナリのページを、必要になったときにディスクから読む。restore のときに渡す先を新しい版にすり替えると、動いているプロセスが別のバイナリのページを読んで壊れる。
+
+そこで、ランタイムごとに次のようにする。
+
+- **Firecracker**：towa-guest-agent を initramfs に入れ、`/boot-source` の `initrd_path` で渡す。towa-guest-agent は initramfs の中で起動し、Image（`/dev/vda`）をマウントして、自分と `/run` を残したまま `switch_root` する。バイナリはゲストのメモリの中にあるので、Image を変えず、スナップショットにもそのまま含まれる。restore のあとも、suspend したときの版が動き続ける。
+- **gVisor**：ノードは版（バイナリのハッシュ）ごとに不変のパス（`/var/lib/towa/agents/<hash>/towa-guest-agent`）にバイナリを置く。OCI の spec で `/run` を tmpfs としてマウントし、その下の `/run/towa/agent` にこのパスを読み込み専用で bind mount して PID 1 にする。suspend のイメージと Checkpoint に `<hash>` を記録し、restore では同じ版を bind mount する。
+
+towa-node と towa-guest-agent の通信路は、Firecracker では vsock、gVisor では `/run/towa/` に bind mount した Unix ソケットにする。
+vsock のホスト側は Unix ソケットとして見えるので、towa-node はどちらも同じストリームとして扱える。
+ゲストの中の TCP（sandstorm は 8888 番）は、ゲストの中のファイアウォールの操作やポートの衝突に弱いので使わない。
+
+### towa-guest-agent が起動のたびに用意するもの
+
+towa-guest-agent は、Image の中身に頼らずに、次を `/run` の下に用意する。
+`/run` は tmpfs なので、どれも commit には入らない。
+
+- **ネットワークと名前解決**：インターフェースとルートを netlink で設定し、`/etc/resolv.conf`、`/etc/hosts`、`/etc/hostname` を書く。kanata の `proxy.internal` は、kanata の fake-ip の DNS で解決した宛先でないと `direct-ip` で拒否されるので、`/etc/resolv.conf` を書いてから kanata に問い合わせる。
+- **CA のバンドル**：Image の信頼ストアと kanata の CA を合わせたバンドルを `/run` に作り、既知のパスに bind mount する。最小の Image には `update-ca-certificates` がなく、Node.js、Python（certifi）、Rust の一部のツールは OS の信頼ストアを見ないので、exec と Session の環境に `SSL_CERT_FILE`、`NODE_EXTRA_CA_CERTS`、`REQUESTS_CA_BUNDLE` などを付ける。
+- **ファイルの形のプレースホルダー**：`~/.docker/config.json`、`/etc/apt/auth.conf.d/`、`.npmrc` のように、資格情報を決まったパスのファイルから読む道具のために、プレースホルダーを書いたファイルを `/run` に作り、そのパスに読み込み専用で bind mount する。rootfs に直接書くと commit に入る。
+- **restore のフック**：restore の直後に、時刻を合わせ、kanata のプレースホルダーを読み直し、上位層とマシンの中のプロセスに「restore した」ことを知らせる手段（ファイル、シグナル、イベント）を持つ。フォークと Checkpoint から作ったマシンは、ユーザー空間の乱数の状態（OpenSSL、Python の random など）を親と共有する。カーネルの乱数は Firecracker の VMGenID で作り直されるが、ユーザー空間の状態は towa からは作り直せないので、このフックで知らせ、作り直しは上位層とプロセスの責任とする。
 
 ### commit で持ち込まないもの
 
@@ -94,8 +124,8 @@ towa の API が持つのは、tar の取り込みと commit だけである。
 これを Image に焼き込むと、そこから作ったすべてのマシンが同じ状態を共有してしまう。
 
 - **プレースホルダー**：kanata のクライアントに結びついていて、新しいマシンでは使えない。towa-guest-agent は、プレースホルダーをディスクではなく tmpfs（`/run` の下）にだけ書く。
-- **towa-guest-agent 自体**：Image に入れると、その Image から作ったマシンが古い版に縛られる。towa-guest-agent は読み込み専用の別のドライブで起動のたびに渡し、Image には含めない。
-- **kanata の CA**：鍵を入れ替えると、焼き込んだ Image がすべて使えなくなる。起動のたびに towa-guest-agent が信頼ストアに入れる。
+- **towa-guest-agent 自体**：Image に入れると、その Image から作ったマシンが古い版に縛られる。上の節のとおり、initramfs か bind mount で渡し、Image には含めない。
+- **kanata の CA**：鍵を入れ替えると、焼き込んだ Image がすべて使えなくなる。上の節のとおり、起動のたびに towa-guest-agent が `/run` にバンドルを作る。
 - **machine-id、SSH のホスト鍵、ディスクに書いた CA のファイル**：そのまま commit すると新しいマシンに引き継がれる（PoC の[項目 8](../design/poc/08-images.md)）。towa-guest-agent は、towa から渡されるマシンの ID と、ディスクに記録した前回のマシンの ID が違えば、「このマシンの最初の起動」としてこれらを作り直す。Image の中の配置（ディストリビューションごとの場所の違い）に、towa-node が依存しないためである。
 - **利用者が自分で入力した資格情報**：towa は見分けられない。Image を Project の外に共有する操作は明示的にし、出どころを記録して、共有する者の判断とする。
 
@@ -116,3 +146,12 @@ towa の API が持つのは、tar の取り込みと commit だけである。
 - プレースホルダーは tmpfs にだけ書くので、commit に入らなかった。machine-id、ホスト鍵、CA のファイルは入ったので、上の決定のとおり towa-guest-agent が作り直す。
 - Firecracker のマシンの中で、kanata を通して Docker のビルドができた。キャッシュの Volume を別のビルド用のマシンにつなぎ直すと、すべての手順でキャッシュが効いた（9.9 秒が 0.23 秒）。`docker inspect` の設定と `docker export` の tar から Image を作れた。
 - 試していないこと：towa-guest-agent を PID 1 にした、init を持たない Docker のイメージの起動（PoC の init はシェルスクリプトで、`ip` のないイメージではネットワークを設定できなかった）。段階 1a で towa-guest-agent を作ってから確かめる。
+
+## 改訂の記録
+
+2026-12-08、設計レビューの指摘を受けて次を直した。
+
+- towa-guest-agent の渡し方を「読み込み専用の別のドライブから PID 1 として起動する」から、Firecracker では initramfs、gVisor では版ごとの不変のパスの bind mount に改めた。前者は、カーネルが root のデバイスからしか init を探さないので成り立たず、restore のときに版がすり替わる危険もあった。通信路を vsock と Unix ソケットに決めた。
+- towa-guest-agent が起動のたびに用意するもの（CA のバンドルと環境変数、ファイルの形のプレースホルダー、restore のフック、ユーザー空間の乱数の共有）を足した。
+- ビルドを、chloe のゲストのカーネルの設定を前提にした BuildKit の既定のネットワークに改め、`--network host` の回避をやめた。
+- sandstorm の `node/images.rs` に、拡張属性の保持とレジストリの認証を足す必要があることを書いた。

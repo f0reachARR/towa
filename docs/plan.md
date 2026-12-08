@@ -35,9 +35,9 @@ SSH は上位層の一つのアプリとして、同じ API の PTY セッショ
 人の返事は分単位で届くが、HTTP クライアントのタイムアウトは秒単位なので、待つ形は成り立たないためである。
 代わりに、次の流れを作るためのプリミティブを提供する。
 
-1. kanata が通信を拒否し、towa が拒否をイベントとして記録する（kanata の `GET /v1/logs?follow=true&decision=blocked` を読む）。拒否の応答には、kanata の profile の `hint` で「承認を依頼できる」ことを書ける。
+1. kanata が通信を拒否し、towa が拒否をイベントとして記録する（towa-node が kanata の要求のログのファイルを追いかけて読む。[ADR 2](adr/0002-egress-identity.md)）。拒否の応答には、kanata の profile の `hint` で「承認を依頼できる」ことを書ける。
 2. 上位層がイベントを受けて、人に承認を求める。
-3. 承認されたら、上位層が towa の API で期限つきの許可を与える。towa はそれを、そのマシンの kanata のクライアントに付ける期限つきの ruleset として配る。
+3. 承認されたら、上位層が towa の API で期限つきの許可を与える。towa は allow だけを持つ ruleset を、そのマシンの kanata のクライアントの追加の ruleset として配り、期限が来たら towa-node が外す（kanata の ruleset 自体は期限を持たない）。
 4. エージェントが再試行する。
 
 これは今の kanata の機能だけで作れる。
@@ -58,6 +58,7 @@ SSH は上位層の一つのアプリとして、同じ API の PTY セッショ
 - **ディスクは CoW の層で持つ**：dm-thin などのドライバーをノードに入れてよい（[ADR 1](adr/0001-disk-model.md)）。
 - **egress とシークレットは kanata に任せ、設定は towa が正を持って配る**：マシンのアドレスはノードどうしで重なりうるので、kanata はノードごとに置き、towa が各ノードの kanata の設定を調停する（[ADR 2](adr/0002-egress-identity.md)）。
 - **スナップショットからの復元は目標に含める**：実行中のマシンを suspend にし、プロセスと egress の身元を保ったまま戻す。
+- **ゲストのカーネルは towa で設定を持つ**：Firecracker の CI のカーネルには、iptables の `raw` テーブル、nf_tables、Landlock がない。マシンの中の Docker と、Claude Code や Codex が自分の中で使うサンドボックス（Landlock）のために、chloe で使っていたカーネルの設定（`chloe/images/guest/kernel/chloe.config`）を出発点にして、段階 1a から towa でビルドする。
 - **環境構築済みのディスクを Image として使い回す**：OCI イメージからの取り込み、`docker export` の tar からの取り込み、stopped のマシンからの commit で作る。ビルドの書式は Dockerfile で、ビルド用のマシンの中の Docker でビルドし、`docker export` で取り込む。ビルダーは API だけを呼ぶ別の部品にする（[ADR 4](adr/0004-images.md)）。
 - **マシンは egress の Principal（誰のために動くか）を持つ**：Principal の資格情報（Credential）をマシンに明示的に結びつけ、towa が kanata のクライアントの設定に組み立てる。方針に固定の層は作らない（[ADR 5](adr/0005-principal-egress.md)）。
 
@@ -80,7 +81,7 @@ SSH は上位層の一つのアプリとして、同じ API の PTY セッショ
  ノード
    towa-node: 制御（VMM、ネットワーク、CoW のディスク、引き取り）
               データプレーンの入口（端末、exec のストリーム、ポートの転送）
-   kanata: ノードに一つ。設定は towa-api が配る
+   kanata: ノードに一つ。設定の正は towa-api。towa-node がローカルのソケットで適用する
    マシン: Firecracker VM か gVisor のサンドボックス（中に towa-guest-agent）
 ```
 
@@ -89,7 +90,7 @@ towa を構成する部品は次のとおりである。
 - **towa-api**：制御プレーン。望む状態と操作を DB に持ち、ノードの報告と突き合わせる制御ループを回す（[ADR 3](adr/0003-state-and-operations.md)）。アイドルでの suspend などの期限も DB に持ち、プロセスのタイマーには頼らない。kanata の設定の正もここに持つ。
 - **towa-node**：ノードのデーモン。VMM の API ソケットを直接握り、マシンごとの状態機械を Rust で持つ（起動をシェルスクリプトに任せない）。Firecracker と gVisor を同じデーモンが扱い、どちらを使うかはマシンのランタイムクラスで決める。towa-node の側から登録、ハートビート、容量の報告を送る。VM は towa-node の子にせず、再起動のあとは引き取る。
 - **データプレーンの入口**：towa-node の中の、端末、exec のストリーム、ポートの転送の入口。上位層は towa-api が発行した短い期限のトークンで、ここに直接つなぐ。こうすると、towa-api を再起動しても端末は切れない。
-- **towa-guest-agent**：マシンの中で、exec、PTY セッション、ファイル、時刻合わせ、プレースホルダーの読み込み（kanata の `proxy.internal` から）を担う。PTY セッションの実体（PTY と出力のバッファ）はここが持ち、出力の位置を指定して再開できるようにする。Image に焼き込まず、読み込み専用の別のドライブで起動のたびに渡す。プレースホルダーは tmpfs にだけ書き、kanata の CA は起動のたびに信頼ストアに入れる（[ADR 4](adr/0004-images.md)）。
+- **towa-guest-agent**：マシンの中で、exec、PTY セッション、ファイル、時刻合わせ、プレースホルダーの読み込み（kanata の `proxy.internal` から）を担う。PTY セッションの実体（PTY と出力のバッファ）はここが持ち、出力の位置を指定して再開できるようにする。Image に焼き込まず、Firecracker では initramfs、gVisor では版ごとの不変のパスの bind mount で渡す。towa-node とは vsock か Unix ソケットで話す。プレースホルダー、CA のバンドル、ファイルの形のプレースホルダーは `/run` の下に用意する（[ADR 4](adr/0004-images.md)）。
 - **towa-build**：ビルド用のマシン（Firecracker、Docker 入り）を作り、その中で Dockerfile を `docker build` して `docker export` し、tar を API で取り込んで Image にする。Docker のキャッシュは Project ごとの Volume に置く。
 - **towa-broker**：kanata の `grpc` の secret source。問い合わせのたびに、クライアント（マシン）に Credential が結びついているかを確かめて値を返す（段階 2）。
 
@@ -110,12 +111,12 @@ towa の決定と合わない部分は、取り込むときに書き換える。
 
 | sandstorm の部分 | 扱い | 理由 |
 | --- | --- | --- |
-| `node/firecracker.rs` | 取り込んで書き換える | VMM の API の扱いと、スナップショットを再開せずに読み込んでドライブを指し直す手順を使える。jailer は使っていないので足す（[教訓 16](lessons-from-chloe.md#16-ホストの隔離に後回しの穴がある)）。ディスクは reflink した raw のファイルなので、dm-thin（[ADR 1](adr/0001-disk-model.md)）に替える |
+| `node/firecracker.rs` | 一部を抜き出す | 使うのは、VMM の API のクライアントと、スナップショットを再開せずに読み込んでドライブを指し直す手順だけである。大半は jailer を使わず、ホストから `/proc/<pid>/pagemap` の soft-dirty のビットを読んで自前の差分を作る実装で、jailer、Firecracker の Diff、`snapshot-editor`、dm-thin を使う towa とは合わない（[教訓 16](lessons-from-chloe.md#16-ホストの隔離に後回しの穴がある)、[ADR 1](adr/0001-disk-model.md)） |
 | `node/backend.rs`、`node/bundle.rs` | 取り込んで書き換える | runsc の OCI の spec を node 側で作り、Template に安全に関わる部分を持たせない設計を使う。Volume とディスクを dm-thin に替える |
-| `node/runtime.rs` の checkpoint と restore | 一部を取り込む | runsc の checkpoint と restore の手順と測定。tier の段階（hot、frozen など）は持ち込まない |
+| `node/runtime.rs` の checkpoint と restore | 一部を取り込む | runsc の checkpoint と restore の手順と測定。`cgroup.procs` を読んで、凍結したコンテナで `runsc list` が止まる罠を避ける観測の仕方も使う。tier の段階（hot、frozen など）は持ち込まない |
 | `node/net.rs` | 取り込んで書き換える | netns ごとの隔離と固定のゲストのアドレス。kanata の横取りを妨げる INPUT の規則と、宛先アドレスでの egress の規則は外す（[ADR 2](adr/0002-egress-identity.md)） |
-| `node/images.rs` | 取り込む | Docker なしでレジストリから取り込み、ext4 を作る。`docker export` の tar の取り込みにも使う（[ADR 4](adr/0004-images.md)） |
-| `node/host.rs`、`node/runtime.rs` の指紋 | 取り込む | ホストの能力の調べ方と、復元できるノードを絞る指紋 |
+| `node/images.rs` | 取り込んで書き換える | Docker なしでレジストリから取り込み、ext4 を作る。`docker export` の tar の取り込みにも使う。プライベートなレジストリに対応しておらず、展開のときに拡張属性（ファイルの capability）を落とすので、その二つを足す（[ADR 4](adr/0004-images.md)） |
+| `node/host.rs`、`node/runtime.rs` の指紋 | 取り込んで書き換える | ホストの能力の調べ方と、復元できるノードを絞る指紋。sandstorm は一つのノードに一つのバックエンドを前提に指紋をノードごとに持つが、towa はランタイムクラスごとに持ち、Firecracker の指紋にはゲストのカーネルのハッシュも含める。ARM64 では `/proc/cpuinfo` のキーが `flags` ではなく `Features` になる |
 | `identity.rs` の master と node のあいだの mTLS | 参考にする | towa-api と towa-node のあいだの認証に近い |
 | `node/tags.rs`、`node/wake.rs` | 段階 3 と 4 で参考にする | スナップショットをノードのあいだで運ぶこと、外からの接続でマシンを起こすこと |
 | `node/mod.rs` の追い出し（`evict_one`）、tier の自動の遷移 | 取り込まない | ノードが自分でマシンを追い出す仕組みは、Lease と両立しない |
@@ -187,7 +188,7 @@ API は能力を見て、使えない操作を明示的に拒否する（黙っ�
 | 作成、削除、状態の取得（必須） | ○ | ○ |
 | exec（必須） | ○ | ○ |
 | PTY セッション | ○ | ○ |
-| suspend と復元 | ○ | ○（`runsc checkpoint` と `restore`） |
+| suspend と復元 | ○ | ○（`runsc checkpoint` と `restore`。動いているマシンの Checkpoint は `--leave-running`） |
 | フォーク | ○ | ○ |
 | Volume | ○（ブロックデバイス） | ○（ホストでマウントしたディレクトリ） |
 | 外から届くポート | ○ | ○ |
@@ -203,6 +204,8 @@ chloe の PoC（段階 7）で、Firecracker の Full スナップショット�
 - netns ごとにゲストのアドレスと tap の MAC を固定し、ノード側のアドレスとの対応は NAT で取る。そうすれば、スナップショットをどの netns に戻してもネットワークの設定が正しい。
 - 復元では、`snapshot/load` を再開せずに読み込み、ドライブを指し直してから再開する（sandstorm と同じ手順。towa では jailer の chroot の中のパスと、復元先の thin のボリュームに合わせるために要る）。
 - 復元の直後に、towa-guest-agent でゲストの時刻を合わせる。
+- Firecracker の `/entropy`（virtio-rng）を有効にする。VMGenID は Firecracker が常に有効にしていて、restore のときにゲストのカーネルの乱数を作り直させる。
+- フォークと Checkpoint から作ったマシンは、ユーザー空間の乱数の状態（OpenSSL、Python の random など）を親と共有する。towa からは作り直せないので、仕様として上位層に示し、towa-guest-agent の restore のフックで知らせる（[ADR 4](adr/0004-images.md)）。同じマシンの suspend と restore では、この問題は起きない。
 - 差分のスナップショットを使い、メモリと同じ大きさのファイルがマシンごとに積み上がるのを抑える。
 - スナップショットは一時的な名前で書き、書き終えてから名前を変える。
 
@@ -211,7 +214,7 @@ chloe の PoC（段階 7）で、Firecracker の Full スナップショット�
 sandstorm は、ランタイムの版の差や CPU の機能の差で実際に復元に失敗し、ホストのカーネル、CPU、エンジンの版から指紋を計算して配置に使うようになった（sandstorm の ADR 0006）。
 gVisor のファイルシステムのスナップショットも、作った runsc と同じバイナリでしか戻せない。
 
-- suspend のイメージと Checkpoint に、ランタイムクラス、ランタイムの版、カーネル、CPU の機能から計算した指紋を記録し、戻せるノードを指紋で絞る。
+- suspend のイメージと Checkpoint に、ランタイムクラス、ランタイムの版、ホストのカーネル、CPU の機能（Firecracker ではゲストのカーネルのハッシュも）から計算した指紋を記録し、戻せるノードを指紋で絞る。指紋はノードごとではなく、ノードの上のランタイムクラスごとに持つ。
 - 復元には方針を持たせる。「必ず戻す（戻せなければ失敗にする）」と「コールドブートを許す」のどちらかで、コールドブートになったときはイベントを出す。黙ってコールドブートすると、保つと約束したプロセスを失うためである。
 - ノードの VMM や runsc を上げるときは、古い版を並べて残すか、上げる前に suspended のマシンを戻して止めるかの手順を決める（未決事項）。
 - 最初の版では、suspend のイメージはノードを越えない。ノードを越えるのは Checkpoint だけにする。
@@ -311,6 +314,9 @@ egress の段階（1e）を suspend の段階（1f）より前に置くのは、
 
 - Docker から作った Image の `Cmd` と `Entrypoint` を、起動のときに実行する選択肢を設けるか。
 - 使われなくなった Image を消す期限やポリシー。
+- PTY セッションが何を持つか。人に向けた生のバイト列の再開だけにするか、AI（towa-mcp）に向けて、端末の画面の状態（vt100 の変換、ANSI の除去）、コマンドの待ちの検出（`tcgetpgrp`）、終了コード（OSC 133）も towa-guest-agent か towa-mcp で持つか。生のバイト列の位置で再開すると、全画面のプログラム（vim、tmux、Claude Code）やリサイズを挟んだときに画面が崩れる。複数のクライアントが同時につないだときの端末の大きさの決め方も決める。
+- ポートの転送の宛先。開発用サーバーはゲストの中の `127.0.0.1` で待ち受けることが多いので、ホストからの DNAT ではなく、towa-guest-agent がゲストの中で `127.0.0.1:<port>` につないで中継する形を第一の候補にする。ブラウザに公開するときのサブドメインの分離や Cookie の扱いは上位層の責務とする。
+- Git over SSH の代わり。任意の OCI イメージには、chloe の専用の rootfs にあった `/etc/gitconfig`（`git@github.com:` を `https://github.com/` に書き換え、`$GH_TOKEN` を使う helper）がない。towa-guest-agent が `/run` の設定（`GIT_CONFIG_GLOBAL` など）で補うか、上位層か Image の責務にするか。
 - egress の ruleset を誰が書けるか、コードと画面のどちらで持つか、期限つきの許可の上限（[egress の設定がマシンにどう効くか](design/egress-config.md#決めていないこと)）。
 - suspend のイメージのメモリのファイルを暗号化するか。
 - ノードの VMM や runsc を上げるときの、suspended のマシンの扱い。
