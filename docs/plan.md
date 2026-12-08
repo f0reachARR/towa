@@ -35,7 +35,7 @@ SSH は上位層の一つのアプリとして、同じ API の PTY セッショ
 人の返事は分単位で届くが、HTTP クライアントのタイムアウトは秒単位なので、待つ形は成り立たないためである。
 代わりに、次の流れを作るためのプリミティブを提供する。
 
-1. kanata が通信を拒否し、towa が拒否をイベントとして記録する（towa-node が kanata の要求のログのファイルを追いかけて読む。[ADR 2](adr/0002-egress-identity.md)）。拒否の応答には、kanata の profile の `hint` で「承認を依頼できる」ことを書ける。
+1. kanata が通信を拒否し、towa が拒否をイベントとして記録する（towa-node が kanata のカーソルつきの拒否のイベントを読む。[ADR 2](adr/0002-egress-identity.md)）。拒否の応答には、kanata の profile の `hint` で「承認を依頼できる」ことを書ける。
 2. 上位層がイベントを受けて、人に承認を求める。
 3. 承認されたら、上位層が towa の API で期限つきの許可を与える。towa は allow だけを持つ ruleset を、そのマシンの kanata のクライアントの追加の ruleset として配り、期限が来たら towa-node が外す（kanata の ruleset 自体は期限を持たない）。
 4. エージェントが再試行する。
@@ -277,7 +277,7 @@ egress の段階（1e）を suspend の段階（1f）より前に置くのは、
 
 #### 1e：egress
 
-- ノードごとの kanata、設定の全体の配布と調停（towa-node がローカルのソケットで `PUT /v1/config`）、マシンに固定した身元、egress の権限と `reach_growth` の確認、拒否のイベント（ログのファイルを追う）、kanata からノードへの接続を落とす規則、期限つきの許可を towa-node が外すこと。
+- ノードごとの kanata、設定の全体の配布と調停（towa-node がローカルのソケットで `PUT /v1/config`）、マシンに固定した身元、egress の権限と `reach_growth` の確認、拒否のイベント（kanata のカーソルつきのイベント）、マシンのアドレスの範囲を kanata の「自分の範囲」として宣言すること、フォークでの fake-ip の移しかえ、期限つきの許可を towa-node が外すこと。
 - egress の Principal と、secret source を参照する Credential の結びつけ（broker は段階 2）。
 - 完了条件：許していない宛先が遮断され、拒否がイベントとして読めること。プレースホルダーが本物の値に置き換わり、本物の値がゲストに入らないこと。Credential を取り消すと、次の調停で置き換えが止まること。
 

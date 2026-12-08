@@ -104,7 +104,7 @@ PoC の[項目 9](../design/poc/09-kanata-secret-change.md) で、動いてい�
 
 - 割り当ての追加と削除は、開いている接続も含めて、次のリクエストから効いた。Credential の取り消しは、towa が kanata に配った時点で効く。
 - 割り当てを外しても、クライアントのプレースホルダーは消えず、結びつけ直すと同じ値が戻った。ゲストのプロセスを起動し直す必要はない。
-- 同じ secret を同じホストの別のヘッダーに書く変更は、`reach_growth` に出なかった。Credential と slot の組み合わせの確認は、towa が自分で行う。
+- 同じ secret を同じホストの別のヘッダーに書く変更は、`reach_growth` に出なかった。kanata がこの変更も報告するように足す（[kanata への要望](../design/kanata-requests.md)）。
 
 利用者から見た管理の流れは、[egress の設定がマシンにどう効くか](../design/egress-config.md#利用者から見た管理の流れ)に書いた。
 

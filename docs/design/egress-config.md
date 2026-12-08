@@ -120,7 +120,7 @@ profile と ruleset は参照なので、その中身を変えると、それを
 
 - 期限つきの許可（[計画](../plan.md#責務の線引き)の承認の流れ）の ruleset は、allow だけを持つ。inject rule も deny も持たないので、足しても外しても、通る宛先が増減するだけである。
 - Credential は、登録のときに `<ruleset>.<slot>` を一つ決める。マシンに Credential を結びつけるとき、その ruleset がマシンの profile か追加の ruleset に入っていなければ拒否する（towa が ruleset を黙って足すことはしない）。
-- 同じ宛先の同じヘッダーに書く inject rule を、一台のマシンに効く二つの ruleset が持つ場合は、towa が拒否する。当てはまる範囲が重なる rewrite rule も同じく拒否する。kanata には今この警告がないので、kanata の検証に警告を足すことを要望する（[kanata への要望](kanata-requests.md)）。
+- 同じ宛先の同じヘッダーに書く inject rule を、一台のマシンに効く二つの ruleset が持つ場合は拒否する。当てはまる範囲が重なる rewrite rule も同じく拒否する。kanata の検証がこの重なりを警告として返すようにし（[kanata への要望](kanata-requests.md)）、towa はその警告を誤りとして扱う。
 
 この約束のもとでは、マシンに何が許されているかは「profile と追加の ruleset の規則の和。deny が勝つ」で決まり、シークレットは「slot ごとに、マシンの割り当てがあればそれ、なければ profile のもの」で決まる。
 
@@ -136,7 +136,7 @@ profile と ruleset は参照なので、その中身を変えると、それを
 
 ruleset と profile の変更は、適用の前に towa が kanata の `dry_run` を各ノードにかけ、影響を受けるクライアントをマシンに読み替えて返す。
 `reach_growth` が空でない変更と、上の約束に反する変更は、確認か拒否にする。
-ただし、同じ secret を同じホストの別のヘッダーに書く変更は `reach_growth` に出ない（項目 9）ので、Credential と slot の組み合わせの確認は towa が自分で行う。
+同じ secret を同じホストの別のヘッダーに書く変更は、今の kanata では `reach_growth` に出ない（項目 9）。kanata がこの変更も報告するように足す（[kanata への要望](kanata-requests.md)）。
 
 ### towa の API で見せるもの
 
