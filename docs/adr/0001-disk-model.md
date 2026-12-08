@@ -1,6 +1,6 @@
 # 1. ディスクは CoW のブロック層で持ち、スナップショットはすべてのディスクを一貫して含む
 
-- 状態：提案（段階 0 の PoC で確かめてから確定する）
+- 状態：承認（段階 0 の PoC の結果を反映した）
 - 日付：2026-12-08
 
 ## 背景
@@ -34,11 +34,14 @@ Snapshot の資源は二つに分ける。
 
 ### storage backend の第一候補
 
-最初の実装は、device-mapper の thin provisioning（dm-thin。LVM thin pool を使うか、`dmsetup` で直接扱うかは PoC で決める）とする。
+最初の実装は、device-mapper の thin provisioning（dm-thin）とし、towa-node が `dmsetup` で直接扱う。
+thin のボリュームの番号は towa-node が自分の状態として払い出し、pool へのメタデータの操作（作成、スナップショット、削除）は一か所で直列にする。
+PoC は `dmsetup` だけで行い、LVM thin pool とは比べていない。番号の払い出しと直列化を towa-node が持つ以上、LVM を挟む利点は小さいと判断した。
 
 - Firecracker：thin のボリュームを、そのままブロックデバイスとして VM に渡す。
-- gVisor：thin のボリュームをホストでマウントし、rootfs のディレクトリとして runsc に渡す。runsc の rootfs の overlay の上の層（ファイルで裏打ちされた tmpfs）もこのボリュームの上に置き、ディスクのスナップショットに含める。
-- スナップショットと複製は、どちらも thin のスナップショットで、大きさによらず短い時間で終わる。
+- gVisor：thin のボリュームをホストでマウントし、rootfs のディレクトリとして runsc に渡す。runsc は `--overlay2=none` で動かし、ゲストの書き込みを thin のボリュームに直接書かせる。既定の `root:self` では、書き込みが rootfs の中のファイルで裏打ちされた tmpfs に入り、中身は checkpoint のメモリの側に含まれる。そのためディスクのスナップショットの意味が Firecracker とずれ、別のディスクの上で戻す前に、そのファイルを消す手順も要る（PoC の[項目 3](../design/poc/03-gvisor-checkpoint.md)）。`none` にしたときの速さへの影響は、段階 1b で測る。
+- スナップショットと複製は、どちらも thin のスナップショットで、大きさによらず短い時間で終わる（PoC では 40 ms 前後）。親のボリュームを消しても子は壊れず、スナップショットを 30 段重ねても読み書きの一貫した劣化は見えなかった（[項目 8](../design/poc/08-images.md)）。
+- Firecracker の suspend では、最初は Full、以後は Diff のスナップショットを取り、`snapshot-editor` で重ねて一つにまとめる（[項目 2](../design/poc/02-fc-diff-snapshot.md)）。
 
 storage backend は towa-node の中の interface にし、ほかの実装（XFS か btrfs の reflink で raw のファイルを複製する方式、ZFS の zvol と clone）に差し替えられるようにする。
 ZFS は、将来ノードをまたいでディスクを送る（send と receive）ときの候補になる。
@@ -50,9 +53,11 @@ ZFS は、将来ノードをまたいでディスクを送る（send と receive
 - Volume をつないだマシンも suspend とフォークができる。代わりに、suspended のマシンの Volume はほかに使えない。
 - suspend のイメージのメモリのファイルには、ゲストのメモリ（利用者のデータを含む）が入る。保存場所の権限、Project ごとの割り当て量、消す期限を持つ。暗号化は未決とする。
 
-## 段階 0 で確かめること
+## 段階 0 の結果
 
-- Firecracker で、thin のボリュームを使った suspend と restore、フォーク（同時にいくつか）ができること。jailer の chroot の中で、ドライブを指し直してから再開できること。
-- gVisor で、rootfs と overlay の上の層を thin のボリュームに置いたまま `runsc checkpoint` と `runsc restore` ができ、ファイルの内容が保たれること。メモリのチェックポイントにファイルの内容が含まれるのか、ディスク側にだけあるのかも確かめる。
-- 差分のスナップショット（Firecracker の Diff）が、読み込んだあとに書いたページだけを含むこと。
-- 数百のマシンで thin のボリュームを持ったときの、作成、スナップショット、有効化の時間。
+[PoC の記録](../design/poc/README.md)の項目 1、2、3、5、7、8 で確かめた。
+
+- Firecracker：jailer の chroot の中で、thin のボリュームを使った suspend と restore ができ、ドライブを指し直してから再開できた。10 台の同時のフォークも 2.3 秒で終わった。
+- gVisor：thin のボリュームの上で checkpoint と restore ができた。overlay の扱いは上の決定のとおり `none` にする。
+- 差分のスナップショットには、読み込んだあとに書いたページだけが入った。
+- 試していないこと：数百のマシンで thin のボリュームを持ったときの、作成、スナップショット、有効化の時間。段階 1 の負荷試験で測る。

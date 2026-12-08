@@ -13,6 +13,8 @@ towa 自身はエージェントの段取り（どのエージェントに何を
 - [ADR 3：望む状態と操作](adr/0003-state-and-operations.md)
 - [ADR 4：環境構築済みのディスク（Image）](adr/0004-images.md)
 - [ADR 5：誰のために動いているかを egress に反映すること](adr/0005-principal-egress.md)
+- [egress の設定がマシンにどう効くか](design/egress-config.md)
+- [段階 0 の PoC の記録](design/poc/README.md)
 
 ## 責務の線引き
 
@@ -309,7 +311,6 @@ egress の段階（1e）を suspend の段階（1f）より前に置くのは、
 
 - Docker から作った Image の `Cmd` と `Entrypoint` を、起動のときに実行する選択肢を設けるか。
 - 使われなくなった Image を消す期限やポリシー。
-- dm-thin を LVM thin pool で扱うか、`dmsetup` で直接扱うか。
 - suspend のイメージのメモリのファイルを暗号化するか。
 - ノードの VMM や runsc を上げるときの、suspended のマシンの扱い。
 - suspended のマシンを戻すためのメモリの確保の方法。

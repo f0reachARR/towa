@@ -51,6 +51,14 @@ Credential を結びつけると、その値が届く宛先が増えるので、
 - slot の割り当て：上で述べた Credential。
 
 どれもマシンに明示的に結びつけた参照であり、「Principal の層」「Project の層」のような固定の段はない。
+さらに、次を約束にする（詳しくは [egress の設定がマシンにどう効くか](../design/egress-config.md)）。
+
+- profile は作成のときにマシンの欄に名前で書き込み、Project の既定が後から変わっても追従しない。
+- 期限つきの許可の ruleset は allow だけを持つ。
+- Credential の ruleset がマシンの profile か追加の ruleset に入っていなければ、結びつけを拒否する（towa が ruleset を黙って足さない）。
+- 一台のマシンに効く二つの ruleset が、同じ宛先の同じヘッダーに書く inject rule を持つ場合は拒否する。
+
+こうすると、kanata の中で順序が効く場面（inject rule と rewrite rule）が生じず、マシンに許されていることは「規則の和。deny が勝つ」だけで決まる。
 誰が何を結びつけてよいかは、towa の権限モデルで決める。
 
 ### マシンを使う人と egress の Principal が違う場合

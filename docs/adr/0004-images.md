@@ -1,6 +1,6 @@
 # 4. 環境構築済みのディスクを Image として保存し、使い回せるようにする
 
-- 状態：提案（段階 0 の PoC で確かめてから確定する）
+- 状態：承認（段階 0 の PoC の結果を反映した）
 - 日付：2026-12-08
 
 ## 背景
@@ -60,9 +60,11 @@ Dockerfile の `RUN` は利用者の任意のコードであり、ホストの D
 手順は次のとおりである。
 
 1. towa-build が、Docker を入れたビルド用の Template からマシンを作る。
-2. マシンの中で `docker build` を行い、できたイメージから `docker create` でコンテナを作って、`docker export` で tar にする。`docker inspect` でイメージの設定（`Env`、`WorkingDir`、`User`、`Cmd`、`Entrypoint`）も読む。
+2. マシンの中で `docker build --network host` を行い、できたイメージから `docker create` でコンテナを作って、`docker export` で tar にする。`docker inspect` でイメージの設定（`Env`、`WorkingDir`、`User`、`Cmd`、`Entrypoint`）も読む。
 3. towa-build が tar を towa の API で取り込み、イメージの設定を Image の属性として記録する。
 4. ビルド用のマシンを消す。
+
+`--network host` にするのは、ビルド用のマシンでは VM そのものが隔離の境界で、ビルドのコンテナごとのブリッジが要らないためである（Firecracker の CI のゲストのカーネルには iptables の `raw` テーブルがなく、ブリッジでは Docker 29 の `RUN` が失敗した）。
 
 ビルドの外への通信も、ほかのマシンと同じく kanata を通る。
 プライベートなレジストリの資格情報は、[ADR 5](0005-principal-egress.md) の Credential としてプレースホルダーで渡す。
@@ -81,7 +83,7 @@ towa の API が持つのは、tar の取り込みと commit だけである。
 また、Docker のイメージは一つのプロセスを動かす前提で作られており、init もカーネルも持たない。
 そこで、Docker から作った Image を次のように扱う。
 
-- マシンの PID 1 は towa-guest-agent とする（読み込み専用の別のドライブから起動する）。systemd を持つ Image では、systemd を起動するように Template で選べる。
+- マシンの PID 1 は towa-guest-agent とする（読み込み専用の別のドライブから起動する）。towa-guest-agent は、Image の中の道具（`ip`、sshd、シェル）に頼らない自己完結のバイナリにし、ネットワークの設定（netlink を直接使う）、PTY、exec を自分で行う。`ubuntu:24.04` のような Docker のイメージには `ip` も sshd も入っていないためである。systemd を持つ Image では、systemd を起動するように Template で選べる。
 - `Env`、`WorkingDir`、`User` は、exec と PTY セッションの既定の値にする。
 - `Cmd` と `Entrypoint` は記録するが、最初の版では起動のときに実行しない。マシンはコーディングエージェントの作業場所であって、一つのサービスを動かす箱ではないためである。
 - `/etc/hosts`、`/etc/resolv.conf`、`/etc/hostname` は、Docker がコンテナの実行時に差し込むもので、tar の中の内容は使えない。towa-guest-agent が起動のたびに書く。
@@ -94,7 +96,7 @@ towa の API が持つのは、tar の取り込みと commit だけである。
 - **プレースホルダー**：kanata のクライアントに結びついていて、新しいマシンでは使えない。towa-guest-agent は、プレースホルダーをディスクではなく tmpfs（`/run` の下）にだけ書く。
 - **towa-guest-agent 自体**：Image に入れると、その Image から作ったマシンが古い版に縛られる。towa-guest-agent は読み込み専用の別のドライブで起動のたびに渡し、Image には含めない。
 - **kanata の CA**：鍵を入れ替えると、焼き込んだ Image がすべて使えなくなる。起動のたびに towa-guest-agent が信頼ストアに入れる。
-- **machine-id と SSH のホスト鍵**：最初の起動で作り直す。
+- **machine-id、SSH のホスト鍵、ディスクに書いた CA のファイル**：そのまま commit すると新しいマシンに引き継がれる（PoC の[項目 8](../design/poc/08-images.md)）。towa-guest-agent は、towa から渡されるマシンの ID と、ディスクに記録した前回のマシンの ID が違えば、「このマシンの最初の起動」としてこれらを作り直す。Image の中の配置（ディストリビューションごとの場所の違い）に、towa-node が依存しないためである。
 - **利用者が自分で入力した資格情報**：towa は見分けられない。Image を Project の外に共有する操作は明示的にし、出どころを記録して、共有する者の判断とする。
 
 ## 結果
@@ -105,11 +107,12 @@ towa の API が持つのは、tar の取り込みと commit だけである。
 - Image は、最初の版ではノードを越えない。ノードのあいだで運ぶには、OCI のアーティファクトとしてレジストリに書き出す（段階 4）。内容のダイジェストは、書き出すときに計算する。
 - ビルドのたびにビルド用のマシンを起動し、Docker のキャッシュの Volume をつなぐ。ビルドの開始までの時間は、マシンの起動の時間だけ延びる。
 
-## 段階 0 で確かめること
+## 段階 0 の結果
 
-- 同じ ext4 の Image から、Firecracker のマシンと gVisor のマシンの両方を起動できること。できなければ、Image をランタイムクラスごとに持つ。
-- dm-thin で、子のスナップショットが残っているあいだに親のボリュームを消しても、子が壊れないこと。
-- commit した Image から作ったマシンが、新しい machine-id と新しい egress の身元で動き、元のマシンのプレースホルダーを持たないこと。
-- commit を何段も重ねた Image で、読み書きの速さが落ちないこと。
-- towa-guest-agent を PID 1 にして、Docker から作った Image（init を持たないもの）が Firecracker と gVisor の両方で起動し、tmux や開発用サーバーが動くこと。
-- Firecracker のマシンの中で Docker のビルドができ、キャッシュの Volume を別のビルド用のマシンにつなぎ直しても、キャッシュが効くこと。
+[PoC の記録](../design/poc/README.md)の項目 8 で、次を確かめた。
+
+- 同じ ext4 の Image から、Firecracker と gVisor の両方を起動できた。Image をランタイムクラスごとに持つ必要はない。
+- 子が残っているあいだに親の thin のボリュームを消しても、子は壊れなかった。commit を 30 段重ねても、読み書きの一貫した劣化は見えなかった。
+- プレースホルダーは tmpfs にだけ書くので、commit に入らなかった。machine-id、ホスト鍵、CA のファイルは入ったので、上の決定のとおり towa-guest-agent が作り直す。
+- Firecracker のマシンの中で、kanata を通して Docker のビルドができた。キャッシュの Volume を別のビルド用のマシンにつなぎ直すと、すべての手順でキャッシュが効いた（9.9 秒が 0.23 秒）。`docker inspect` の設定と `docker export` の tar から Image を作れた。
+- 試していないこと：towa-guest-agent を PID 1 にした、init を持たない Docker のイメージの起動（PoC の init はシェルスクリプトで、`ip` のないイメージではネットワークを設定できなかった）。段階 1a で towa-guest-agent を作ってから確かめる。
