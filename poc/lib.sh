@@ -36,7 +36,9 @@ thin_create() { # -> id of a new empty thin volume (inactive)
 thin_activate() { local id=$1
   [ -e "$(thin_dev "$id")" ] || sudo dmsetup create "$(thin_name "$id")" --table "0 $THIN_SECTORS thin $POOL_DEV $id"
 }
-thin_deactivate() { local id=$1; [ -e "$(thin_dev "$id")" ] && sudo dmsetup remove "$(thin_name "$id")" || true; }
+thin_deactivate() { local id=$1 i  # the VMM may still hold the device for a moment after a kill
+  for i in $(seq 1 25); do [ -e "$(thin_dev "$id")" ] || return 0; sudo udevadm settle 2>/dev/null; sudo dmsetup remove --retry "$(thin_name "$id")" 2>/dev/null && return 0; sleep 0.2; done
+  echo "thin_deactivate $id: still busy" >&2; return 1; }
 thin_snap() { # thin_snap origin_id -> new id. Suspends the origin if active.
   local o=$1 id; pool_lock; id=$(thin_next_id)
   if [ -e "$(thin_dev "$o")" ]; then
@@ -65,6 +67,16 @@ origin_id() {
     local id; id=$(thin_create); thin_activate "$id"
     sudo dd if="$IMG/rootfs.ext4" of="$(thin_dev "$id")" bs=4M conv=sparse status=none
     sudo e2fsck -fy "$(thin_dev "$id")" >/dev/null 2>&1 || true
+    thin_deactivate "$id"; echo "$id" > "$f"
+  fi
+  cat "$f"
+}
+
+builder_origin_id() {  # like origin_id, for images/builder.ext4
+  local f=$POOL_DIR/builder_origin
+  if [ ! -f "$f" ]; then
+    local id; id=$(thin_create); thin_activate "$id"
+    sudo dd if="$IMG/builder.ext4" of="$(thin_dev "$id")" bs=4M conv=sparse status=none
     thin_deactivate "$id"; echo "$id" > "$f"
   fi
   cat "$f"

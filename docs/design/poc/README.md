@@ -198,5 +198,5 @@ PoC は sagit で行う（2026-12-08 に決定）。
 | 5 | 合格（dm-thin の pool の操作を直列にする必要がある） | [05-fork-volume.md](05-fork-volume.md) |
 | 6 | 合格 | [06-kanata.md](06-kanata.md) |
 | 7 | 20 台の同時の restore が 6.6 秒で終わる | [07-mass-restore.md](07-mass-restore.md) |
-| 8 | 未実施 | |
+| 8 | 合格（towa-guest-agent は自己完結にする、commit で固有の状態を消す） | [08-images.md](08-images.md) |
 | 9 | 割り当ての変更は開いている接続にもすぐ効く | [09-kanata-secret-change.md](09-kanata-secret-change.md) |
