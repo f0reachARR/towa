@@ -196,4 +196,5 @@ PoC は sagit で行う（2026-12-08 に決定）。
 | 3 | 合格（gVisor の overlay の扱いを決め直す） | [03-gvisor-checkpoint.md](03-gvisor-checkpoint.md) |
 | 4 | 合格 | [04-coexist.md](04-coexist.md) |
 | 5 | 合格（dm-thin の pool の操作を直列にする必要がある） | [05-fork-volume.md](05-fork-volume.md) |
-| 6〜9 | 未実施 | |
+| 6 | 合格 | [06-kanata.md](06-kanata.md) |
+| 7〜9 | 未実施 | |

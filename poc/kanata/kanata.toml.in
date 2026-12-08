@@ -1,0 +1,28 @@
+# kanata settings for the stage-0 PoC (managed mode; clients come and go via the admin API).
+# @POC@ is replaced with the PoC directory by 16-kanata-up.sh.
+state_dir = "@POC@/kanata/state"
+mode = "managed"
+internal_host = "proxy.internal"
+config_file = "@POC@/scripts/kanata/config.toml"
+
+[listen]
+http = ["0.0.0.0:18080"]
+https = ["0.0.0.0:18443"]
+transparent = ["0.0.0.0:18000"]
+interception = "redirect"
+
+[admin]
+socket = "@POC@/kanata/admin.sock"
+metrics = "127.0.0.1:19090"
+
+[dns]
+mode = "fake-ip"
+listen = ["0.0.0.0:15353"]
+range = "198.18.0.0/15"
+
+[log]
+file = "@POC@/kanata/requests.jsonl"
+audit = "@POC@/kanata/audit.jsonl"
+
+[secrets]
+env_refs = ["KANATA_SECRET_"]

@@ -89,6 +89,8 @@ delete table inet $NFT_TABLE
 table inet $NFT_TABLE {
   chain input { type filter hook input priority filter - 1; policy accept;
     iifname "${IFPREFIX}*" ct state established,related accept
+    iifname "${IFPREFIX}*" tcp dport { 15353, 18000, 18080, 18443 } accept
+    iifname "${IFPREFIX}*" udp dport 15353 accept
     iifname "${IFPREFIX}*" counter drop
   }
   chain forward { type filter hook forward priority filter - 1; policy accept;
@@ -220,3 +222,22 @@ gv_bundle() { local n=$1 tid=$2 B=$RUN/gv/vm$1
   ' "$B/config.json" | sudo tee "$B/config.json.new" >/dev/null && sudo mv "$B/config.json.new" "$B/config.json"
 }
 gv_umount() { local B=$RUN/gv/vm$1; mountpoint -q "$B/rootfs" && sudo umount "$B/rootfs" || true; }
+
+# ---------- kanata ----------
+KSOCK=$POC/kanata/admin.sock
+kapi() { local method=$1 path=$2 body=${3:-}
+  curl -s --unix-socket "$KSOCK" -X "$method" "http://kanata$path" -H 'Content-Type: application/json' ${body:+-d "$body"}; }
+kanata_up() {
+  mkdir -p "$POC/kanata/state"
+  sed "s#@POC@#$POC#g" "$POC/scripts/kanata/kanata.toml.in" > "$POC/kanata/kanata.toml"
+  if ! curl -s --unix-socket "$KSOCK" http://kanata/readyz >/dev/null 2>&1; then
+    KANATA_SECRET_POC=real-secret-value-123 setsid "$BIN/kanata" run -s "$POC/kanata/kanata.toml" \
+      </dev/null >"$POC/kanata/kanata.out" 2>&1 &
+    local i; for i in $(seq 1 50); do curl -s --unix-socket "$KSOCK" http://kanata/readyz >/dev/null 2>&1 && break; sleep 0.1; done
+  fi
+  "$BIN/kanata" nft-rules -s "$POC/kanata/kanata.toml" --interface "${IFPREFIX}*" | sudo nft -f -
+}
+kanata_client() { local n=$1  # register machine n as client vm<n>
+  kapi PUT "/v1/clients/vm$n" "{\"name\":\"vm$n\",\"source\":\"$NET_PREFIX.$n.2\",\"profile\":\"poc\"}"; echo; }
+guest_trust_kanata() { local n=$1
+  guest_ssh "$n" 'curl -s http://proxy.internal/ca.pem -o /usr/local/share/ca-certificates/kanata.crt && update-ca-certificates >/dev/null 2>&1 && echo ca-installed'; }

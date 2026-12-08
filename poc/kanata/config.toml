@@ -1,0 +1,27 @@
+# Seed configuration for the PoC kanata (managed mode; clients are added at run time).
+api_version = "v1"
+
+[secret_sources.env]
+type = "env"
+
+[secrets.poc-token]
+source = "env"
+ref = "KANATA_SECRET_POC"
+
+[rulesets.poc]
+[[rulesets.poc.allow]]
+hosts = ["example.com"]
+
+[rulesets.poc.slots.token]
+placeholder = "tok_{id}"
+hints = { env = ["POC_TOKEN"] }
+
+[[rulesets.poc.inject]]
+slot = "token"
+hosts = ["postman-echo.com"]
+header = "authorization"
+
+[profiles.poc]
+rulesets = ["poc"]
+secrets = { "poc.token" = "poc-token" }
+hint = "ask for access to {host} through towa"
