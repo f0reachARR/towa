@@ -5,7 +5,7 @@
 - **ノードのプロトコル**：towa-api（段階 1a では試験用のクライアント）と towa-node のあいだ。
 - **ゲストのプロトコル**：towa-node と towa-guest-agent のあいだ。
 
-どちらも、計画で決めたとおり、自己記述の形式で別のクレートに定義し、接続の最初に版と capability を交換する（[計画](../plan.md#構成)、[教訓 11](../lessons-from-chloe.md#11-controller-と-node-のプロトコルが内部構造体の共有)、[教訓 12](../lessons-from-chloe.md#12-ゲストとのプロトコルの版が働いていない)）。
+どちらも、計画で決めたとおり、自己記述の形式で別のクレートに定義し、版をパッケージ名で表し、接続の最初に capability を交換する（[計画](../plan.md#構成)、[教訓 11](../lessons-from-chloe.md#11-controller-と-node-のプロトコルが内部構造体の共有)、[教訓 12](../lessons-from-chloe.md#12-ゲストとのプロトコルの版が働いていない)）。
 
 ## 形式と通信路
 
@@ -32,8 +32,9 @@ ADR 3 の「望む状態と世代、制御ループ、観測した状態はキ�
 
 ```proto
 service Node {
-  rpc Hello(HelloRequest) returns (HelloResponse);                 // 版、capability、runtime class と指紋
+  rpc Hello(HelloRequest) returns (HelloResponse);                 // capability、runtime class と指紋、容量
   rpc PutMachine(PutMachineRequest) returns (PutMachineResponse);  // 宣言。冪等
+  rpc ForgetMachine(ForgetMachineRequest) returns (ForgetMachineResponse); // 消したマシンの tombstone を捨てる
   rpc GetState(GetStateRequest) returns (NodeState);               // 全体と revision
   rpc Watch(WatchRequest) returns (stream Event);                  // revision より後の変化
   rpc StartOperation(StartOperationRequest) returns (Operation);   // 状態でない行為
@@ -44,7 +45,7 @@ service Node {
 - `runtime_class` と `image_id` は作るときに決まり、変えた宣言は `INVALID_SPEC` で断る。`resources` と `network` は停止しているあいだだけ変えられる。
 - 宣言を受け付けたことと、寄せ終えたことは別である。`PutMachine` はすぐに返り、寄せ終えたかは `MachineStatus` の `observed_generation` で分かる。
 - towa-node は宣言を自分の永続的な状態に書いてから返す。towa-node を再起動しても、宣言を失わない。
-- 消したマシンは、`id` と世代だけを tombstone として残す。消したあとに古い宣言が届いても、マシンを作り直さない。
+- 消したマシンは、`id` と世代だけを tombstone として残す。消したあとに古い宣言が届いても、マシンを作り直さない。tombstone は、towa-api が `ForgetMachine` を呼んだときに捨てる。時間で捨てると、長く切れていた towa-api が古い宣言を送り直したときにマシンが作り直されるためである。
 - マシン、Image、操作、ノードの状態の変化は、ノードの中で一つの連番（`revision`）を持つ。towa-api は接続のたびに `GetState` で全体とその時点の `revision` を取り、`Watch` でその後の変化を受ける。マシンと操作で流れを分けると、二つの流れのあいだの前後が分からなくなるので、一つにした。`revision` が古すぎれば `REVISION_EXPIRED` で断り、towa-api は `GetState` からやり直す。
 
 ### 状態でない行為は操作にする
@@ -76,7 +77,7 @@ exec の流れの最初のメッセージは、新しく始める `start` か、
 
 | 種類 | 意味 |
 | --- | --- |
-| `PROTOCOL_MISMATCH` | 双方の対応する版が重ならない |
+| `NOT_DELETED` | 消し終えていないマシンを `ForgetMachine` しようとした |
 | `ALREADY_EXISTS` | 同じ ID で、中身の違う宣言や操作が来た |
 | `STALE_GENERATION` | すでに受け付けたものより古い世代の宣言 |
 | `INVALID_SPEC` | 変えられないフィールドを変えた、値が範囲外など |
@@ -97,7 +98,7 @@ exec の流れの最初のメッセージは、新しく始める `start` か、
 
 ```proto
 service Guest {
-  rpc Hello(HelloRequest) returns (HelloResponse);                         // 版、capability、マシンの ID
+  rpc Hello(HelloRequest) returns (HelloResponse);                         // capability、マシンの ID
   rpc Configure(ConfigureRequest) returns (ConfigureResponse);             // ネットワーク、時刻、名前解決、CA、環境変数、ファイル
   rpc NotifyRestored(NotifyRestoredRequest) returns (NotifyRestoredResponse); // restore とフォークのフック
   rpc Exec(stream ExecRequest) returns (stream ExecResponse);              // 最初が start か attach
@@ -116,12 +117,13 @@ exec のメッセージはノードの `Data.Exec` と同じ形にするが、�
 ## 互換の約束と、その試験
 
 - protobuf のフィールドは消さず、番号を再利用しない。互換を壊す変更は CI でスキーマの比較（`buf breaking` など）にかけて止める。
-- 接続の最初の `Hello` で、双方が対応するプロトコルの版の範囲を出し合い、重なる最大の版を使う。重ならなければ、種類つきの誤りで断る。
+- 版は protobuf のパッケージ名（`towa.node.v1`、`towa.guest.v1`）で表す。gRPC は呼び出しごとに独立していて、「接続の最初に版を決める」ことを強制できないためである。互換を壊す変更は `v2` のサービスとして並べて出し、古い相手がいるあいだは両方を待ち受ける。towa-guest-agent は initramfs に入るので、古いマシンの中には古い版だけを話すものが残り、towa-node は対応する版のサービスを順に試す。
+- `Hello` は版を交渉せず、相手の capability と、ノードなら runtime class と容量を知るためだけに使う。
 - capability は文字列の集まりにし、知らない capability は無視する。
 
 契約の試験は、少なくとも次を CI で確かめる。
 
-- `Hello` の版の交渉（重なる場合、重ならない場合）。
+- `v1` の中で互換を壊していないこと（`buf breaking`）。
 - 古い towa-guest-agent（前の版のバイナリ）と新しい towa-node の組み合わせで、マシンを起動して exec できること。suspend から戻したマシンは古い towa-guest-agent を抱え続けるので、この組み合わせは普通に起きる。
 - ノードのプロトコルの宣言の冪等性（同じ世代の送り直し、古い世代の拒否）と、`GetState` からの取り直し。
 
@@ -130,5 +132,11 @@ exec のメッセージはノードの `Data.Exec` と同じ形にするが、�
 
 ## 決めること
 
-- gRPC と tonic で進めることは決めた。proto のインターフェースは確認待ち。
-- KVM が要る試験は、当面は手元から sagit で回す。CI の場所は後で決める。
+次のことは決めた。
+
+- gRPC と tonic で、宣言的なノードのプロトコルにする。インターフェースは `proto/` の案で進める。
+- 版はパッケージ名で表す。
+- tombstone は towa-api の `ForgetMachine` で捨てる。
+- Image の ID は towa-api が決める。digest から決めると、同じ中身の取り込みが一つにまとまる代わりに、タグや commit の系譜（ADR 4）を ID で区別できなくなる。
+
+KVM が要る試験は、当面は手元から sagit で回す。CI の場所は後で決める。

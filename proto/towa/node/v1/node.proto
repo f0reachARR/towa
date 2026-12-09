@@ -2,6 +2,7 @@
 // 設計は docs/design/protocols.md。
 //
 // 約束：
+// - 版はパッケージ名で表す。v1 の中では互換を壊さない（buf breaking）。壊すときは v2 を並べる。
 // - フィールドは消さず、番号を再利用しない。消すときは reserved にする。
 // - Firecracker、gVisor、dm-thin、jailer、netns、ノードの上のアドレスの言葉を出さない。
 // - 誤りは gRPC の状態の符号に加え、details に towa.node.v1.ErrorDetail を一つ入れる。
@@ -13,12 +14,16 @@ import "google/protobuf/timestamp.proto";
 
 // 状態の宣言と、その報告。
 service Node {
-  // 接続の最初に一度呼ぶ。版の交渉と、ノードが申告する能力。
+  // 接続の最初に呼ぶ。ノードが申告する能力。版の交渉はしない。
   rpc Hello(HelloRequest) returns (HelloResponse);
 
   // マシンの望む状態の宣言。同じ id と generation なら何度送っても同じ結果。
   // 永続的な状態に書いてから返る。寄せ終えたかは Watch の observed_generation で見る。
   rpc PutMachine(PutMachineRequest) returns (PutMachineResponse);
+
+  // 消し終えたマシン（PHASE_DELETED）の tombstone を捨てる。知らない id は成功として扱う。
+  // 消し終えていなければ NOT_DELETED。捨てたあとは、同じ id の宣言を新しいマシンとして扱う。
+  rpc ForgetMachine(ForgetMachineRequest) returns (ForgetMachineResponse);
 
   // ノードが持つもの全体と、その時点の revision。接続のたびに、Watch の前に呼ぶ。
   rpc GetState(GetStateRequest) returns (NodeState);
@@ -32,20 +37,14 @@ service Node {
   rpc StartOperation(StartOperationRequest) returns (Operation);
 }
 
-// ---- 版の交渉 ----
-
-message ProtocolRange {
-  uint32 min = 1;
-  uint32 max = 2;
-}
+// ---- 能力 ----
 
 message HelloRequest {
-  ProtocolRange protocol = 1;
-  repeated string capabilities = 2;  // 呼ぶ側が使える機能。知らないものは無視する。
+  repeated string capabilities = 1;  // 呼ぶ側が使える機能。知らないものは無視する。
 }
 
 message HelloResponse {
-  uint32 protocol = 1;               // 選ばれた版（重なる最大）。重ならなければ PROTOCOL_MISMATCH。
+  reserved 1;
   string node_id = 2;                // ノードの不透明な ID。再起動しても変わらない。
   string node_version = 3;           // 表示用。判断には使わない。
   repeated string capabilities = 4;  // ノード全体の機能（例："exec"、"image.import.oci"）。
@@ -83,6 +82,12 @@ message PutMachineRequest {
 message PutMachineResponse {
   uint64 accepted_generation = 1;
 }
+
+message ForgetMachineRequest {
+  string id = 1;
+}
+
+message ForgetMachineResponse {}
 
 message MachineSpec {
   string id = 1;                     // towa-api の不透明な ID。再利用しない。
@@ -275,7 +280,7 @@ message ErrorDetail {
 
 enum ErrorKind {
   ERROR_KIND_UNSPECIFIED = 0;
-  ERROR_KIND_PROTOCOL_MISMATCH = 1;  // 版が重ならない。
+  reserved 1;
   ERROR_KIND_ALREADY_EXISTS = 2;     // 同じ id で中身の違う宣言や操作。
   ERROR_KIND_STALE_GENERATION = 3;   // 受け付けたものより古い世代。
   ERROR_KIND_INVALID_SPEC = 4;       // 変えられないフィールドを変えた、値が範囲外など。
@@ -293,4 +298,5 @@ enum ErrorKind {
   ERROR_KIND_MACHINE_NOT_RUNNING = 15;
   ERROR_KIND_EXEC_NOT_FOUND = 16;    // attach した exec_id がない。
   ERROR_KIND_SPAWN_FAILED = 17;      // コマンドが見つからない、ユーザーがいないなど。
+  ERROR_KIND_NOT_DELETED = 18;       // 消し終えていないマシンを ForgetMachine しようとした。
 }

@@ -3,6 +3,7 @@
 // 設計は docs/design/protocols.md、ADR 4。
 //
 // 約束：
+// - 版はパッケージ名で表す。v1 の中では互換を壊さない。壊すときは v2 を並べ、towa-node は対応する版を順に試す。
 // - 接続はいつ切れてもよい（restore で vsock の接続はすべて閉じる）。towa-node はつなぎ直して Hello からやり直す。
 // - towa-guest-agent が報告する版や状態は、セキュリティの判断に使わない。
 // - suspend から戻したマシンは古い towa-guest-agent を抱え続けるので、新しい towa-node は古い版とも話す。
@@ -27,18 +28,13 @@ service Guest {
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
 }
 
-message ProtocolRange {
-  uint32 min = 1;
-  uint32 max = 2;
-}
-
 message HelloRequest {
-  ProtocolRange protocol = 1;
+  reserved 1;
   string machine_id = 2;             // towa-node が知っているマシンの ID。
 }
 
 message HelloResponse {
-  uint32 protocol = 1;
+  reserved 1;
   string agent_version = 2;          // 表示用。
   repeated string capabilities = 3;  // 例："exec"、"configure.ca"。知らないものは無視する。
   // ゲストのディスクに記録された、前回このディスクで動いたマシンの ID。
@@ -168,7 +164,7 @@ message ErrorDetail {
 
 enum ErrorKind {
   ERROR_KIND_UNSPECIFIED = 0;
-  ERROR_KIND_PROTOCOL_MISMATCH = 1;  // 版が重ならない。
+  reserved 1;
   ERROR_KIND_INVALID_ARGUMENT = 2;   // 設定の値が不正（アドレスの形、/run の外のファイルなど）。
   ERROR_KIND_EXEC_NOT_FOUND = 3;     // attach した exec_id がない（再起動で消えたなど）。
   ERROR_KIND_SPAWN_FAILED = 4;       // コマンドが見つからない、ユーザーがいないなど。
