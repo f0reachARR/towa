@@ -274,6 +274,7 @@ impl Drop for Host {
 struct Fc {
     host: Host,
     db: PathBuf,
+    config: Config,
     node: Node,
     server: tokio::task::JoinHandle<()>,
     client: NodeClient<Channel>,
@@ -310,6 +311,7 @@ impl Fetch for TestFetch {
 async fn serve_fc(
     host: &Host,
     db: &Path,
+    config: Config,
 ) -> (Node, tokio::task::JoinHandle<()>, NodeClient<Channel>, Data) {
     // Store first, so the node id exists before the pool is stamped.
     Store::open(db).unwrap().node_id().unwrap();
@@ -331,7 +333,7 @@ async fn serve_fc(
         Arc::new(TestFetch),
         host.dir.join("work"),
     ));
-    serve_any(db, runtimes, images, fc_node_config()).await
+    serve_any(db, runtimes, images, config).await
 }
 
 impl Fc {
@@ -340,11 +342,16 @@ impl Fc {
     }
 
     async fn with_host(host: Host) -> Self {
+        Self::with_config(host, fc_node_config()).await
+    }
+
+    async fn with_config(host: Host, config: Config) -> Self {
         let db = host.dir.join("state.db");
-        let (node, server, client, data) = serve_fc(&host, &db).await;
+        let (node, server, client, data) = serve_fc(&host, &db, config.clone()).await;
         Fc {
             host,
             db,
+            config,
             node,
             server,
             client,
@@ -356,7 +363,8 @@ impl Fc {
     async fn restart(&mut self) {
         self.node.shutdown();
         self.server.abort();
-        let (node, server, client, data) = serve_fc(&self.host, &self.db).await;
+        let (node, server, client, data) =
+            serve_fc(&self.host, &self.db, self.config.clone()).await;
         self.node = node;
         self.server = server;
         self.client = client;
@@ -1791,4 +1799,391 @@ async fn large_writes_repeat() {
         !console.contains("starting it again"),
         "the agent restarted: {console}"
     );
+}
+
+/// kanata, run as the service of its own it is in production, for one test; and the host's
+/// rules for the machines' links, removed with it.
+struct KanataService {
+    child: std::process::Child,
+    dir: PathBuf,
+    settings: PathBuf,
+    table: String,
+}
+
+impl KanataService {
+    /// The secret the guests must never see.
+    const SECRET: &'static str = "real-secret-4242";
+
+    fn start(host: &Host, upstream: std::net::SocketAddr) -> Self {
+        let dir = host.dir.join("kanata");
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("kanata.toml");
+        std::fs::write(
+            &settings,
+            format!(
+                r#"state_dir = "{d}/state"
+mode = "managed"
+internal_host = "proxy.internal"
+[listen]
+http = ["0.0.0.0:{base}0"]
+https = ["0.0.0.0:{base}1"]
+transparent = ["0.0.0.0:{base}2"]
+interception = "redirect"
+[admin]
+socket = "{d}/admin.sock"
+[dns]
+mode = "fake-ip"
+listen = ["0.0.0.0:{base}3"]
+[private]
+allow = ["127.0.0.0/8"]
+own = ["10.77.0.0/16"]
+[upstream]
+connect_to = ["echo.test:80={upstream}"]
+[secrets]
+env_refs = ["KANATA_SECRET_"]
+[log]
+file = "{d}/requests.jsonl"
+"#,
+                d = dir.display(),
+                base = Self::port_base(),
+            ),
+        )
+        .unwrap();
+        let log = std::fs::File::create(dir.join("kanata.log")).unwrap();
+        let child = Command::new(env("TOWA_KANATA_BIN"))
+            .args(["run", "-s"])
+            .arg(&settings)
+            .env("KANATA_SECRET_TOKEN", Self::SECRET)
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let k = KanataService {
+            child,
+            dir,
+            settings,
+            table: format!("{}-egress", host.prefix),
+        };
+        for _ in 0..100 {
+            if k.socket().exists() {
+                return k;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("kanata did not start: {}", k.log());
+    }
+
+    /// kanata's listeners at <base>0..<base>3, apart for each run.
+    fn port_base() -> u32 {
+        1900 + std::process::id() % 100
+    }
+
+    fn ports() -> Vec<u16> {
+        (0..4)
+            .map(|i| (Self::port_base() * 10 + i) as u16)
+            .collect()
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.dir.join("admin.sock")
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("kanata.log")).unwrap_or_default()
+    }
+
+    async fn config(&self, db: &Path) -> Config {
+        let prefix = format!("e{}", std::process::id() % 100_000);
+        let tables = towa_node::runtime::net::load_host_rules(
+            &env("TOWA_KANATA_BIN"),
+            &self.settings,
+            &prefix,
+            &Self::ports(),
+            &self.table,
+        )
+        .await
+        .unwrap();
+        let kanata: Arc<dyn towa_node::egress::Kanata> =
+            Arc::new(towa_node::egress::HttpKanata::new(self.socket()));
+        let egress = towa_node::egress::Egress::open(kanata, Store::open(db).unwrap()).unwrap();
+        Config {
+            egress: Some(towa_node::node::EgressSettings {
+                egress,
+                link_prefix: prefix,
+                ca_pem: std::fs::read(self.dir.join("state/ca.pem")).unwrap(),
+                internal_host: "proxy.internal".into(),
+                tables,
+            }),
+            ..fc_node_config()
+        }
+    }
+}
+
+impl Drop for KanataService {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = Command::new("nft")
+            .args(["delete", "table", "inet", &self.table])
+            .status();
+        let _ = Command::new("nft")
+            .args(["delete", "table", "inet", "kanata"])
+            .status();
+    }
+}
+
+/// An upstream on the host's loopback that answers each request with the request's head, as
+/// it arrived.
+async fn echo_upstream() -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    head.len()
+                );
+                let _ = s.write_all(reply.as_bytes()).await;
+                let _ = s.write_all(&head).await;
+            });
+        }
+    });
+    addr
+}
+
+fn egress_config(
+    version: u64,
+    machines: &[&str],
+    with_secret: bool,
+) -> towa_node_proto::v1::EgressConfig {
+    use towa_node_proto::v1::MachineEgress;
+    towa_node_proto::v1::EgressConfig {
+        version,
+        shared_json: serde_json::json!({
+            "secret_sources": {"env": {"type": "env"}},
+            "secrets": {"tok": {"source": "env", "ref": "KANATA_SECRET_TOKEN"}},
+            "rulesets": {"web": {
+                "slots": {"token": {"placeholder": "tok_{id}", "hints": {"env": ["TOKEN"]}}},
+                "allow": [{"hosts": ["echo.test"], "allow_private": true}],
+                "inject": [{"slot": "token", "hosts": ["echo.test"], "header": "authorization"}],
+            }},
+            "profiles": {"web": {"rulesets": ["web"]}},
+        })
+        .to_string(),
+        machines: machines
+            .iter()
+            .map(|id| {
+                let mut m = MachineEgress {
+                    profile: "web".into(),
+                    ..Default::default()
+                };
+                if with_secret {
+                    m.secrets.insert("web.token".into(), "tok".into());
+                }
+                (id.to_string(), m)
+            })
+            .collect(),
+    }
+}
+
+async fn put_egress(h: &mut Fc, c: towa_node_proto::v1::EgressConfig) {
+    let version = c.version;
+    h.client
+        .put_egress(towa_node_proto::v1::PutEgressRequest { config: Some(c) })
+        .await
+        .unwrap();
+    h.wait_for("the egress configuration applied", 30, |s| {
+        s.node
+            .as_ref()
+            .and_then(|n| n.egress.as_ref())
+            .is_some_and(|e| e.applied_version >= version)
+    })
+    .await;
+}
+
+/// Runs `script` in the machine with sh and returns its standard output (exit status ignored).
+async fn sh_on(h: &mut Fc, id: &str, script: &str) -> String {
+    exec_on(h, id, &["sh", "-c", &format!("{script}; true")]).await
+}
+
+/// Stage 1e on a real host: machines of both classes go out only through kanata, which kanata
+/// takes as theirs; what it refuses is read back as denials; the placeholder in the guest
+/// becomes the real value only on the way out; and once the assignment is gone, it is not
+/// replaced any more.
+#[tokio::test]
+async fn machines_go_out_only_through_kanata() {
+    if !enabled() || std::env::var("TOWA_KANATA_BIN").is_err() {
+        eprintln!("skipped: TOWA_KANATA_BIN is not set");
+        return;
+    }
+    let Ok(caps) = std::env::var("TOWA_FC_REGISTRY_IMAGE") else {
+        eprintln!("skipped: TOWA_FC_REGISTRY_IMAGE is not set");
+        return;
+    };
+    let net_image = caps.replace("/caps:", "/net:");
+    let host = Host::new();
+    let upstream = echo_upstream().await;
+    let kanata = KanataService::start(&host, upstream);
+    let db = host.dir.join("state.db");
+    let config = kanata.config(&db).await;
+    let mut h = Fc::with_config(host, config).await;
+    import(&mut h, "net", &net_image).await;
+
+    let mut classes = vec![FC_CLASS];
+    if gvisor_enabled() {
+        classes.push(GV_CLASS);
+    }
+    let ids: Vec<String> = classes.iter().map(|c| format!("e-{c}")).collect();
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    put_egress(&mut h, egress_config(1, &id_refs, true)).await;
+    for (class, id) in classes.iter().zip(&ids) {
+        let mut s = class_spec(class, id, 1, DesiredState::Running);
+        s.image_id = "net".into();
+        s.network = Some(NetworkSpec {
+            mode: EgressMode::Managed as i32,
+        });
+        h.put(s).await;
+    }
+    for id in &ids {
+        h.wait_machine(id, "running", |m| reconciled(m, 1, Phase::Running))
+            .await;
+    }
+
+    for id in &ids {
+        eprintln!("--- {id}");
+        // kanata's CA is trusted, and kanata takes the traffic as the machine's.
+        let who = sh_on(
+            &mut h,
+            id,
+            "curl -sS -m 10 https://proxy.internal/v1/whoami 2>&1",
+        )
+        .await;
+        assert!(
+            who.contains(id.as_str()),
+            "{id}: whoami: {who}\n{}",
+            kanata.log()
+        );
+        // The guest holds a placeholder; the upstream gets the real value.
+        let token = sh_on(&mut h, id, "printenv TOKEN").await;
+        assert!(token.trim().starts_with("tok_"), "{id}: TOKEN={token}");
+        assert!(!token.contains(KanataService::SECRET));
+        let seen = sh_on(
+            &mut h,
+            id,
+            "curl -sS -m 10 -H \"authorization: Bearer $TOKEN\" http://echo.test/ 2>&1",
+        )
+        .await;
+        assert!(
+            seen.contains(&format!("Bearer {}", KanataService::SECRET)),
+            "{id}: the upstream saw: {seen}\n{}",
+            kanata.log()
+        );
+        let env_all = sh_on(
+            &mut h,
+            id,
+            "cat /proc/1/environ /proc/self/environ | tr '\\0' '\\n'",
+        )
+        .await;
+        assert!(
+            !env_all.contains(KanataService::SECRET),
+            "{id}: the secret is in the guest"
+        );
+        // What the rules do not allow is refused, and an address bypasses nothing.
+        let code = sh_on(
+            &mut h,
+            id,
+            "curl -s -o /dev/null -w '%{http_code}' -m 10 http://blocked.test/",
+        )
+        .await;
+        assert_eq!(code.trim(), "403", "{id}: blocked.test answered {code}");
+        let direct = sh_on(
+            &mut h,
+            id,
+            "curl -s -o /dev/null -w '%{http_code}' -m 10 http://1.1.1.1/",
+        )
+        .await;
+        assert_ne!(direct.trim(), "200", "{id}: reached 1.1.1.1 directly");
+    }
+    // The refusals, read back by cursor.
+    let page = h
+        .client
+        .read_denials(towa_node_proto::v1::ReadDenialsRequest {
+            after: 0,
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    for id in &ids {
+        assert!(
+            page.records
+                .iter()
+                .any(|r| r.client == *id && r.record_json.contains("blocked.test")),
+            "{id}: no denial for blocked.test: {page:#?}"
+        );
+    }
+
+    // The assignment taken away: the placeholder goes out as it is.
+    put_egress(&mut h, egress_config(2, &id_refs, false)).await;
+    for id in &ids {
+        let seen = sh_on(
+            &mut h,
+            id,
+            "curl -sS -m 10 -H \"authorization: Bearer $TOKEN\" http://echo.test/ 2>&1",
+        )
+        .await;
+        assert!(
+            !seen.contains(KanataService::SECRET),
+            "{id}: still replaced after the assignment went: {seen}"
+        );
+    }
+
+    // A towa-node restart: the guests are configured and checked again, and still go out.
+    h.restart().await;
+    for id in &ids {
+        h.wait_machine(id, "running after the restart", |m| {
+            reconciled(m, 1, Phase::Running)
+        })
+        .await;
+        let who = sh_on(
+            &mut h,
+            id,
+            "curl -sS -m 10 https://proxy.internal/v1/whoami 2>&1",
+        )
+        .await;
+        assert!(
+            who.contains(id.as_str()),
+            "{id}: whoami after the restart: {who}"
+        );
+    }
+
+    for (class, id) in classes.iter().zip(&ids) {
+        let mut s = class_spec(class, id, 2, DesiredState::Deleted);
+        s.image_id = "net".into();
+        s.network = Some(NetworkSpec {
+            mode: EgressMode::Managed as i32,
+        });
+        h.put(s).await;
+    }
+    for id in &ids {
+        h.wait_machine(id, "deleted", |m| m.phase() == Phase::Deleted)
+            .await;
+    }
+    let netns = sh("ip netns list");
+    assert!(!netns.contains(&h.host.prefix), "netns left: {netns}");
+    drop(kanata);
 }

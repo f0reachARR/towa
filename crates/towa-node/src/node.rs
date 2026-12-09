@@ -103,6 +103,10 @@ struct Inner {
     machines_changed: Notify,
     /// Set to stop every task of this node.
     shutdown: watch::Sender<bool>,
+    /// Machines with egress whose guest was configured and checked since they started under
+    /// this process. One running without it (towa-node restarted between its start and the
+    /// check) is configured and checked again.
+    egress_checked: Mutex<HashSet<String>>,
 }
 
 struct State {
@@ -211,6 +215,7 @@ impl Node {
                 wakers: Mutex::new(HashMap::new()),
                 machines_changed: Notify::new(),
                 shutdown: watch::channel(false).0,
+                egress_checked: Mutex::new(HashSet::new()),
             }),
         };
         if let Some(e) = &node.inner.config.egress {
@@ -766,8 +771,10 @@ impl Node {
         let desired = record.spec.desired();
         for _ in 0..MAX_ACTIONS {
             let action = match (desired, observed) {
-                (DesiredState::Running, Observed::Running)
-                | (DesiredState::Stopped, Observed::Stopped)
+                (DesiredState::Running, Observed::Running) => {
+                    return self.egress_recheck(&rt, record).await.map(|()| Step::Done);
+                }
+                (DesiredState::Stopped, Observed::Stopped)
                 | (DesiredState::Deleted, Observed::Absent) => return Ok(Step::Done),
                 (DesiredState::Running | DesiredState::Stopped, Observed::Absent) => Action::Create,
                 (DesiredState::Running, Observed::Stopped) => Action::Start,
@@ -780,6 +787,9 @@ impl Node {
                     ));
                 }
             };
+            if !matches!(action, Action::Create) {
+                self.inner.egress_checked.lock().unwrap().remove(id);
+            }
             let result = match action {
                 Action::Create => {
                     if let Some(waiting) = self.reserve_create(&record.spec)? {
@@ -805,7 +815,7 @@ impl Node {
                     };
                     match rt.start(&record.spec, net.as_ref()).await {
                         Ok(()) => match (&net, self.egress_of(&record.spec)) {
-                            (Some(n), Some(e)) => self.egress_configure(&rt, e, id, n).await,
+                            (Some(n), Some(e)) => self.egress_configure(&rt, e, id, n.addr).await,
                             _ => Ok(()),
                         },
                         Err(f) => Err(f),
@@ -870,6 +880,32 @@ impl Node {
         }))
     }
 
+    /// A running machine with egress not checked under this process: configured and checked
+    /// again (see `egress_checked`).
+    async fn egress_recheck(
+        &self,
+        rt: &Arc<dyn Runtime>,
+        record: &MachineRecord,
+    ) -> Result<(), Failure> {
+        let id = record.id();
+        let Some(e) = self.egress_of(&record.spec) else {
+            return Ok(());
+        };
+        if self.inner.egress_checked.lock().unwrap().contains(id) {
+            return Ok(());
+        }
+        let Some(addr) = e.egress.address(id) else {
+            // Running with egress but without an address: it cannot have gone out. Stopped, and
+            // started again through the usual steps.
+            rt.stop(id).await?;
+            return Err(Failure::retry(
+                ErrorKind::NodeUnhealthy,
+                "a machine with egress ran without an address",
+            ));
+        };
+        self.egress_configure(rt, e, id, addr).await
+    }
+
     /// Configures the guest of a machine just started with egress, and checks from inside that
     /// kanata takes its traffic as the machine's. On failure the machine is stopped: it is not
     /// running until this holds.
@@ -878,7 +914,7 @@ impl Node {
         rt: &Arc<dyn Runtime>,
         e: &EgressSettings,
         id: &str,
-        net: &crate::runtime::Net,
+        addr: crate::egress::Address,
     ) -> Result<(), Failure> {
         use towa_guest_proto::v1 as guest;
         let check = async {
@@ -893,13 +929,14 @@ impl Node {
                 .configure(
                     id,
                     guest::ConfigureRequest {
-                        network: Some(guest::Network {
+                        // gVisor's netstack takes its address from the sandbox's netns.
+                        network: rt.guest_sets_network().then(|| guest::Network {
                             address_cidr: crate::egress::GUEST_CIDR.into(),
                             gateway: crate::egress::GUEST_GATEWAY.into(),
                             mtu: 0,
                         }),
                         dns: Some(guest::Dns {
-                            nameservers: vec![net.addr.host().to_string()],
+                            nameservers: vec![addr.host().to_string()],
                             search: vec![],
                         }),
                         ca: Some(guest::CaBundle {
@@ -923,7 +960,14 @@ impl Node {
             Ok(())
         };
         match check.await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.inner
+                    .egress_checked
+                    .lock()
+                    .unwrap()
+                    .insert(id.to_owned());
+                Ok(())
+            }
             Err(f) => {
                 if let Err(s) = rt.stop(id).await {
                     tracing::warn!(machine = %id, error = %s.detail.message, "stopping after a failed egress check");

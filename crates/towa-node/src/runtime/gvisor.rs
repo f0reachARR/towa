@@ -621,6 +621,10 @@ impl Gvisor {
 
 #[async_trait]
 impl Runtime for Gvisor {
+    fn guest_sets_network(&self) -> bool {
+        false
+    }
+
     fn class(&self) -> RuntimeClass {
         RuntimeClass {
             name: self.cfg.class.clone(),

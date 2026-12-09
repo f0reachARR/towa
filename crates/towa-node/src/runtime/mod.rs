@@ -94,6 +94,12 @@ pub trait Runtime: Send + Sync + 'static {
         })
     }
 
+    /// Whether the guest agent sets the guest's address and route itself (Configure's
+    /// `network`). Not in gVisor, whose netstack takes them from the sandbox's netns.
+    fn guest_sets_network(&self) -> bool {
+        true
+    }
+
     /// The guest's capabilities (Hello).
     async fn guest_capabilities(&self, id: &str) -> Result<Vec<String>> {
         let ch = self.guest(id).await?;

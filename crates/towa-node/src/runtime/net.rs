@@ -109,7 +109,7 @@ async fn uplink(ns: &str, prefix: &str, addr: Address) -> Result<()> {
     let src = addr.source().to_string();
     let rules = format!(
         "table ip towa {{ chain post {{ type nat hook postrouting priority srcnat; policy accept; \
-         ip saddr {GUEST_NET} oifname \"{UPLINK}\" snat to {src} }} }}"
+         ip saddr {GUEST_NET} oifname \"{UPLINK}\" snat to {src}; }} }}"
     );
     run("ip", &["netns", "exec", ns, "nft", &rules]).await?;
     Ok(())
@@ -223,6 +223,62 @@ pub fn towa_rules(table: &str, prefix: &str, kanata_ports: &[u16]) -> String {
          \x20 }}\n\
          }}\n"
     )
+}
+
+/// Loads the host's rules for the machines' links: kanata's interception (`kanata nft-rules`
+/// for the links `<prefix>*`), then towa's table (`inet <table>`), which drops whatever kanata
+/// does not take. Returns the tables a start checks for.
+///
+/// Docker's FORWARD policy needs nothing: the machines' traffic ends on the host (kanata's
+/// listeners), never forwarded.
+pub async fn load_host_rules(
+    kanata: &std::path::Path,
+    settings: &std::path::Path,
+    prefix: &str,
+    kanata_ports: &[u16],
+    table: &str,
+) -> std::result::Result<Vec<String>, String> {
+    use tokio::io::AsyncWriteExt;
+    let out = tokio::process::Command::new(kanata)
+        .args(["nft-rules", "-s"])
+        .arg(settings)
+        .args(["--interface", &format!("{prefix}*")])
+        .output()
+        .await
+        .map_err(|e| format!("{}: {e}", kanata.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "kanata nft-rules: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let ours = towa_rules(table, prefix, kanata_ports);
+    for rules in [out.stdout, ours.into_bytes()] {
+        let mut nft = tokio::process::Command::new("nft")
+            .args(["-f", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("nft: {e}"))?;
+        let mut stdin = nft.stdin.take().expect("piped");
+        stdin
+            .write_all(&rules)
+            .await
+            .map_err(|e| format!("nft: {e}"))?;
+        drop(stdin);
+        let done = nft
+            .wait_with_output()
+            .await
+            .map_err(|e| format!("nft: {e}"))?;
+        if !done.status.success() {
+            return Err(format!(
+                "nft: {}",
+                String::from_utf8_lossy(&done.stderr).trim()
+            ));
+        }
+    }
+    Ok(vec!["inet kanata".into(), format!("inet {table}")])
 }
 
 /// Whether a table is loaded.

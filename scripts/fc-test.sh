@@ -29,6 +29,14 @@ rsync -a "$root/scripts/fc-test/registry.sh" "$HOST:towa-test/registry.sh"
 registry_image=$(ssh "$HOST" bash towa-test/registry.sh up)
 trap 'ssh "$HOST" bash towa-test/registry.sh down' EXIT
 cargo build -q --release -p towa-node --bin towa-node --manifest-path "$root/Cargo.toml"
+# kanata for the egress test (stage 1e): a checkout beside this one, or TOWA_KANATA_DIR.
+kanata_dir=${TOWA_KANATA_DIR:-$root/../kanata}
+kanata_env=""
+if [ -d "$kanata_dir" ]; then
+  cargo build -q --release -p kanata --manifest-path "$kanata_dir/Cargo.toml"
+  rsync -a "$kanata_dir/target/release/kanata" "$HOST:towa-test/kanata"
+  kanata_env="TOWA_KANATA_BIN=\$HOME/towa-test/kanata"
+fi
 rsync -a "$test_bin" "$HOST:towa-test/firecracker-test"
 rsync -a "$root/target/release/towa-node" "$HOST:towa-test/towa-node"
 rsync -a "$root/target/initramfs.cpio.gz" "$HOST:towa-test/initramfs.cpio.gz"
@@ -37,5 +45,5 @@ rsync -a "$root/target/x86_64-unknown-linux-musl/release/towa-guest-agent" "$HOS
 [ -n "$old_env" ] && rsync -a "$root/target/initramfs-old.cpio.gz" "$HOST:towa-test/initramfs-old.cpio.gz"
 ssh "$HOST" "cd towa-test && sudo env TOWA_FC_TEST=1 ${TOWA_FC_REPEAT:+TOWA_FC_REPEAT=$TOWA_FC_REPEAT} \
   TOWA_FC_BIN=$REMOTE_BIN TOWA_FC_KERNEL=$REMOTE_KERNEL TOWA_FC_IMAGE=$REMOTE_IMAGE \
-  TOWA_FC_INITRAMFS=\$HOME/towa-test/initramfs.cpio.gz TOWA_FC_REGISTRY_IMAGE=$registry_image TOWA_NODE_BIN=\$HOME/towa-test/towa-node TOWA_GV_RUNSC=\$HOME/towa-poc/bin/runsc TOWA_GV_AGENT=\$HOME/towa-test/towa-guest-agent $old_env RUST_BACKTRACE=${RUST_BACKTRACE:-0} \
+  TOWA_FC_INITRAMFS=\$HOME/towa-test/initramfs.cpio.gz TOWA_FC_REGISTRY_IMAGE=$registry_image TOWA_NODE_BIN=\$HOME/towa-test/towa-node TOWA_GV_RUNSC=\$HOME/towa-poc/bin/runsc TOWA_GV_AGENT=\$HOME/towa-test/towa-guest-agent $old_env $kanata_env RUST_BACKTRACE=${RUST_BACKTRACE:-0} \
   ./firecracker-test --nocapture --test-threads=1 ${1:-}"
