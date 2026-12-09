@@ -39,7 +39,8 @@ use towa_guest_proto::v1::guest_client::GuestClient;
 use towa_guest_proto::v1::{HelloRequest, ShutdownRequest};
 use towa_node_proto::v1::{ErrorKind, MachineSpec, RuntimeClass};
 
-use super::disk::{self, internal, run, run_within, store_failure};
+use super::console;
+use super::disk::{self, internal, is_mounted, run, run_within, store_failure, unmount};
 use super::thin::{self, ThinPool};
 use super::{Failure, Observed, Result, Runtime};
 use crate::store::Store;
@@ -152,31 +153,6 @@ async fn dial_socket(path: &Path) -> std::io::Result<UnixStream> {
 /// Whether something is mounted on `path`: it is on another filesystem than
 /// its parent. (Comparing with the kernel's mount table would miss a path
 /// with a link or an escaped character in it.)
-fn is_mounted(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let (Ok(me), Some(Ok(parent))) = (
-        std::fs::symlink_metadata(path),
-        path.parent().map(std::fs::symlink_metadata),
-    ) else {
-        return false;
-    };
-    me.dev() != parent.dev()
-}
-
-/// Unmounts `path` if something is mounted there, retrying while the gofer
-/// lets go. Never lazily: what was mounted is released when this returns.
-async fn unmount(path: &Path) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while is_mounted(path) {
-        match run("umount", &[&path.to_string_lossy()]).await {
-            Ok(_) => {}
-            Err(e) if tokio::time::Instant::now() > deadline => return Err(e),
-            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-        }
-    }
-    Ok(())
-}
-
 fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(Sha256::digest(std::fs::read(path)?)))
 }
@@ -466,11 +442,7 @@ impl Gvisor {
 
     async fn spawn(&self, sandbox: &str, spec: &MachineSpec) -> Result<()> {
         use std::os::unix::process::CommandExt;
-        let console = std::fs::File::create(self.cfg.log_dir.join(format!("{sandbox}.console")))
-            .map_err(|e| internal(format!("console log: {e}")))?;
-        let err = console
-            .try_clone()
-            .map_err(|e| internal(format!("console log: {e}")))?;
+        let (console, err) = console::open(&self.cfg.log_dir, sandbox)?;
         let root = self.cfg.base_dir.join("runsc");
         let root = root.to_string_lossy();
         let bundle = self.dir(sandbox);
@@ -585,6 +557,7 @@ impl Gvisor {
         }
         // Idempotent: runsc answers 0 for a sandbox it does not know.
         self.runsc(&["delete", "--force", &sandbox]).await?;
+        console::close(&self.cfg.log_dir, &sandbox).await?;
         let dir = self.dir(&sandbox);
         unmount(&dir.join("io")).await?;
         unmount(&dir.join("rootfs")).await?;

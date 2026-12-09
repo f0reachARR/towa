@@ -1,6 +1,7 @@
 //! What the runtime classes share on the host: a machine's disk made from an
 //! Image, and running host tools.
 
+use std::path::Path;
 use std::time::Duration;
 
 use tokio::process::Command;
@@ -103,6 +104,32 @@ pub(crate) fn ensure_parent_cgroup(prefix: &str) -> Result<()> {
     for (dir, what) in [(root, "root"), (parent.as_path(), "parent")] {
         std::fs::write(dir.join("cgroup.subtree_control"), "+memory +cpu +pids")
             .map_err(|e| internal(format!("enabling controllers in the {what} cgroup: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Whether something is mounted at `path` (another device than its parent).
+pub(crate) fn is_mounted(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(me), Some(Ok(parent))) = (
+        std::fs::symlink_metadata(path),
+        path.parent().map(std::fs::symlink_metadata),
+    ) else {
+        return false;
+    };
+    me.dev() != parent.dev()
+}
+
+/// Unmounts `path` if something is mounted there, retrying while the gofer
+/// lets go. Never lazily: what was mounted is released when this returns.
+pub(crate) async fn unmount(path: &Path) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while is_mounted(path) {
+        match run("umount", &[&path.to_string_lossy()]).await {
+            Ok(_) => {}
+            Err(e) if tokio::time::Instant::now() > deadline => return Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
     }
     Ok(())
 }

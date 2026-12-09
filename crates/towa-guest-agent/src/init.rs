@@ -115,7 +115,7 @@ pub fn boot() -> io::Result<()> {
         nosuid | libc::MS_NOEXEC,
         "",
     ) {
-        eprintln!("towa-guest-agent: {e}");
+        say!("towa-guest-agent: {e}");
     }
     // SAFETY: setting the environment before any other thread exists.
     unsafe {
@@ -128,14 +128,16 @@ pub fn boot() -> io::Result<()> {
 /// ever. The agent is started again if it dies; its execs are then gone.
 /// Returns only in the child, which runs the agent.
 pub fn supervise() {
+    let mut backoff = Duration::from_millis(100);
     loop {
+        let started = std::time::Instant::now();
         // SAFETY: still single-threaded: no runtime has been started.
         let pid = unsafe { libc::fork() };
         if pid == 0 {
             return;
         }
         if pid < 0 {
-            eprintln!("towa-guest-agent: fork: {}", io::Error::last_os_error());
+            say!("towa-guest-agent: fork: {}", io::Error::last_os_error());
             std::thread::sleep(Duration::from_secs(1));
             continue;
         }
@@ -148,7 +150,15 @@ pub fn supervise() {
                     // Power-off in a sandbox: PID 1's exit ends it.
                     std::process::exit(0);
                 }
-                eprintln!("towa-guest-agent: the agent exited ({status}); starting it again");
+                say!("towa-guest-agent: the agent exited ({status}); starting it again");
+                // Quick deaths in a row wait longer: an agent that cannot
+                // start does not spin.
+                if started.elapsed() < Duration::from_secs(10) {
+                    backoff = (backoff * 2).min(Duration::from_secs(10));
+                } else {
+                    backoff = Duration::from_millis(100);
+                }
+                std::thread::sleep(backoff);
                 break;
             }
             if r < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
@@ -200,7 +210,7 @@ pub async fn power_off(machine: Machine) {
         remounted = mount("", "/", "", libc::MS_REMOUNT | libc::MS_RDONLY, "");
     }
     if let Err(e) = remounted {
-        eprintln!("towa-guest-agent: the root stays writable at power-off: {e}");
+        say!("towa-guest-agent: the root stays writable at power-off: {e}");
     }
     // SAFETY: no pointers.
     unsafe {

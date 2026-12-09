@@ -4,6 +4,7 @@
 //! (1b) implement [`Runtime`]; the fakes let the protocol be tested without
 //! KVM.
 
+pub mod console;
 pub mod disk;
 #[cfg(feature = "fake")]
 pub mod fake;

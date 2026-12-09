@@ -168,6 +168,11 @@ impl Host {
             !mounts.contains(&m),
             "{what}: a disk stayed mounted: {mounts}"
         );
+        let c = format!("{}/log/", self.dir.display());
+        assert!(
+            !mounts.contains(&c),
+            "{what}: a console stayed mounted: {mounts}"
+        );
     }
 
     /// The dm devices of this run, but the pool.
@@ -180,13 +185,32 @@ impl Host {
             .collect()
     }
 
+    /// Every console, live (on its tmpfs) or kept after teardown.
     fn console(&self) -> String {
         let mut out = String::new();
         for e in std::fs::read_dir(self.dir.join("log")).unwrap().flatten() {
-            out += &format!("== {}\n", e.path().display());
-            out += &std::fs::read_to_string(e.path()).unwrap_or_default();
+            let p = if e.path().is_dir() {
+                e.path().join("console")
+            } else {
+                e.path()
+            };
+            out += &format!("== {}\n", p.display());
+            let text = std::fs::read(&p).unwrap_or_default();
+            let tail = &text[text.len().saturating_sub(16 * 1024)..];
+            out += &String::from_utf8_lossy(tail);
         }
         out
+    }
+
+    /// The live consoles' sizes on the host.
+    fn console_sizes(&self) -> Vec<u64> {
+        std::fs::read_dir(self.dir.join("log"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| std::fs::metadata(e.path().join("console")).ok())
+            .map(|m| m.len())
+            .collect()
     }
 }
 
@@ -528,6 +552,41 @@ async fn lives_its_whole_life(class: &'static str) {
 
     // The exec contract, in the VM.
     cases::all(&mut h.data, "m").await;
+
+    // The guest writes its console full: the host keeps at most the
+    // console's tmpfs, and the machine goes on (gVisor: PID 1's stdout;
+    // Firecracker: the serial port).
+    let before = h.host.machine_pid(class);
+    let target = if class == FC_CLASS {
+        "/dev/console"
+    } else {
+        "/proc/1/fd/1"
+    };
+    exec_out(
+        &mut h,
+        &[
+            "sh",
+            "-c",
+            &format!(
+                "head -c 8388608 /dev/zero | tr '\\0' x | timeout 120 dd of={target} bs=4k status=progress; true"
+            ),
+        ],
+    )
+    .await;
+    let sizes = h.host.console_sizes();
+    eprintln!("{class}: consoles after 8 MiB written: {sizes:?}");
+    assert!(
+        !sizes.is_empty()
+            && sizes.iter().all(|s| *s <= 4 * 1024 * 1024)
+            && sizes.iter().any(|s| *s > 3 * 1024 * 1024),
+        "{class}: consoles {sizes:?}"
+    );
+    assert_eq!(
+        h.host.machine_pid(class),
+        before,
+        "{class}: a full console took the machine down"
+    );
+    assert_eq!(exec_out(&mut h, &["echo", "still"]).await, "still\n");
 
     // Users from the Image's passwd.
     let as_user = |user: &str| {

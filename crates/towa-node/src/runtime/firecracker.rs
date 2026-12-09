@@ -30,6 +30,7 @@ use towa_guest_proto::v1::guest_client::GuestClient;
 use towa_guest_proto::v1::{HelloRequest, ShutdownRequest};
 use towa_node_proto::v1::{ErrorKind, MachineSpec, RuntimeClass};
 
+use super::console;
 use super::disk::{self, internal, run, store_failure};
 use super::thin::{self, ThinPool};
 use super::{Failure, Observed, Result, Runtime};
@@ -364,11 +365,7 @@ impl Firecracker {
     fn spawn_jailer(&self, jail: &str, uid: u32, spec: &MachineSpec) -> Result<()> {
         let res = spec.resources.unwrap_or_default();
         let mem_mib = res.memory_bytes / MIB;
-        let console = std::fs::File::create(self.cfg.log_dir.join(format!("{jail}.console")))
-            .map_err(|e| internal(format!("console log: {e}")))?;
-        let err = console
-            .try_clone()
-            .map_err(|e| internal(format!("console log: {e}")))?;
+        let (console, err) = console::open(&self.cfg.log_dir, jail)?;
         use std::os::unix::process::CommandExt;
         let uid_s = uid.to_string();
         let mut child = std::process::Command::new(&self.cfg.jailer)
@@ -499,6 +496,7 @@ impl Firecracker {
         if find_process(&jail).is_some() {
             return Err(internal(format!("{jail} still runs")));
         }
+        console::close(&self.cfg.log_dir, &jail).await?;
         let jail_dir = self.cfg.chroot_base.join("firecracker").join(&jail);
         if jail_dir.exists() {
             std::fs::remove_dir_all(&jail_dir)

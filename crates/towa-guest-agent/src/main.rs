@@ -13,6 +13,7 @@ use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::Server;
 use towa_guest_agent::exec::{Config, Execs};
 use towa_guest_agent::init::{self, Machine};
+use towa_guest_agent::say;
 use towa_guest_agent::service::GuestService;
 
 const VSOCK_PORT: u32 = 52;
@@ -28,7 +29,7 @@ struct Role {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: towa-guest-agent [--sandbox-init --unix PATH | --vsock PORT | --unix PATH]");
+    say!("usage: towa-guest-agent [--sandbox-init --unix PATH | --vsock PORT | --unix PATH]");
     std::process::exit(2);
 }
 
@@ -54,7 +55,7 @@ fn role() -> Role {
         _ => usage(),
     };
     if role.init.is_some() && std::process::id() != 1 {
-        eprintln!("towa-guest-agent: an init role needs PID 1");
+        say!("towa-guest-agent: an init role needs PID 1");
         usage();
     }
     role
@@ -65,7 +66,7 @@ fn main() {
     match role.init {
         Some(Machine::Vm) => {
             if let Err(e) = init::boot() {
-                eprintln!("towa-guest-agent: boot failed: {e}");
+                say!("towa-guest-agent: boot failed: {e}");
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(3600));
                 }
@@ -78,8 +79,11 @@ fn main() {
         // Returns in the child; PID 1 reaps for ever.
         init::supervise();
     }
+    // Write errors (a full console) are dropped, not reported on the same
+    // console with a panic.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        .log_internal_errors(false)
         .init();
     let rt = tokio::runtime::Runtime::new().expect("a tokio runtime");
     rt.block_on(serve(role));
