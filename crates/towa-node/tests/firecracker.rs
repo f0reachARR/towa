@@ -697,3 +697,190 @@ async fn images_from_registries_boot_with_their_attributes() {
         "the file capability was lost: {caps:?}"
     );
 }
+
+/// The daemon itself: killed with SIGKILL, it leaves its VMs running, and
+/// the next one adopts them without starting them again.
+#[tokio::test]
+async fn the_daemon_leaves_its_machines_running_when_killed() {
+    if !enabled() {
+        return;
+    }
+    let (Ok(bin), Ok(reference)) = (
+        std::env::var("TOWA_NODE_BIN"),
+        std::env::var("TOWA_FC_REGISTRY_IMAGE"),
+    ) else {
+        eprintln!("skipped: TOWA_NODE_BIN or TOWA_FC_REGISTRY_IMAGE is not set");
+        return;
+    };
+    let host = Host::new();
+    let free = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    };
+    let (listen, data_listen) = (free(), free());
+    let token = "a-test-token-of-enough-length";
+    std::fs::write(host.dir.join("token"), token).unwrap();
+    let bin_dir = env("TOWA_FC_BIN");
+    let config = format!(
+        r#"
+state_dir = "{d}/state"
+listen = "{listen}"
+data_listen = "{data_listen}"
+data_token_file = "{d}/token"
+prefix = "{p}"
+[capacity]
+vcpus = 4
+memory_mib = 4096
+disk_gib = 16
+machines = 8
+[thin]
+pool = "{pool}"
+[firecracker]
+firecracker = "{b}/firecracker"
+jailer = "{b}/jailer"
+kernel = "{k}"
+initramfs = "{i}"
+chroot_base = "{d}/jail"
+log_dir = "{d}/log"
+uid_base = 40000
+"#,
+        d = host.dir.display(),
+        p = host.prefix,
+        pool = host.pool(),
+        b = bin_dir.display(),
+        k = env("TOWA_FC_KERNEL").display(),
+        i = env("TOWA_FC_INITRAMFS").display(),
+    );
+    std::fs::write(host.dir.join("towa-node.toml"), config).unwrap();
+    let spawn = || {
+        let log = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(host.dir.join("towa-node.log"))
+            .unwrap();
+        Command::new(&bin)
+            .arg(host.dir.join("towa-node.toml"))
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap()
+    };
+    let connect = || async {
+        for _ in 0..100 {
+            if let Ok(ch) = Channel::from_shared(format!("http://{listen}"))
+                .unwrap()
+                .connect()
+                .await
+                && let Ok(dch) = Channel::from_shared(format!("http://{data_listen}"))
+                    .unwrap()
+                    .connect()
+                    .await
+            {
+                return (NodeClient::new(ch), DataClient::new(dch));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!(
+            "towa-node did not come up:\n{}",
+            std::fs::read_to_string(host.dir.join("towa-node.log")).unwrap_or_default()
+        );
+    };
+    let wait = |client: &mut NodeClient<Channel>,
+                what: &'static str,
+                f: Box<dyn Fn(&NodeState) -> bool>| {
+        let mut client = client.clone();
+        let log = host.dir.join("towa-node.log");
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+            loop {
+                let s = client
+                    .get_state(GetStateRequest {})
+                    .await
+                    .unwrap()
+                    .into_inner();
+                if f(&s) {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for {what}: {s:#?}\n{}",
+                    std::fs::read_to_string(&log).unwrap_or_default()
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    };
+
+    let mut daemon = spawn();
+    let (mut client, mut data) = connect().await;
+    client
+        .start_operation(StartOperationRequest {
+            id: "import".into(),
+            spec: Some(import_op("img", &reference)),
+        })
+        .await
+        .unwrap();
+    wait(
+        &mut client,
+        "the import",
+        Box::new(|s| {
+            s.images
+                .iter()
+                .any(|i| i.id == "img" && i.state() == ImageState::Ready)
+        }),
+    )
+    .await;
+    client
+        .put_machine(PutMachineRequest {
+            spec: Some(fc_spec("m", 1, DesiredState::Running)),
+        })
+        .await
+        .unwrap();
+    wait(
+        &mut client,
+        "running",
+        Box::new(|s| machine(s, "m").is_some_and(|m| reconciled(m, 1, Phase::Running))),
+    )
+    .await;
+    let open_tok = |data: &mut DataClient<Channel>, first| {
+        let mut data = data.clone();
+        async move { open_with(&mut data, Some(token), first).await }
+    };
+    let mut s = open_tok(&mut data, start("m", &["cat"])).await.unwrap();
+    let id = s.started().await;
+    s.stdin("x\n").await;
+    s.read_until(|r| r.stdout_text() == "x\n").await;
+    drop(s);
+    let find = format!("pgrep -f -- '[-]-id {}-m' || true", host.prefix);
+    let vm = sh(&find);
+    assert!(!vm.is_empty());
+
+    // SIGKILL: no chance to clean up anything.
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    assert_eq!(sh(&find), vm, "the VM did not outlive towa-node");
+
+    let mut daemon = spawn();
+    let (mut client, mut data) = connect().await;
+    wait(
+        &mut client,
+        "adopted",
+        Box::new(|s| machine(s, "m").is_some_and(|m| m.phase() == Phase::Running)),
+    )
+    .await;
+    let mut s = open_tok(&mut data, attach("m", &id, 2, 0)).await.unwrap();
+    s.stdin("y\n").await;
+    s.read_until(|r| r.stdout_text() == "y\n").await;
+    s.send(exec_request::Msg::CloseStdin(CloseStdin {})).await;
+    assert_eq!(
+        s.read_to_exit().await.exit,
+        Some(exec_exit::Status::Code(0))
+    );
+    assert_eq!(sh(&find), vm, "the VM was started again instead of adopted");
+
+    sh(&format!("kill -TERM {}", daemon.id()));
+    daemon.wait().unwrap();
+    assert_eq!(sh(&find), vm, "stopping towa-node stopped the VM");
+}

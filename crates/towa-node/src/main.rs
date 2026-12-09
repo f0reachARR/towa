@@ -1,1 +1,187 @@
-fn main() {}
+//! towa-node. Usage: `towa-node CONFIG.toml`
+//!
+//! Everything comes from the one file: no environment variables, no flags
+//! that override it, no layers. See `config.example.toml`.
+//!
+//! Stopping towa-node (any signal, or a crash) leaves the machines running;
+//! the next start adopts them.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Deserialize;
+use tokio_stream::wrappers::TcpListenerStream;
+use towa_node::data::DataService;
+use towa_node::node::{self, MIB, Node};
+use towa_node::runtime::firecracker::{self, Firecracker};
+use towa_node::runtime::oci::Oci;
+use towa_node::runtime::thin::ThinPool;
+use towa_node::runtime::thin_images::ThinImages;
+use towa_node::runtime::{ImageBackend, Runtime};
+use towa_node::server::NodeService;
+use towa_node::store::Store;
+use towa_node_proto::v1::Capacity;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    /// The state store and the image work area live here.
+    state_dir: PathBuf,
+    /// The node protocol, for towa-api. Stage 1a has no mTLS yet: keep it on
+    /// a loopback or otherwise private address.
+    listen: SocketAddr,
+    /// The data plane (exec).
+    data_listen: SocketAddr,
+    /// A file holding the data plane's key (stage 1a: one fixed key).
+    data_token_file: PathBuf,
+    /// Host-wide names (dm devices, jails, netns, cgroup) start with this.
+    prefix: String,
+    capacity: CapacityConfig,
+    thin: ThinConfig,
+    firecracker: FirecrackerConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapacityConfig {
+    vcpus: u32,
+    memory_mib: u64,
+    disk_gib: u64,
+    machines: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThinConfig {
+    /// The device-mapper name of the thin pool, made by the operator.
+    pool: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FirecrackerConfig {
+    firecracker: PathBuf,
+    jailer: PathBuf,
+    kernel: PathBuf,
+    initramfs: PathBuf,
+    chroot_base: PathBuf,
+    log_dir: PathBuf,
+    uid_base: u32,
+    #[serde(default = "default_boot_timeout")]
+    boot_timeout_secs: u64,
+    #[serde(default = "default_stop_timeout")]
+    stop_timeout_secs: u64,
+}
+
+fn default_boot_timeout() -> u64 {
+    20
+}
+fn default_stop_timeout() -> u64 {
+    10
+}
+
+fn fail(what: impl std::fmt::Display) -> ! {
+    eprintln!("towa-node: {what}");
+    std::process::exit(1);
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [path] = &args[..] else {
+        eprintln!("usage: towa-node CONFIG.toml");
+        std::process::exit(2);
+    };
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
+    let cfg: Config = toml::from_str(&text).unwrap_or_else(|e| fail(format!("{path}: {e}")));
+    let token = std::fs::read_to_string(&cfg.data_token_file)
+        .unwrap_or_else(|e| fail(format!("{}: {e}", cfg.data_token_file.display())))
+        .trim()
+        .to_owned();
+    if token.len() < 16 {
+        fail("the data token must be at least 16 characters");
+    }
+
+    for d in [
+        &cfg.state_dir,
+        &cfg.firecracker.chroot_base,
+        &cfg.firecracker.log_dir,
+    ] {
+        std::fs::create_dir_all(d).unwrap_or_else(|e| fail(format!("{}: {e}", d.display())));
+    }
+    let db = cfg.state_dir.join("state.db");
+    let store = Store::open(&db).unwrap_or_else(|e| fail(format!("{}: {e}", db.display())));
+    let node_id = store.node_id().unwrap_or_else(|e| fail(e));
+    let pool = Arc::new(
+        ThinPool::open(&cfg.thin.pool, &cfg.prefix, &db)
+            .await
+            .unwrap_or_else(|f| fail(f.detail.message)),
+    );
+    let fc = &cfg.firecracker;
+    let runtime: Arc<dyn Runtime> = Arc::new(
+        Firecracker::new(
+            firecracker::Config {
+                class: "firecracker".into(),
+                firecracker: fc.firecracker.clone(),
+                jailer: fc.jailer.clone(),
+                kernel: fc.kernel.clone(),
+                initramfs: fc.initramfs.clone(),
+                chroot_base: fc.chroot_base.clone(),
+                log_dir: fc.log_dir.clone(),
+                prefix: cfg.prefix.clone(),
+                uid_base: fc.uid_base,
+                max_machines: cfg.capacity.machines as u64,
+                boot_timeout: Duration::from_secs(fc.boot_timeout_secs),
+                stop_timeout: Duration::from_secs(fc.stop_timeout_secs),
+            },
+            pool.clone(),
+            &db,
+        )
+        .unwrap_or_else(|f| fail(f.detail.message)),
+    );
+    let images: Arc<dyn ImageBackend> = Arc::new(ThinImages::new(
+        pool,
+        Arc::new(Oci),
+        cfg.state_dir.join("work"),
+    ));
+    let node_cfg = node::Config {
+        capacity: Capacity {
+            vcpus: cfg.capacity.vcpus,
+            memory_bytes: cfg.capacity.memory_mib * MIB,
+            disk_bytes: cfg.capacity.disk_gib * 1024 * MIB,
+            machines: cfg.capacity.machines,
+        },
+        ..node::Config::default()
+    };
+    let node = Node::start(store, vec![runtime], images, node_cfg)
+        .await
+        .unwrap_or_else(|e| fail(format!("{e:?}")));
+    tracing::info!(%node_id, listen = %cfg.listen, data = %cfg.data_listen, "towa-node started");
+
+    let control = tokio::net::TcpListener::bind(cfg.listen)
+        .await
+        .unwrap_or_else(|e| fail(format!("{}: {e}", cfg.listen)));
+    let data = tokio::net::TcpListener::bind(cfg.data_listen)
+        .await
+        .unwrap_or_else(|e| fail(format!("{}: {e}", cfg.data_listen)));
+    let control = tonic::transport::Server::builder()
+        .add_service(NodeService::new(node.clone()).into_server())
+        .serve_with_incoming(TcpListenerStream::new(control));
+    let data = tonic::transport::Server::builder()
+        .add_service(DataService::new(node.clone(), token).into_server())
+        .serve_with_incoming(TcpListenerStream::new(data));
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .unwrap_or_else(|e| fail(e));
+    tokio::select! {
+        r = control => if let Err(e) = r { fail(format!("node protocol: {e}")) },
+        r = data => if let Err(e) = r { fail(format!("data plane: {e}")) },
+        _ = term.recv() => tracing::info!("stopping; the machines keep running"),
+        _ = tokio::signal::ctrl_c() => tracing::info!("stopping; the machines keep running"),
+    }
+    node.shutdown();
+}

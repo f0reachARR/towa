@@ -1,0 +1,30 @@
+# towa-node's configuration: the whole of it, in this one file.
+
+state_dir = "/var/lib/towa-node"
+# The node protocol, for towa-api. No mTLS yet (stage 1a): keep it private.
+listen = "127.0.0.1:7440"
+# The data plane (exec), with the key in data_token_file (16+ characters).
+data_listen = "127.0.0.1:7441"
+data_token_file = "/etc/towa-node/data-token"
+# Host-wide names (dm devices, jails, netns, cgroup) start with this.
+prefix = "towa"
+
+[capacity]
+vcpus = 16
+memory_mib = 32768
+disk_gib = 500
+machines = 64
+
+[thin]
+# A dm-thin pool made by the operator, 64 KiB blocks.
+pool = "towa-pool"
+
+[firecracker]
+firecracker = "/opt/towa/bin/firecracker"
+jailer = "/opt/towa/bin/jailer"
+kernel = "/opt/towa/guest/vmlinux"
+initramfs = "/opt/towa/guest/initramfs.cpio.gz"
+# On the same filesystem as kernel and initramfs (they are hard-linked).
+chroot_base = "/srv/towa/jail"
+log_dir = "/var/log/towa-node/machines"
+uid_base = 100000

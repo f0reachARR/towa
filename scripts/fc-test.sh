@@ -18,9 +18,11 @@ rsync -a "$root/scripts/fc-test/registry.sh" "$HOST:towa-test/registry.sh"
 # A throwaway registry with an image that has a file capability and a user.
 registry_image=$(ssh "$HOST" bash towa-test/registry.sh up)
 trap 'ssh "$HOST" bash towa-test/registry.sh down' EXIT
+cargo build -q -p towa-node --bin towa-node --manifest-path "$root/Cargo.toml"
 rsync -a "$test_bin" "$HOST:towa-test/firecracker-test"
+rsync -a "$root/target/debug/towa-node" "$HOST:towa-test/towa-node"
 rsync -a "$root/target/initramfs.cpio.gz" "$HOST:towa-test/initramfs.cpio.gz"
 ssh "$HOST" "cd towa-test && sudo env TOWA_FC_TEST=1 \
   TOWA_FC_BIN=$REMOTE_BIN TOWA_FC_KERNEL=$REMOTE_KERNEL TOWA_FC_IMAGE=$REMOTE_IMAGE \
-  TOWA_FC_INITRAMFS=\$HOME/towa-test/initramfs.cpio.gz TOWA_FC_REGISTRY_IMAGE=$registry_image RUST_BACKTRACE=0 \
+  TOWA_FC_INITRAMFS=\$HOME/towa-test/initramfs.cpio.gz TOWA_FC_REGISTRY_IMAGE=$registry_image TOWA_NODE_BIN=\$HOME/towa-test/towa-node RUST_BACKTRACE=0 \
   ./firecracker-test --nocapture --test-threads=1 ${1:-}"

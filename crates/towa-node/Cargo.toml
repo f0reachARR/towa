@@ -25,12 +25,14 @@ tar = "0.4.46"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["net", "sync"] }
+toml = "1.2.3"
 tonic = "0.14.9"
 towa-guest-agent = { version = "0.0.0", path = "../towa-guest-agent", optional = true }
 towa-guest-proto = { version = "0.0.0", path = "../towa-guest-proto" }
 towa-node-proto = { version = "0.0.0", path = "../towa-node-proto" }
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
 uuid = { version = "1.29.3", features = ["v4"] }
 xattr = "1.7.0"
 
