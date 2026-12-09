@@ -102,9 +102,9 @@ towa-guest-agent は Image に入れず、ノードが版ごとに持つバイ�
 そこで、ランタイムごとに次のようにする。
 
 - **Firecracker**：towa-guest-agent を initramfs に入れ、`/boot-source` の `initrd_path` で渡す。towa-guest-agent は initramfs の中で起動し、Image（`/dev/vda`）をマウントして、自分と `/run` を残したまま `switch_root` する。バイナリはゲストのメモリの中にあるので、Image を変えず、スナップショットにもそのまま含まれる。restore のあとも、suspend したときの版が動き続ける。
-- **gVisor**：ノードは版（バイナリのハッシュ）ごとに不変のパス（`/var/lib/towa/agents/<hash>/towa-guest-agent`）にバイナリを置く。OCI の spec で `/run` を tmpfs としてマウントし、その下の `/run/towa/agent` にこのパスを読み込み専用で bind mount して PID 1 にする。suspend のイメージと Checkpoint に `<hash>` を記録し、restore では同じ版を bind mount する。
+- **gVisor**：ノードは版（バイナリのハッシュ）ごとに不変のパス（設定の `base_dir` の下の `agents/<hash>/towa-guest-agent`）にバイナリを置く。OCI の spec で `/run` を tmpfs としてマウントし、その下の `/run/towa/agent` にこのパスを読み込み専用で bind mount して PID 1 にする。suspend のイメージと Checkpoint に `<hash>` を記録し、restore では同じ版を bind mount する。
 
-towa-node と towa-guest-agent の通信路は、Firecracker では vsock、gVisor では `/run/towa/` に bind mount した Unix ソケットにする。
+towa-node と towa-guest-agent の通信路は、Firecracker では vsock、gVisor では Unix ソケットにする。gVisor のソケットは、マシンごとの小さな tmpfs を `/run/towa/io` に bind mount し、その中に towa-guest-agent が作る（`agent.sock`。runsc の `--host-uds=create` で、ホストからつなげる）。
 vsock のホスト側は Unix ソケットとして見えるので、towa-node はどちらも同じストリームとして扱える。
 ゲストの中の TCP（sandstorm は 8888 番）は、ゲストの中のファイアウォールの操作やポートの衝突に弱いので使わない。
 
@@ -149,6 +149,8 @@ towa-guest-agent は、Image の中身に頼らずに、次を `/run` の下に�
 - 試していないこと：towa-guest-agent を PID 1 にした、init を持たない Docker のイメージの起動（PoC の init はシェルスクリプトで、`ip` のないイメージではネットワークを設定できなかった）。段階 1a で towa-guest-agent を作ってから確かめる。
 
 ## 改訂の記録
+
+- 2026-12-09：gVisor の towa-guest-agent の置き場所とソケットのパスを、段階 1b の実装に合わせた。
 
 2026-12-08、設計レビューの指摘を受けて次を直した。
 

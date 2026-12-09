@@ -16,6 +16,8 @@ towa-api から見ると、どちらも `Hello` で申告される不透明な�
 ## gVisor で違うところ
 
 - **メモリの上限を超えたとき**：Firecracker では、ゲストのカーネルがプロセスへの割り当てを断り、そのプロセスだけが終わる。gVisor では、サンドボックス全体（Sentry）がホストの cgroup の上限を超え、ホストの OOM killer が Sentry を殺す。マシン全体が落ち、towa-node が起動し直す（その間の exec は消える）。
+- **CPU の数**：runsc は、cgroup の CPU の割り当てから数を決め、少なくとも 2 と報告する（`--cpu-num-from-quota`）。`vcpus` が 1 のマシンでも `nproc` は 2 だが、使える CPU の時間は 1 個分に抑えられる。
+- **メモリの量**：ゲストに見えるメモリ（`/proc/meminfo` の `MemTotal`）は、宣言の `memory_bytes` のとおりである。Firecracker では、ゲストのカーネルが自分の分を取るので、少し少なく見える。
 - **`CAP_NET_RAW`**：gVisor にはない。この capability を持つファイルの実行は `EPERM` になる。
 - **`dmesg`**：gVisor の作りものであり、ゲストのカーネルの記録は読めない。
 - **ファイルシステムの速さ**：gofer を通るので、メタデータの多い操作（小さいファイルを大量に作るなど）はホストの約 2.8 倍の時間がかかる。fsync はホストとほぼ同じ速さでディスクに届く（PoC の[項目 11](poc/11-gvisor-runtime.md)）。

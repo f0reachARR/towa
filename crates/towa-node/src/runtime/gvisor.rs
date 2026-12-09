@@ -321,15 +321,31 @@ impl Gvisor {
         if pids.is_empty() {
             return Err(internal(format!("{sandbox} is gone")));
         }
+        let unhealthy = |m: String| Failure::retry(ErrorKind::NodeUnhealthy, m);
         for pid in pids {
             // A process that is gone has no netns to check.
             if let Ok(n) = ns(&format!("/proc/{pid}/ns/net"))
                 && n == host
             {
-                return Err(Failure::retry(
-                    ErrorKind::NodeUnhealthy,
-                    format!("{sandbox}: process {pid} is in the host's netns"),
-                ));
+                return Err(unhealthy(format!(
+                    "{sandbox}: process {pid} is in the host's netns"
+                )));
+            }
+            // And its netns holds nothing but the loopback.
+            let Ok(dev) = std::fs::read_to_string(format!("/proc/{pid}/net/dev")) else {
+                continue;
+            };
+            let others: Vec<&str> = dev
+                .lines()
+                .skip(2)
+                .filter_map(|l| l.split(':').next().map(str::trim))
+                .filter(|n| *n != "lo")
+                .collect();
+            if !others.is_empty() {
+                return Err(unhealthy(format!(
+                    "{sandbox}: process {pid} sees interfaces: {}",
+                    others.join(", ")
+                )));
             }
         }
         Ok(())
@@ -377,7 +393,10 @@ impl Gvisor {
                 ],
                 "cgroupsPath": format!("/{}/{sandbox}", self.cfg.prefix),
                 "resources": {
-                    "memory": {"limit": res.memory_bytes + SENTRY_OVERHEAD_MIB * MIB},
+                    // The guest's memory as declared: the Sentry tells the
+                    // guest this much. Its own overhead is added to the
+                    // cgroup once it runs (see `spawn`).
+                    "memory": {"limit": res.memory_bytes},
                     "cpu": {"quota": res.vcpus.max(1) * 100_000, "period": 100_000},
                     "pids": {"limit": 32768},
                 },
@@ -430,7 +449,7 @@ impl Gvisor {
         std::fs::write(dir.join("config.json"), config).map_err(|e| io("config.json", e))
     }
 
-    async fn spawn(&self, sandbox: &str) -> Result<()> {
+    async fn spawn(&self, sandbox: &str, spec: &MachineSpec) -> Result<()> {
         use std::os::unix::process::CommandExt;
         let console = std::fs::File::create(self.cfg.log_dir.join(format!("{sandbox}.console")))
             .map_err(|e| internal(format!("console log: {e}")))?;
@@ -463,6 +482,14 @@ impl Gvisor {
                 "runsc run: {status} (see {sandbox}.console)"
             )));
         }
+        // Room for the Sentry and the gofer above the guest's memory, which
+        // the Sentry has read from the limit at its start.
+        let res = spec.resources.unwrap_or_default();
+        std::fs::write(
+            self.cgroup(sandbox).join("memory.max"),
+            (res.memory_bytes + SENTRY_OVERHEAD_MIB * MIB).to_string(),
+        )
+        .map_err(|e| internal(format!("raising {sandbox}'s memory ceiling: {e}")))?;
         Ok(())
     }
 
@@ -622,7 +649,7 @@ impl Runtime for Gvisor {
             disk::ensure_parent_cgroup(&self.cfg.prefix)?;
             let disk = self.pool.activate(thin_id, sectors).await?;
             self.prepare(&sandbox, &disk, spec).await?;
-            self.spawn(&sandbox).await?;
+            self.spawn(&sandbox, spec).await?;
             self.check_isolated(&sandbox)?;
             self.wait_for_agent(&sandbox, &spec.id).await
         };

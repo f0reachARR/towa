@@ -492,6 +492,40 @@ async fn lives_its_whole_life(class: &'static str) {
         );
     }
 
+    // What the guest sees of its resources, and the machine's interfaces.
+    let seen = exec_out(&mut h, &["sh", "-c", "nproc; grep MemTotal /proc/meminfo"]).await;
+    let ifaces = std::fs::read_to_string(format!("/proc/{pid}/net/dev")).unwrap();
+    let names: Vec<&str> = ifaces
+        .lines()
+        .skip(2)
+        .filter_map(|l| l.split(':').next().map(str::trim))
+        .collect();
+    assert_eq!(names, ["lo"], "{class}: the machine's netns holds more");
+    let mut seen = seen.lines();
+    let nproc: u32 = seen.next().unwrap().parse().unwrap();
+    let mem_kib: u64 = seen
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    eprintln!("{class}: the guest sees {nproc} CPUs and {mem_kib} KiB");
+    if class == FC_CLASS {
+        assert_eq!(nproc, 1);
+        // The guest kernel keeps some for itself.
+        assert!(
+            (400 * 1024..=512 * 1024).contains(&mem_kib),
+            "{mem_kib} KiB"
+        );
+    } else {
+        // runsc reports at least 2 CPUs (--cpu-num-from-quota); the quota
+        // still holds it to one.
+        assert_eq!(nproc, 2);
+        assert_eq!(mem_kib, 512 * 1024, "the guest's memory is not as declared");
+    }
+
     // The exec contract, in the VM.
     cases::all(&mut h.data, "m").await;
 
@@ -1118,8 +1152,19 @@ log_dir = "{d}/log"
         })
         .await
         .unwrap();
-    // Killed in the middle of creating and starting it: the next towa-node
-    // finishes the job, whatever was left half-done.
+    if gv {
+        client
+            .put_machine(PutMachineRequest {
+                spec: Some(MachineSpec {
+                    image_id: "img".into(),
+                    ..class_spec(GV_CLASS, "g", 1, DesiredState::Running)
+                }),
+            })
+            .await
+            .unwrap();
+    }
+    // Killed in the middle of creating and starting them: the next
+    // towa-node finishes the job, whatever was left half-done.
     tokio::time::sleep(Duration::from_millis(400)).await;
     daemon.kill().unwrap();
     daemon.wait().unwrap();
@@ -1143,18 +1188,9 @@ log_dir = "{d}/log"
     let find = format!("pgrep -f -- '[-]-id {}-m' || true", host.prefix);
     let vm = sh(&find);
     assert!(!vm.is_empty());
-    // And a gVisor machine beside it, from the real binary's [gvisor].
+    // And the gVisor machine beside it, from the real binary's [gvisor].
     let mut sentry = String::new();
     if gv {
-        client
-            .put_machine(PutMachineRequest {
-                spec: Some(MachineSpec {
-                    image_id: "img".into(),
-                    ..class_spec(GV_CLASS, "g", 1, DesiredState::Running)
-                }),
-            })
-            .await
-            .unwrap();
         wait(
             &mut client,
             "g running",
