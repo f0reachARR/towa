@@ -28,52 +28,39 @@ ADR 3 の「望む状態と世代、制御ループ、観測した状態はキ�
 
 ### 宣言と報告
 
+定義は [`proto/towa/node/v1/node.proto`](../../proto/towa/node/v1/node.proto) にある。
+
 ```proto
 service Node {
-  rpc Hello(HelloRequest) returns (HelloResponse);          // 版、capability、指紋
-  rpc PutMachine(PutMachineRequest) returns (PutMachineResponse);   // 宣言。冪等
-  rpc ListMachines(ListMachinesRequest) returns (ListMachinesResponse); // 全体の取り直し
-  rpc WatchMachines(WatchRequest) returns (stream MachineStatus);   // 報告の流れ
-  rpc StartOperation(StartOperationRequest) returns (Operation);    // 状態でない行為
-  rpc WatchOperations(WatchRequest) returns (stream Operation);
-}
-
-message MachineSpec {
-  string id = 1;                 // towa-api の不透明な ID
-  uint64 generation = 2;         // 宣言のたびに増える
-  DesiredState desired = 3;      // RUNNING, STOPPED, SUSPENDED, DELETED
-  string runtime_class = 4;      // 不透明な名前。Hello で申告されたものから選ぶ
-  Resources resources = 5;       // vCPU、メモリ、ディスクの大きさ
-  string image_id = 6;           // ノードが持つ Image
-  repeated VolumeAttachment volumes = 7;
-  NetworkSpec network = 8;       // egress の身元。段階 1a では「外への通信なし」
-}
-
-message MachineStatus {
-  string id = 1;
-  uint64 observed_generation = 2;   // どの宣言まで寄せ終えたか
-  Phase phase = 3;                  // CREATING, RUNNING, STOPPED, SUSPENDED, DELETED, FAILED
-  repeated Condition conditions = 4; // 「ゲストが応答した」「ネットワークの遮断を確かめた」など
-  Error error = 5;                  // 寄せられなかった理由（種類つき）
+  rpc Hello(HelloRequest) returns (HelloResponse);                 // 版、capability、runtime class と指紋
+  rpc PutMachine(PutMachineRequest) returns (PutMachineResponse);  // 宣言。冪等
+  rpc GetState(GetStateRequest) returns (NodeState);               // 全体と revision
+  rpc Watch(WatchRequest) returns (stream Event);                  // revision より後の変化
+  rpc StartOperation(StartOperationRequest) returns (Operation);   // 状態でない行為
 }
 ```
 
 - `PutMachine` は、同じ `id` と `generation` で何度送っても同じ結果になる。古い `generation` の宣言は、種類つきの誤り（`STALE_GENERATION`）で断る。
-- 宣言を受け付けたことと、寄せ終えたことは別である。`PutMachine` はすぐに返り、寄せ終えたかは `WatchMachines` の `observed_generation` で分かる。
+- `runtime_class` と `image_id` は作るときに決まり、変えた宣言は `INVALID_SPEC` で断る。`resources` と `network` は停止しているあいだだけ変えられる。
+- 宣言を受け付けたことと、寄せ終えたことは別である。`PutMachine` はすぐに返り、寄せ終えたかは `MachineStatus` の `observed_generation` で分かる。
 - towa-node は宣言を自分の永続的な状態に書いてから返す。towa-node を再起動しても、宣言を失わない。
-- towa-api と towa-node の接続が切れたら、towa-api は `ListMachines` で全体を取り直してから `WatchMachines` を張り直す。報告の流れに取りこぼしがあっても、全体の取り直しで回復する。
+- 消したマシンは、`id` と世代だけを tombstone として残す。消したあとに古い宣言が届いても、マシンを作り直さない。
+- マシン、Image、操作、ノードの状態の変化は、ノードの中で一つの連番（`revision`）を持つ。towa-api は接続のたびに `GetState` で全体とその時点の `revision` を取り、`Watch` でその後の変化を受ける。マシンと操作で流れを分けると、二つの流れのあいだの前後が分からなくなるので、一つにした。`revision` が古すぎれば `REVISION_EXPIRED` で断り、towa-api は `GetState` からやり直す。
 
 ### 状態でない行為は操作にする
 
 Checkpoint の作成、フォーク、Image の取り込み、commit は、ADR 3 のとおり操作として扱う。
 操作は、towa-api が決めた ID（冪等キーを兼ねる）と種類と引数を持ち、`StartOperation` を同じ ID で送り直しても二重に行わない。
-進み具合と結果は `WatchOperations` で報告する。
+進み具合と結果は `Watch` で報告する。
+段階 1a の操作は、OCI イメージからの Image の取り込みと、Image の削除だけである。
+使っているマシンがある Image を消す操作は、Image を `DELETING` にして、マシンがなくなるまで待つ。
 
 ### マシンの中の操作はデータプレーンに分ける
 
 exec、PTY セッション、ファイル、ポートの転送は、マシンの状態の宣言とは別の gRPC のサービス（`Data`）にする。
 上位層は、towa-api が発行した短い期限のトークンで、このサービスに直接つなぐ（計画の「データプレーンの入口」）。
-段階 1a では、試験用のクライアントが exec だけを使う。
+段階 1a では、試験用のクライアントが exec だけを使う（[`data.proto`](../../proto/towa/node/v1/data.proto)）。
+exec の流れの最初のメッセージは、新しく始める `start` か、切断のあとに出力の位置を指定して続きを読む `attach` のどちらかにする。
 
 ### ノードの実装の詳細を出さない
 
@@ -99,18 +86,23 @@ exec、PTY セッション、ファイル、ポートの転送は、マシンの
 
 ## ゲストのプロトコル
 
+定義は [`proto/towa/guest/v1/guest.proto`](../../proto/towa/guest/v1/guest.proto) にある。
+
 ```proto
 service Guest {
-  rpc Hello(GuestHello) returns (GuestHelloResponse);   // 版、capability、マシンの ID
-  rpc Configure(GuestConfig) returns (ConfigureResult); // ネットワーク、時刻、名前解決、CA など
-  rpc Exec(stream ExecInput) returns (stream ExecOutput);
-  rpc AttachExec(AttachRequest) returns (stream ExecOutput); // 切断のあとの続き
-  rpc NotifyRestored(Restored) returns (Ack);           // restore のフック
+  rpc Hello(HelloRequest) returns (HelloResponse);                         // 版、capability、マシンの ID
+  rpc Configure(ConfigureRequest) returns (ConfigureResponse);             // ネットワーク、時刻、名前解決、CA、環境変数、ファイル
+  rpc NotifyRestored(NotifyRestoredRequest) returns (NotifyRestoredResponse); // restore とフォークのフック
+  rpc Exec(stream ExecRequest) returns (stream ExecResponse);              // 最初が start か attach
+  rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
 }
 ```
 
+exec のメッセージはノードの `Data.Exec` と同じ形にするが、型は共有しない。
+共有すると、上位層に見せる契約とゲストとの契約が一緒にしか変えられなくなるためである。
+
 - 接続はいつ切れてもよいものとして扱う。Firecracker は restore のときに vsock の接続をすべて閉じ、ゲストの待ち受けだけが残る（Firecracker の文書の「Vsock device reset」）。towa-node は restore のたびにつなぎ直し、`Hello` からやり直す。
-- exec のプロセスは、接続が切れても動き続ける。towa-guest-agent は exec ごとに ID と出力のバッファを持ち、`AttachExec` で出力の位置を指定して続きを読めるようにする。PTY セッション（段階 1d）も同じ形にする。
+- exec のプロセスは、接続が切れても動き続ける。towa-guest-agent は exec ごとに ID と出力のバッファを持ち、`attach` で出力の位置を指定して続きを読めるようにする。求めた位置がもうバッファにないときは、残っている最も古い位置から送り、受け手は位置のずれで欠けを知る。PTY セッション（段階 1d）も同じ形にする。
 - towa-guest-agent が報告する版や状態は、セキュリティの判断に使わない（計画のとおり）。capability は、使える機能を決めるためだけに使う。
 - `Hello` の応答には、towa-node が渡したマシンの ID と、ゲストのディスクに記録された前回のマシンの ID の両方を含める。違えば、towa-guest-agent は「このマシンの最初の起動」として machine-id などを作り直す（[ADR 4](../adr/0004-images.md)）。
 
@@ -124,11 +116,12 @@ service Guest {
 
 - `Hello` の版の交渉（重なる場合、重ならない場合）。
 - 古い towa-guest-agent（前の版のバイナリ）と新しい towa-node の組み合わせで、マシンを起動して exec できること。suspend から戻したマシンは古い towa-guest-agent を抱え続けるので、この組み合わせは普通に起きる。
-- ノードのプロトコルの宣言の冪等性（同じ世代の送り直し、古い世代の拒否）と、`ListMachines` での取り直し。
+- ノードのプロトコルの宣言の冪等性（同じ世代の送り直し、古い世代の拒否）と、`GetState` からの取り直し。
 
 ランタイムの適合試験は、ノードのプロトコルだけを使って書き、runtime class を引数にする。
 段階 1a では Firecracker で、段階 1b では gVisor でも、同じ試験を通す。
 
 ## 決めること
 
-- 上の二つ（gRPC と tonic、宣言的なノードのプロトコル）を、この形で進めてよいか。
+- gRPC と tonic で進めることは決めた。proto のインターフェースは確認待ち。
+- KVM が要る試験は、当面は手元から sagit で回す。CI の場所は後で決める。

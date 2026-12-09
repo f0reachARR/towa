@@ -1,0 +1,78 @@
+// データプレーン：マシンの中の操作。上位層が towa-api の発行した短い期限のトークンで直接つなぐ。
+// トークンは gRPC のメタデータ "authorization: Bearer <token>" で渡す（段階 1d。段階 1a は試験用の固定の鍵）。
+// 段階 1a は Exec だけ。PTY、ファイル、ポートの転送は段階 1d で加える。
+syntax = "proto3";
+
+package towa.node.v1;
+
+service Data {
+  // 最初のメッセージは start か attach。
+  // exec のプロセスは接続が切れても動き続け、attach で出力の続きを読める。
+  rpc Exec(stream ExecRequest) returns (stream ExecResponse);
+}
+
+message ExecRequest {
+  oneof msg {
+    ExecStart start = 1;             // 最初のメッセージだけ。
+    ExecAttach attach = 2;           // 最初のメッセージだけ。
+    bytes stdin = 3;
+    CloseStdin close_stdin = 4;
+    Signal signal = 5;
+    // 6: resize（段階 1d、PTY）
+  }
+}
+
+message ExecStart {
+  string machine_id = 1;
+  repeated string argv = 2;
+  map<string, string> env = 3;
+  string cwd = 4;                    // 空ならユーザーのホーム。
+  string user = 5;                   // 空なら Image の既定のユーザー。
+  reserved 6;                        // tty（段階 1d）
+}
+
+message ExecAttach {
+  string machine_id = 1;
+  string exec_id = 2;
+  uint64 stdout_offset = 3;          // この位置から読む。
+  uint64 stderr_offset = 4;
+}
+
+message CloseStdin {}
+
+message Signal {
+  int32 number = 1;                  // POSIX のシグナル番号。
+}
+
+message ExecResponse {
+  oneof msg {
+    ExecStarted started = 1;         // 最初のメッセージ。
+    Output output = 2;
+    ExecExit exit = 3;               // 最後のメッセージ。
+  }
+}
+
+message ExecStarted {
+  string exec_id = 1;
+}
+
+message Output {
+  OutputStream stream = 1;
+  // data の先頭の位置。求めた位置がもうバッファにないときは、残っている最も古い位置から送る。
+  // 求めた位置と違えば、そのあいだが欠けている。
+  uint64 offset = 2;
+  bytes data = 3;
+}
+
+enum OutputStream {
+  OUTPUT_STREAM_UNSPECIFIED = 0;
+  OUTPUT_STREAM_STDOUT = 1;
+  OUTPUT_STREAM_STDERR = 2;
+}
+
+message ExecExit {
+  oneof status {
+    int32 code = 1;
+    int32 signal = 2;
+  }
+}

@@ -1,0 +1,291 @@
+// ノードのプロトコル：towa-api（段階 1a では試験用のクライアント）と towa-node のあいだ。
+// 設計は docs/design/protocols.md。
+//
+// 約束：
+// - フィールドは消さず、番号を再利用しない。消すときは reserved にする。
+// - Firecracker、gVisor、dm-thin、jailer、netns、ノードの上のアドレスの言葉を出さない。
+// - 誤りは gRPC の状態の符号に加え、details に towa.node.v1.ErrorDetail を一つ入れる。
+syntax = "proto3";
+
+package towa.node.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// 状態の宣言と、その報告。
+service Node {
+  // 接続の最初に一度呼ぶ。版の交渉と、ノードが申告する能力。
+  rpc Hello(HelloRequest) returns (HelloResponse);
+
+  // マシンの望む状態の宣言。同じ id と generation なら何度送っても同じ結果。
+  // 永続的な状態に書いてから返る。寄せ終えたかは Watch の observed_generation で見る。
+  rpc PutMachine(PutMachineRequest) returns (PutMachineResponse);
+
+  // ノードが持つもの全体と、その時点の revision。接続のたびに、Watch の前に呼ぶ。
+  rpc GetState(GetStateRequest) returns (NodeState);
+
+  // from_revision より後の変化の流れ。古すぎる revision は REVISION_EXPIRED で断るので、
+  // GetState からやり直す。
+  rpc Watch(WatchRequest) returns (stream Event);
+
+  // 状態でない行為（Image の取り込みと削除。段階 1f 以降で Checkpoint、フォーク、commit）。
+  // 同じ id で送り直しても二重に行わない。結果は Watch で見る。
+  rpc StartOperation(StartOperationRequest) returns (Operation);
+}
+
+// ---- 版の交渉 ----
+
+message ProtocolRange {
+  uint32 min = 1;
+  uint32 max = 2;
+}
+
+message HelloRequest {
+  ProtocolRange protocol = 1;
+  repeated string capabilities = 2;  // 呼ぶ側が使える機能。知らないものは無視する。
+}
+
+message HelloResponse {
+  uint32 protocol = 1;               // 選ばれた版（重なる最大）。重ならなければ PROTOCOL_MISMATCH。
+  string node_id = 2;                // ノードの不透明な ID。再起動しても変わらない。
+  string node_version = 3;           // 表示用。判断には使わない。
+  repeated string capabilities = 4;  // ノード全体の機能（例："exec"、"image.import.oci"）。
+  repeated RuntimeClass runtime_classes = 5;
+  StorageInfo storage = 6;
+  Capacity capacity = 7;             // 総量。使用中の量は NodeStatus。
+}
+
+message RuntimeClass {
+  string name = 1;                   // 不透明な名前（例："microvm"、"sandbox"）。
+  repeated string capabilities = 2;  // 例："suspend"、"fork"。段階 1a では空。
+  // suspend したマシンをどの runtime class の上で戻せるかを決める値。
+  // ランタイムとゲストのカーネルの版から作る。同じ値のあいだでだけ戻せる。
+  string fingerprint = 3;
+}
+
+message StorageInfo {
+  // 例："snapshot.instant"（複製が大きさによらず一瞬）。
+  repeated string capabilities = 1;
+}
+
+message Capacity {
+  uint32 vcpus = 1;
+  uint64 memory_bytes = 2;
+  uint64 disk_bytes = 3;
+  uint32 machines = 4;               // アドレスなどで決まる、置けるマシンの数の上限。
+}
+
+// ---- マシン ----
+
+message PutMachineRequest {
+  MachineSpec spec = 1;
+}
+
+message PutMachineResponse {
+  uint64 accepted_generation = 1;
+}
+
+message MachineSpec {
+  string id = 1;                     // towa-api の不透明な ID。再利用しない。
+  uint64 generation = 2;             // 宣言のたびに増える。1 から。
+  DesiredState desired = 3;
+
+  // 以下は作るときに決まり、変えられない（変えた宣言は INVALID_SPEC）。
+  string runtime_class = 4;          // Hello で申告されたもの。
+  string image_id = 5;               // ノードが持つ Image。
+  // 以下は STOPPED のあいだだけ変えられる。
+  Resources resources = 6;
+  NetworkSpec network = 7;
+
+  reserved 8;                        // Volume（段階 3）
+}
+
+enum DesiredState {
+  DESIRED_STATE_UNSPECIFIED = 0;
+  DESIRED_STATE_RUNNING = 1;
+  DESIRED_STATE_STOPPED = 2;
+  DESIRED_STATE_SUSPENDED = 3;       // runtime class が "suspend" を申告したときだけ。
+  DESIRED_STATE_DELETED = 4;
+}
+
+message Resources {
+  uint32 vcpus = 1;
+  uint64 memory_bytes = 2;
+  uint64 disk_bytes = 3;             // ルートのディスクの大きさ。Image より小さくはできない。
+}
+
+message NetworkSpec {
+  EgressMode mode = 1;
+  reserved 2;                        // egress の身元と設定（段階 1e、ADR 2、ADR 5）
+}
+
+enum EgressMode {
+  EGRESS_MODE_UNSPECIFIED = 0;
+  EGRESS_MODE_NONE = 1;              // 外への通信なし。段階 1a はこれだけ。
+  EGRESS_MODE_MANAGED = 2;           // kanata を通す（段階 1e）。
+}
+
+message MachineStatus {
+  string id = 1;
+  uint64 generation = 2;             // 受け付けた最新の宣言の世代。
+  uint64 observed_generation = 3;    // 寄せ終えた宣言の世代。
+  Phase phase = 4;                   // いま実際にどうなっているか。寄せている途中は前の値のまま。
+  repeated Condition conditions = 5;
+  ErrorDetail error = 6;             // 寄せられなかった理由。寄せられたら消える。
+  Usage usage = 7;
+}
+
+enum Phase {
+  PHASE_UNSPECIFIED = 0;
+  PHASE_PENDING = 1;                 // 受け付けたが、まだ一度も起動していない。
+  PHASE_RUNNING = 2;
+  PHASE_STOPPED = 3;
+  PHASE_SUSPENDED = 4;
+  PHASE_DELETED = 5;                 // 消し終えた。tombstone として id と世代だけ残る。
+  PHASE_FAILED = 6;                  // 寄せられず、宣言が変わるまでやり直さない。
+}
+
+message Condition {
+  string type = 1;                   // 例："Reconciling"、"GuestReady"、"NetworkIsolated"
+  bool status = 2;
+  string reason = 3;                 // 機械向けの短い語。
+  string message = 4;                // 人向け。
+  google.protobuf.Timestamp last_transition = 5;
+}
+
+message Usage {
+  uint64 disk_used_bytes = 1;
+}
+
+// ---- Image ----
+
+message Image {
+  string id = 1;                     // towa-api が決めた ID。
+  string digest = 2;                 // 中身から決まる値（取り込み元の manifest の digest など）。
+  uint64 size_bytes = 3;
+  ImageState state = 4;
+  google.protobuf.Timestamp created_at = 5;
+}
+
+enum ImageState {
+  IMAGE_STATE_UNSPECIFIED = 0;
+  IMAGE_STATE_READY = 1;
+  // 消す操作を受けた。使っているマシンが消えるまで残り、新しいマシンには使えない（IMAGE_NOT_FOUND）。
+  IMAGE_STATE_DELETING = 2;
+}
+
+// ---- 操作 ----
+
+message StartOperationRequest {
+  string id = 1;                     // towa-api が決める。冪等キーを兼ねる。
+  OperationSpec spec = 2;
+}
+
+message OperationSpec {
+  oneof kind {
+    ImportImage import_image = 1;
+    DeleteImage delete_image = 2;
+    // 3: CreateCheckpoint（段階 1f / 3）、4: ForkMachine（段階 3）、5: CommitImage（段階 1g）
+  }
+}
+
+message ImportImage {
+  string image_id = 1;
+  oneof source {
+    OciSource oci = 2;
+    // 3: tar（段階 3、towa-build）
+  }
+}
+
+message OciSource {
+  string reference = 1;              // 例："docker.io/library/ubuntu:24.04"、digest 指定も可。
+  string platform = 2;               // 空なら "linux/amd64"。
+  reserved 3;                        // レジストリの認証（Credential の参照。段階 1e 以降）
+}
+
+message DeleteImage {
+  string image_id = 1;
+}
+
+message Operation {
+  string id = 1;
+  OperationSpec spec = 2;
+  OperationState state = 3;
+  Progress progress = 4;
+  ErrorDetail error = 5;             // FAILED のとき。
+  oneof result {
+    Image image = 6;                 // ImportImage が SUCCEEDED のとき。
+  }
+  google.protobuf.Timestamp created_at = 7;
+  google.protobuf.Timestamp finished_at = 8;
+}
+
+enum OperationState {
+  OPERATION_STATE_UNSPECIFIED = 0;
+  OPERATION_STATE_PENDING = 1;
+  OPERATION_STATE_RUNNING = 2;
+  OPERATION_STATE_SUCCEEDED = 3;
+  OPERATION_STATE_FAILED = 4;
+}
+
+message Progress {
+  uint64 done = 1;
+  uint64 total = 2;                  // 分からなければ 0。
+  string unit = 3;                   // 例："bytes"
+}
+
+// ---- 全体と変化の流れ ----
+
+message GetStateRequest {}
+
+message NodeState {
+  uint64 revision = 1;
+  NodeStatus node = 2;
+  repeated MachineStatus machines = 3;
+  repeated Image images = 4;
+  repeated Operation operations = 5; // 終わっていないものと、終わって間もないもの。
+}
+
+message NodeStatus {
+  repeated Condition conditions = 1; // 例："StorageHealthy"、"Accepting"
+  Capacity allocated = 2;
+}
+
+message WatchRequest {
+  uint64 from_revision = 1;          // これより後の変化を流す。
+}
+
+message Event {
+  uint64 revision = 1;
+  oneof object {
+    NodeStatus node = 2;
+    MachineStatus machine = 3;
+    Image image = 4;
+    string image_removed = 5;        // 消し終えた Image の id。
+    Operation operation = 6;
+  }
+}
+
+// ---- 誤り ----
+
+message ErrorDetail {
+  ErrorKind kind = 1;
+  string message = 2;                // 人向け。実装の言葉を出さない。
+  map<string, string> metadata = 3;  // 例：{"field": "resources.memory_bytes"}
+}
+
+enum ErrorKind {
+  ERROR_KIND_UNSPECIFIED = 0;
+  ERROR_KIND_PROTOCOL_MISMATCH = 1;  // 版が重ならない。
+  ERROR_KIND_ALREADY_EXISTS = 2;     // 同じ id で中身の違う宣言や操作。
+  ERROR_KIND_STALE_GENERATION = 3;   // 受け付けたものより古い世代。
+  ERROR_KIND_INVALID_SPEC = 4;       // 変えられないフィールドを変えた、値が範囲外など。
+  ERROR_KIND_UNSUPPORTED = 5;        // 申告していない runtime class や capability。
+  ERROR_KIND_NO_CAPACITY = 6;
+  ERROR_KIND_IMAGE_NOT_FOUND = 7;
+  reserved 8;
+  ERROR_KIND_NODE_UNHEALTHY = 9;     // ストレージが読み込み専用など。新しい仕事を受けない。
+  ERROR_KIND_GUEST_UNREACHABLE = 10;
+  ERROR_KIND_REVISION_EXPIRED = 11;  // Watch の from_revision が古すぎる。
+  ERROR_KIND_SOURCE_UNAVAILABLE = 12; // 取り込み元に届かない、見つからない。
+  ERROR_KIND_INTERNAL = 13;
+}

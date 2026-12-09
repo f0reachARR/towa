@@ -1,0 +1,160 @@
+// ゲストのプロトコル：towa-node と towa-guest-agent のあいだ。
+// 通信路は Firecracker では vsock、gVisor では Unix ソケット。towa-guest-agent が待ち受ける。
+// 設計は docs/design/protocols.md、ADR 4。
+//
+// 約束：
+// - 接続はいつ切れてもよい（restore で vsock の接続はすべて閉じる）。towa-node はつなぎ直して Hello からやり直す。
+// - towa-guest-agent が報告する版や状態は、セキュリティの判断に使わない。
+// - suspend から戻したマシンは古い towa-guest-agent を抱え続けるので、新しい towa-node は古い版とも話す。
+syntax = "proto3";
+
+package towa.guest.v1;
+
+service Guest {
+  rpc Hello(HelloRequest) returns (HelloResponse);
+
+  // 起動のたびと restore のたびに、towa-node が渡す設定。何度適用しても同じ結果。
+  rpc Configure(ConfigureRequest) returns (ConfigureResponse);
+
+  // restore とフォークのあとに、Configure より先に呼ぶ。時刻を合わせ、乱数を混ぜ直し、
+  // restore のフックを動かす。
+  rpc NotifyRestored(NotifyRestoredRequest) returns (NotifyRestoredResponse);
+
+  // 最初のメッセージは start か attach。node の Data.Exec と同じ形だが、別の契約として持つ。
+  rpc Exec(stream ExecRequest) returns (stream ExecResponse);
+
+  // ファイルシステムを書き出してから電源を切る。
+  rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
+}
+
+message ProtocolRange {
+  uint32 min = 1;
+  uint32 max = 2;
+}
+
+message HelloRequest {
+  ProtocolRange protocol = 1;
+  string machine_id = 2;             // towa-node が知っているマシンの ID。
+}
+
+message HelloResponse {
+  uint32 protocol = 1;
+  string agent_version = 2;          // 表示用。
+  repeated string capabilities = 3;  // 例："exec"、"configure.ca"。知らないものは無視する。
+  // ゲストのディスクに記録された、前回このディスクで動いたマシンの ID。
+  // machine_id と違えば「このマシンの最初の起動」として machine-id などを作り直す（ADR 4）。
+  string previous_machine_id = 4;
+  string boot_id = 5;                // カーネルの boot id。restore では変わらない。
+}
+
+message ConfigureRequest {
+  string hostname = 1;
+  Network network = 2;
+  Dns dns = 3;
+  int64 wall_clock_unix_nanos = 4;
+  // egress を通すマシン（段階 1e）で、プロキシの CA と、プレースホルダーを渡す。
+  CaBundle ca = 5;
+  map<string, string> env = 6;       // 以後の exec に足す環境変数（プレースホルダーを含む）。
+  repeated File files = 7;           // ファイルの形のプレースホルダーなど。/run の下だけ。
+}
+
+message Network {
+  string address_cidr = 1;           // 例："10.77.0.2/30"。空ならネットワークなし。
+  string gateway = 2;
+  uint32 mtu = 3;
+}
+
+message Dns {
+  repeated string nameservers = 1;
+  repeated string search = 2;
+}
+
+message CaBundle {
+  bytes pem = 1;                     // 既存の信頼する CA に足す。
+}
+
+message File {
+  string path = 1;
+  bytes content = 2;
+  uint32 mode = 3;
+  string owner = 4;                  // 空なら root。
+}
+
+message ConfigureResponse {}
+
+message NotifyRestoredRequest {
+  RestoreReason reason = 1;
+  int64 wall_clock_unix_nanos = 2;
+}
+
+enum RestoreReason {
+  RESTORE_REASON_UNSPECIFIED = 0;
+  RESTORE_REASON_RESUME = 1;         // 同じマシンとして戻した。
+  RESTORE_REASON_FORK = 2;           // 別のマシンとして戻した。Hello の machine_id は新しい ID。
+}
+
+message NotifyRestoredResponse {}
+
+message ExecRequest {
+  oneof msg {
+    ExecStart start = 1;
+    ExecAttach attach = 2;
+    bytes stdin = 3;
+    CloseStdin close_stdin = 4;
+    Signal signal = 5;
+  }
+}
+
+message ExecStart {
+  repeated string argv = 1;
+  map<string, string> env = 2;       // Configure の env に重ねる。
+  string cwd = 3;
+  string user = 4;
+}
+
+message ExecAttach {
+  string exec_id = 1;
+  uint64 stdout_offset = 2;
+  uint64 stderr_offset = 3;
+}
+
+message CloseStdin {}
+
+message Signal {
+  int32 number = 1;
+}
+
+message ExecResponse {
+  oneof msg {
+    ExecStarted started = 1;
+    Output output = 2;
+    ExecExit exit = 3;
+  }
+}
+
+message ExecStarted {
+  string exec_id = 1;
+}
+
+message Output {
+  OutputStream stream = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+}
+
+enum OutputStream {
+  OUTPUT_STREAM_UNSPECIFIED = 0;
+  OUTPUT_STREAM_STDOUT = 1;
+  OUTPUT_STREAM_STDERR = 2;
+}
+
+message ExecExit {
+  oneof status {
+    int32 code = 1;
+    int32 signal = 2;
+  }
+}
+
+message ShutdownRequest {}
+
+message ShutdownResponse {}
