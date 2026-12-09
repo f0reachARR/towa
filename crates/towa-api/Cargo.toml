@@ -1,0 +1,17 @@
+[package]
+name = "towa-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+sqlx = { version = "0.9.1", default-features = false, features = ["any", "sqlite", "postgres", "runtime-tokio", "migrate"] }
+tokio = { version = "1.54.1", features = ["full"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
