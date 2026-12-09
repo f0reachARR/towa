@@ -1744,19 +1744,46 @@ async fn large_writes_repeat() {
         .await;
     h.wait_machine("m", "running", |m| reconciled(m, 1, Phase::Running))
         .await;
+    let mut worst = Duration::ZERO;
     for i in 0..times {
         let t = std::time::Instant::now();
-        let secs = exec_out(
-            &mut h,
-            &[
-                "sh",
-                "-c",
-                "t0=$(date +%s); dd if=/dev/zero of=/root/big bs=1M count=2048 status=progress && (while sleep 1; do echo syncing >&2; done & sync; kill $!) && rm /root/big; echo $(( $(date +%s) - t0 ))",
-            ],
+        let mut s = open(
+            &mut h.data,
+            start(
+                "m",
+                &[
+                    "sh",
+                    "-c",
+                    "dd if=/dev/zero of=/root/big bs=1M count=2048 status=progress && (while sleep 1; do echo syncing >&2; done & sync; kill $!) && rm /root/big",
+                ],
+            ),
         )
-        .await;
-        eprintln!("round {i}: {}s ({:?})", secs.trim(), t.elapsed());
+        .await
+        .unwrap();
+        s.started().await;
+        // The output comes about every second; the longest silence is how
+        // long the guest could not be heard.
+        let mut last = std::time::Instant::now();
+        let mut round_worst = Duration::ZERO;
+        loop {
+            let m = tokio::time::timeout(Duration::from_secs(120), s.rx.message())
+                .await
+                .expect("silent for two minutes")
+                .unwrap();
+            round_worst = round_worst.max(last.elapsed());
+            last = std::time::Instant::now();
+            match m.and_then(|m| m.msg) {
+                Some(towa_node_proto::v1::exec_response::Msg::Exit(_)) | None => break,
+                _ => {}
+            }
+        }
+        worst = worst.max(round_worst);
+        eprintln!(
+            "round {i}: {:?}, longest silence {round_worst:?}",
+            t.elapsed()
+        );
     }
+    eprintln!("the longest silence: {worst:?}");
     let console = h.host.console();
     assert!(
         !console.contains("starting it again"),

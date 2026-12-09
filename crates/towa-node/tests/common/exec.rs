@@ -99,7 +99,10 @@ impl Session {
     }
 
     pub async fn next(&mut self) -> Result<Option<exec_response::Msg>, ErrorDetail> {
-        match tokio::time::timeout(Duration::from_secs(5), self.rx.message()).await {
+        // A hang, not a pause: Firecracker serves vsock on the thread that
+        // also does the disk's synchronous writes, and a large write can
+        // hold the guest silent for seconds (docs/design/runtime-classes.md).
+        match tokio::time::timeout(Duration::from_secs(30), self.rx.message()).await {
             Err(_) => panic!("timed out waiting for exec output"),
             Ok(Ok(m)) => Ok(m.and_then(|m| m.msg)),
             Ok(Err(s)) => Err(status_error(s)),
