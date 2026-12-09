@@ -1,0 +1,152 @@
+# egress（段階 1e）
+
+段階 1e では、マシンの外への通信を kanata に通し、egress の設定を towa が正を持って配る（[計画](../plan.md#1eegress)）。
+完了条件は次の三つである。
+
+- 許していない宛先が遮断され、拒否がイベントとして読めること。
+- プレースホルダーが本物の値に置き換わり、本物の値がゲストに入らないこと。
+- Credential を取り消すと、次の調停で置き換えが止まること。
+
+身元と配布の考え方は [ADR 2](../adr/0002-egress-identity.md)、誰のために動くかは [ADR 5](../adr/0005-principal-egress.md)、設定の合成の約束は [egress の設定がマシンにどう効くか](egress-config.md) で決めてある。
+この文書は、それを段階 1e でどう作るかを決める。
+
+## 段階 1e で作らないもの
+
+- フォークでの fake-ip の移しかえ。計画の 1e の項目に入っているが、フォークは段階 3 で作り、kanata の fake-ip の書き出しと取り込みも段階 3 で要る（[kanata への要望](kanata-requests.md)）。
+- broker（段階 2）。段階 1 の Credential は、secret source を参照するものだけを扱う。
+- `towa egress diff` と `towa egress apply`、`POST /machines/{id}/egress:evaluate`、Project が選べる profile の絞り込み（`allowed_profiles`）。完了条件の e2e が二つのランタイムで通ってから、同じ段階の後半で足す。
+
+## kanata 側の変更
+
+2026-12-10 に、kanata のリポジトリで次を実装した（ブランチ `towa-1e`）。
+
+| 要望 | kanata での形 |
+| --- | --- |
+| カーソルつきで永続化した拒否のイベント | `GET /v1/denials?after=&limit=&wait=`。拒否の記録をストアに連番つきで書き、番号は再起動をまたいで使い回さない。ストアを作り直すと `store` の ID が変わる。上限（`log.denials`、クライアントごとの `log.denials_per_client`）を超えた古いものは消え、`oldest` で分かる。書けなかった記録は、件数を持つ `dropped` の記録が代わりに入る |
+| 自分のアドレスの範囲の宣言 | 設定の `private.own`。範囲のアドレスを kanata 自身のアドレスと同じく特別な宛先として扱う |
+| inject rule と rewrite rule の重なりの警告 | 検証の警告 `inject-overlap`（同じヘッダーかパラメーターに書く二つの inject rule）と `rewrite-overlap`（一部が重なる同じ種類の rewrite rule） |
+| 同じ secret を別のヘッダーに書く変更の報告 | `reach_growth` の宛先に、書く場所（`target`。`header authorization` など）を足した。同じホストの別のヘッダーへの書き込みも増加として出る |
+
+## ノードの構成
+
+```
+ゲスト ──(固定のアドレス)── netns（SNAT で 10.77.<n>.2 に）── veth ── ホスト
+                                                                      │ nftables：横取りして kanata へ
+                                                                      ▼
+                                                                    kanata ──▶ 外
+towa-node ──admin.sock──▶ kanata（PUT /v1/config、GET /v1/denials）
+```
+
+### マシンのネットワーク
+
+- Template（と Machine）に `network` を持たせる。`none`（既定）は段階 1a からのとおり、空の netns でネットワークの装置を持たない。`egress` のマシンだけが、次の装置と kanata のクライアントを持つ。段階 1a から 1d の試験と保証は、`none` のマシンで変わらない。
+- アドレスは、ノードの範囲（`10.77.0.0/16`）を /30 に割った番号 n で表す。ホスト側が `10.77.<n>.1`、kanata に見せる送信元が `10.77.<n>.2` である（ADR 2）。番号は towa-node が割り当てて状態に持ち、マシンの削除で kanata のクライアントを消したあとに返す。
+- ゲストのアドレスは、すべてのマシンで同じ固定のもの（`172.31.255.2/24`、ゲートウェイは `.1`）にする。netns の中で `10.77.<n>.2` に SNAT する。ゲストの設定がマシンごとに変わらないので、suspend と復元（段階 1f）、フォーク（段階 3）でゲストの中を書き換えずに済む。
+- Firecracker：マシンの netns に tap を置く。gVisor：runsc はネットワークの装置のアドレスを自分のネットワークスタックに移すので、マシンの netns の内側に入れ子の netns を作り、そこに veth の片端を置く（段階 0 の項目 6 と同じ形）。
+- ホスト側の veth の名前は `<接頭辞><n の 16 進>` にする。接頭辞は設定で決め、名前が 15 文字を超えないように短く（既定は `tw`）する。試験は別の接頭辞を使い、同じホストのほかの towa-node とぶつからないようにする。
+- 段階 1a と 1b の検査（netns が空であること、ループバックしかないこと）は消さずに、「決めた装置だけがあること」に改める。
+
+### 横取りと遮断
+
+kanata は自分ではファイアウォールを変えない（kanata の `docs/deployment.md`）。
+towa-node が、起動のときにノードの nftables のテーブルを入れる。
+
+- kanata の `nft-rules --interface '<接頭辞>*'` が出力する規則（クライアントの通信をすべて kanata に向け、ほかを落とす）。
+- towa 自身の規則：マシンのインターフェースから来た通信の転送は、すべて落とす。kanata の横取りは転送ではなく受信になるので、横取りの規則が欠けていても、通信は外に出ずに落ちる（閉じる側に倒れる）。
+- Docker が同居するノードでは、`DOCKER-USER` にマシンのインターフェースの規則を入れる（ADR 2）。
+
+横取りが効いていなくても、kanata は気付けない（段階 0 の項目 6 で、ワイルドカードの書き間違いが実際に起きた）。
+そこで、towa-node は二か所で確かめる。
+
+- ホスト側：egress のマシンを起動する前に、自分のテーブルと横取りの規則が入っていることを確かめる。
+- ゲスト側：ゲストから `proxy.internal` の `whoami` を引き、自分のクライアント（マシンの ID）が返ることを確かめる。返らなければ running にしない。
+
+### kanata の動かし方
+
+kanata は、運用者が towa-node とは別のサービス（systemd など）として動かす（2026-12-10 に決定）。
+towa-node の再起動で kanata とマシンの通信が巻き込まれないようにするためである。
+
+- kanata の設定ファイル（待ち受け、`admin.socket`、`private.own`、`log.denials`）は運用者が書く。towa-node の設定には、kanata の `admin.sock` の場所と、kanata に宣言させる範囲（`10.77.0.0/16`）を書く。
+- towa-node は起動のときに、kanata の `GET /v1/capabilities` で `denials`、`private.own`、`warnings.inject-overlap`、`reach.target` があることを確かめ、なければ egress のマシンを起動しない。kanata の設定ファイルの中身（`private.own` が範囲を含むか）は、kanata の API からは読めないので、運用の手順書で約束する。
+
+## kanata の設定の組み立て
+
+towa-api は、ノードごとに **egress の設定** を組み立てて、ノードのプロトコルで towa-node に渡す。
+
+- 共有の部分：そのノードのマシンが参照する secret source、secret、ruleset、profile を、kanata の資源の JSON のまま。
+- マシンごとの部分：マシンの ID ごとに、profile、追加の ruleset（期限つきの許可は期限の時刻つき）、slot の割り当て。
+- 版：towa-api が上げる番号。towa-node は古い版を受け取っても捨てる。
+
+送信元のアドレスはノードが割り当てるので、towa-api は持たない。
+towa-node が、受け取った egress の設定と自分のマシンのアドレスから、kanata の設定の全体を作る。
+
+- クライアントは、egress のマシンのうち、マシンごとの部分があるものだけにする。名前はマシンの ID、送信元は `10.77.<n>.2/32` である。
+- 期限の過ぎた許可は、towa-node が外す。受け取った egress の設定は状態に持つので、towa-api が止まっていても、towa-node が期限の時刻に外して適用し直す。
+- 適用は `PUT /v1/config` に、直前に適用した世代を `If-Match` で付けて行う。ノードの中で直列にする。kanata の再起動やストアの作り直しで世代が合わず 412 になったときは、kanata の今の世代を読み直してから全体を送り直す（kanata の設定を書くのは towa-node だけなので、上書きしてよい）。
+- 適用のあとに `GET /v1/config` の世代を状態に持ち、towa-node の再起動のあとは、今の kanata の設定と自分の組み立てた設定が違えば適用し直す。
+
+### 検証
+
+towa-api は、kanata の検証のライブラリ（`kanata-policy`）をそのまま使い、egress の資源の変更を受け付ける前に、組み立てた設定を検証する。
+
+- 誤りは変更を拒否する。警告のうち、`inject-overlap`、`rewrite-overlap`、`rewrite-shadowed` は誤りとして扱う（[egress の設定がマシンにどう効くか](egress-config.md#順序が効く場面を作らない)）。
+- `reach_growth` が空でない変更は、確認（要求に `confirm_reach_growth: true`）がなければ拒否し、増える宛先を返す。
+
+ノードに問い合わせて kanata の `dry_run` を使う形にしなかったのは、ノードが止まっていると変更を受け付けられなくなるためである。
+ライブラリは kanata と同じ版を使う（ノードの kanata と版がずれると、検証の結果がずれる）。
+
+## マシンの起動と削除の順序
+
+起動（ADR 2 の手順を、段階 1d までの制御ループに足す）：
+
+1. アドレスの番号を割り当て、状態に書く。
+2. netns とインターフェースを作る。
+3. kanata にクライアントを入れた設定を適用する。egress の設定にこのマシンの部分がまだなければ、起動を待つ（再試行できる誤り）。
+4. マシンを起動する。
+5. towa-guest-agent に egress の準備を頼む（CA を信頼ストアに入れ、`whoami` を引き、プレースホルダーを読む）。
+6. `whoami` がマシンの ID であることを確かめてから、running と報告する。
+
+削除：マシンを止め、クライアントを外した設定を適用し、netns とインターフェースを消してから、番号を返す（ADR 2 の「解放はクライアントの削除より後」）。
+
+## ゲスト
+
+towa-guest-agent は capability `egress` を申告し、新しい RPC で egress の準備を受け持つ。
+申告していないゲストの egress のマシンは、起動を失敗にする（古い towa-guest-agent は準備をせずに running になってしまうため）。
+
+- kanata の CA（towa-node が kanata の `/ca.pem` から読んで渡す）を、ゲストの信頼ストアに入れる。Image に焼き込まない（ADR 4）。Debian 系と Alpine 系の置き場所に書き、束ねたファイルを作り直す。
+- `resolv.conf` のネームサーバーをゲートウェイにする（kanata の横取りが DNS を受ける）。
+- `GET http://proxy.internal/v1/placeholders` を読み、slot の `hints.env` の名前で、exec の環境変数に足す。towa-api はプレースホルダーを中継しない（ADR 2）。
+
+## 拒否のイベント
+
+towa-api の制御ループが、ノードごとに towa-node の新しい RPC で拒否を読む。
+towa-node は kanata の `GET /v1/denials` をそのまま中継し、カーソルは持たない。
+
+- カーソル（kanata の `store` と番号）は、towa-api が nodes の行に持ち、拒否のイベントを書くのと同じトランザクションで進める。重複も取りこぼしも生じない。
+- イベントは `machine.egress_denied`（Machine の Project に属する）。データは、kanata の記録のうち、宛先、ポート、method、path、理由、決めた規則である。接続の記録には method と path がなく、host もない場合がある（ADR 2）。
+- kanata の `store` が変わったら、番号を 0 から読み直す。`oldest` がカーソルより先に進んでいたら、失った件数を `egress.denials_lost` のイベントにする。`dropped` の記録も同じイベントにする。
+- 名前がマシンの ID でない記録（クライアントでない通信）は、ノードのイベントにする。
+
+## API の資源
+
+| 資源 | 持つもの | 書く権限 |
+| --- | --- | --- |
+| EgressSecretSource | kanata の secret source の JSON | `egress:admin`（運用者） |
+| EgressRuleset | kanata の ruleset の JSON | `egress:admin`（運用者） |
+| EgressProfile | kanata の profile の JSON（slot の割り当ては持たない） | `egress:admin`（運用者） |
+| Credential | 持ち主の Principal、secret source と `ref`、使える `<ruleset>.<slot>`、Project で共有するか | `credentials:write`（持ち主） |
+| Machine の egress の欄 | profile、追加の ruleset、slot ごとの Credential | `machines:write` |
+| 期限つきの許可 | allow だけの ruleset（宛先とポート）と期限（省くとマシンの削除まで） | `egress:grant`（Project の admin） |
+
+- Project は既定の profile を一つ持てる。マシンの作成で profile を省くと、その名前をマシンの欄に書く（後から既定が変わっても追従しない）。
+- Credential の結びつけの検査は ADR 5 のとおりである（egress の Principal 自身のものか Project の共有のもの、ruleset がマシンに入っていること、slot ごとに一つ）。
+- Credential を取り消すと、使っているマシンの割り当てを外した egress の設定を配り、`credential.revoked` と、マシンごとの `machine.egress_changed` のイベントを出す。
+
+## 決めたこと
+
+2026-12-10 に、[egress の設定がマシンにどう効くか](egress-config.md#決めていないこと) の未決の事項と kanata の動かし方を次のように決めた。
+
+- **kanata の動かし方**：towa-node とは別のサービス（上の「kanata の動かし方」）。
+- **ruleset を誰が書けるか**：当面は運用者だけ（`egress:admin`）。Project 固有のシークレットなどを後で入れるときに、見直すことがある。
+- **コードで持つか、画面で持つか**：towa の API が唯一の正である。運用者は手元のファイルを CLI で API に送ってよいが、towa はリポジトリと同期しない。画面からの編集は作らない。
+- **期限つきの許可の上限**：上限を設けず、期限を省くとマシンの削除まで続く。
