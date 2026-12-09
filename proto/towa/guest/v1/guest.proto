@@ -24,7 +24,8 @@ service Guest {
   // 最初のメッセージは start か attach。node の Data.Exec と同じ形だが、別の契約として持つ。
   rpc Exec(stream ExecRequest) returns (stream ExecResponse);
 
-  // ファイルシステムを書き出してから電源を切る。
+  // ファイルシステムを書き出してから電源を切る。開いている exec の流れは、プロセスを止める前に切る
+  // （towa-node は、マシンの停止で終わった流れを GUEST_UNREACHABLE として上位層に返す）。
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
 }
 
@@ -105,7 +106,7 @@ message ExecStart {
   repeated string argv = 1;
   map<string, string> env = 2;       // Configure の env に重ねる。
   string cwd = 3;
-  string user = 4;
+  string user = 4;                   // 空なら towa-guest-agent と同じユーザー。Image の既定のユーザーは towa-node が埋める。
 }
 
 message ExecAttach {
@@ -166,7 +167,7 @@ message ErrorDetail {
 enum ErrorKind {
   ERROR_KIND_UNSPECIFIED = 0;
   reserved 1;
-  ERROR_KIND_INVALID_ARGUMENT = 2;   // 設定の値が不正（アドレスの形、/run の外のファイルなど）。
+  ERROR_KIND_INVALID_ARGUMENT = 2;   // 設定の値が不正（アドレスの形、/run の外のファイルなど）、exec の要求が不正。
   ERROR_KIND_EXEC_NOT_FOUND = 3;     // attach した exec_id がない（再起動で消えたなど）。
   ERROR_KIND_SPAWN_FAILED = 4;       // コマンドが見つからない、ユーザーがいないなど。
   ERROR_KIND_INTERNAL = 5;

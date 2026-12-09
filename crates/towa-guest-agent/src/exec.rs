@@ -26,7 +26,10 @@ pub const CHUNK: usize = 64 * 1024;
 pub struct Config {
     /// Bytes kept per output stream of each exec.
     pub buffer_bytes: usize,
-    /// Finished execs kept for late readers; older ones are forgotten.
+    /// Finished execs are kept for late readers until their output adds up
+    /// to this; older ones are forgotten first. The newest is always kept.
+    pub keep_finished_bytes: usize,
+    /// And no more than this many.
     pub keep_finished: usize,
     /// How long to wait for the output pipes to close once the process has
     /// exited. Something it left in the background may hold them open.
@@ -38,6 +41,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             buffer_bytes: 1024 * 1024,
+            keep_finished_bytes: 16 * 1024 * 1024,
             keep_finished: 256,
             pipe_grace: Duration::from_secs(1),
             passwd: "/etc/passwd".into(),
@@ -94,7 +98,9 @@ struct Shared {
 #[derive(Default)]
 struct Table {
     execs: HashMap<String, Arc<Exec>>,
-    finished: VecDeque<String>,
+    /// Finished execs, oldest first, with the bytes they keep.
+    finished: VecDeque<(String, usize)>,
+    finished_bytes: usize,
 }
 
 impl Execs {
@@ -208,16 +214,26 @@ impl Execs {
                 err_abort.abort();
             }
             e.stdin.lock().await.take();
-            e.state.lock().unwrap().exit = Some(exit);
-            e.changed.send_replace(());
-
+            let kept = {
+                let mut st = e.state.lock().unwrap();
+                st.exit = Some(exit);
+                st.out.iter_mut().map(Ring::shrink).sum::<usize>()
+            };
+            // The table first, so a reader that sees the exit sees the
+            // table as it will stay.
             let mut table = shared.table.lock().unwrap();
-            table.finished.push_back(e.id.clone());
-            while table.finished.len() > shared.config.keep_finished {
-                if let Some(old) = table.finished.pop_front() {
-                    table.execs.remove(&old);
-                }
+            table.finished.push_back((e.id.clone(), kept));
+            table.finished_bytes += kept;
+            while table.finished.len() > 1
+                && (table.finished.len() > shared.config.keep_finished
+                    || table.finished_bytes > shared.config.keep_finished_bytes)
+            {
+                let (old, bytes) = table.finished.pop_front().expect("more than one");
+                table.finished_bytes -= bytes;
+                table.execs.remove(&old);
             }
+            drop(table);
+            e.changed.send_replace(());
         });
         Ok(exec)
     }
@@ -393,6 +409,12 @@ impl Ring {
         }
     }
 
+    /// Gives back unused room; returns the bytes kept.
+    fn shrink(&mut self) -> usize {
+        self.buf.shrink_to_fit();
+        self.buf.len()
+    }
+
     fn end(&self) -> u64 {
         self.start + self.buf.len() as u64
     }
@@ -466,6 +488,38 @@ mod tests {
         assert_eq!(r.read(5, 10), Some((5, b"f".to_vec())));
         assert_eq!(r.read(6, 10), None);
         assert_eq!(r.read(2, 2), Some((2, b"cd".to_vec())));
+    }
+
+    async fn run_to_exit(execs: &Execs, argv: &[&str]) -> Arc<Exec> {
+        let e = execs
+            .start(Spec {
+                argv: argv.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut r = e.reader(0, 0).unwrap();
+        while let Some(ev) = r.next().await {
+            if matches!(ev, Event::Exit(_)) {
+                break;
+            }
+        }
+        e
+    }
+
+    #[tokio::test]
+    async fn finished_execs_are_forgotten_by_bytes_but_the_newest_stays() {
+        let execs = Execs::new(Config {
+            keep_finished_bytes: 10,
+            ..Default::default()
+        });
+        let a = run_to_exit(&execs, &["printf", "12345678"]).await;
+        let b = run_to_exit(&execs, &["printf", "12345678"]).await;
+        assert!(execs.get(a.id()).is_none(), "the older one is forgotten");
+        assert!(execs.get(b.id()).is_some());
+        // Over the limit alone, the newest is still kept.
+        let c = run_to_exit(&execs, &["printf", "0123456789abcdef"]).await;
+        assert!(execs.get(b.id()).is_none());
+        assert!(execs.get(c.id()).is_some());
     }
 
     #[test]

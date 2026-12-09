@@ -4,6 +4,7 @@
 //! (1b) implement [`Runtime`]; the fakes let the protocol be tested without
 //! KVM.
 
+#[cfg(feature = "fake")]
 pub mod fake;
 
 use async_trait::async_trait;
@@ -60,6 +61,9 @@ pub trait Runtime: Send + Sync + 'static {
     /// Returns once the guest answers.
     async fn start(&self, spec: &MachineSpec) -> Result<()>;
 
+    /// Stops a running machine. Exec streams to it must end with the
+    /// connection cut (GUEST_UNREACHABLE), not with an exit from the
+    /// processes being killed: cut the guest connections first.
     async fn stop(&self, id: &str) -> Result<()>;
 
     /// Removes everything of a stopped machine. Idempotent.

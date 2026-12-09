@@ -95,6 +95,13 @@ impl FakeRuntime {
         self.stop_guest(id);
     }
 
+    /// Open guest connections of a machine.
+    pub fn guest_connections(&self, id: &str) -> usize {
+        self.guests.lock().unwrap().get(id).map_or(0, |g| {
+            g.connections.iter().filter(|c| !c.is_finished()).count()
+        })
+    }
+
     fn stop_guest(&self, id: &str) {
         if let Some(g) = self.guests.lock().unwrap().remove(id) {
             g.stop();

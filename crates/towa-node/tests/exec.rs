@@ -412,3 +412,25 @@ async fn output_that_left_the_buffer_shows_as_a_gap() {
     assert_eq!(r.stdout_text(), "klmnopqrstuvwxyz");
     assert_contiguous(&r.stdout, 20);
 }
+
+#[tokio::test]
+async fn a_reader_that_leaves_a_silent_exec_frees_its_connection() {
+    let mut h = Harness::new().await;
+    running_machine(&mut h, "m").await;
+    let mut s = open(&mut h, start("m", &["cat"])).await.unwrap();
+    let id = s.started().await;
+    drop(s);
+    for _ in 0..3 {
+        let s = open(&mut h, attach("m", &id, 0, 0)).await.unwrap();
+        drop(s);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while h.runtime.guest_connections("m") > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} guest connections stay open",
+            h.runtime.guest_connections("m")
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

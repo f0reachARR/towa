@@ -169,7 +169,14 @@ impl guest_server::Guest for GuestService {
         tokio::spawn(async move {
             let _done = done_tx;
             let mut reader = reader;
-            while let Some(ev) = reader.next().await {
+            loop {
+                // A reader that went away is noticed even while the exec
+                // is silent.
+                let ev = tokio::select! {
+                    ev = reader.next() => ev,
+                    _ = tx.closed() => return,
+                };
+                let Some(ev) = ev else { return };
                 if tx.send(Ok(response(ev))).await.is_err() {
                     return;
                 }

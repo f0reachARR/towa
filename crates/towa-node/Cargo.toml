@@ -11,7 +11,7 @@ workspace = true
 
 [dependencies]
 async-trait = "0.1.92"
-hyper-util = { version = "0.1.21", features = ["tokio"] }
+hyper-util = { version = "0.1.21", features = ["tokio"], optional = true }
 prost = "0.14.6"
 prost-types = "0.14.6"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
@@ -19,12 +19,19 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["net", "sync"] }
 tonic = "0.14.9"
-towa-guest-agent = { version = "0.0.0", path = "../towa-guest-agent" }
+towa-guest-agent = { version = "0.0.0", path = "../towa-guest-agent", optional = true }
 towa-guest-proto = { version = "0.0.0", path = "../towa-guest-proto" }
 towa-node-proto = { version = "0.0.0", path = "../towa-node-proto" }
-tower = { version = "0.5.3", features = ["util"] }
+tower = { version = "0.5.3", features = ["util"], optional = true }
 tracing = "0.1.44"
 uuid = { version = "1.29.3", features = ["v4"] }
 
+[features]
+# The in-memory runtime and image store of the protocol tests.
+fake = ["dep:hyper-util", "dep:towa-guest-agent", "dep:tower"]
+
 [dev-dependencies]
+# The tests use the fake runtime.
+towa-node = { path = ".", features = ["fake"] }
+towa-guest-agent = { version = "0.0.0", path = "../towa-guest-agent" }
 tempfile = "3.27.0"

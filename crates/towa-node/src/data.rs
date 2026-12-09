@@ -198,7 +198,12 @@ impl data_server::Data for DataService {
         tokio::spawn(async move {
             let _done = done_tx;
             loop {
-                let item = match from_guest_stream.message().await {
+                let next = tokio::select! {
+                    m = from_guest_stream.message() => m,
+                    // The client went away: drop the guest connection too.
+                    _ = tx.closed() => return,
+                };
+                let item = match next {
                     Ok(Some(r)) => match from_guest_response(r) {
                         Some(r) => Ok(r),
                         None => continue,
