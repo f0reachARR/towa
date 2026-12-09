@@ -158,3 +158,5 @@ towa-guest-agent は、Image の中身に頼らずに、次を `/run` の下に�
 - towa-guest-agent が起動のたびに用意するもの（CA のバンドルと環境変数、ファイルの形のプレースホルダー、restore のフック、ユーザー空間の乱数の共有）を足した。
 - ビルドを、chloe のゲストのカーネルの設定を前提にした BuildKit の既定のネットワークに改め、`--network host` の回避をやめた。
 - sandstorm の `node/images.rs` に、拡張属性の保持とレジストリの認証を足す必要があることを書いた。
+
+2026-12-09、段階 1b の実装に合わせて、gVisor の towa-guest-agent の置き場所（設定の `base_dir` の下）とソケットのパス（`/run/towa/io/agent.sock`）を直した。
