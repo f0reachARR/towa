@@ -121,6 +121,12 @@ async fn create(
             return Err(ApiError::invalid("resources.disk_bytes", "smaller than the image"));
         }
         let node: String = image.get("node");
+        // The node's row first: two machines made at once on one node wait
+        // for each other here, and the second counts the first.
+        sqlx::query("UPDATE nodes SET hello = hello WHERE id = $1")
+            .bind(&node)
+            .execute(&mut **tx)
+            .await?;
         let hello: Option<String> = sqlx::query("SELECT hello FROM nodes WHERE id = $1")
             .bind(&node)
             .fetch_one(&mut **tx)
@@ -141,7 +147,9 @@ async fn create(
         .fetch_one(&mut **tx)
         .await?;
         let cap = &hello["capacity"];
-        let over = |i: usize, add: i64, key: &str| used.get::<i64, _>(i) + add > cap[key].as_i64().unwrap_or(0);
+        let over = |i: usize, add: i64, key: &str| {
+            used.get::<i64, _>(i).checked_add(add).is_none_or(|n| n > cap[key].as_i64().unwrap_or(0))
+        };
         if over(0, 1, "machines") || over(1, vcpus, "vcpus") || over(2, memory, "memory_bytes") || over(3, disk, "disk_bytes") {
             return Err(ApiError::new(StatusCode::CONFLICT, "NO_CAPACITY", "the node has no room for this machine"));
         }

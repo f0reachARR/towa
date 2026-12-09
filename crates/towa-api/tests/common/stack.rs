@@ -24,6 +24,8 @@ pub struct TestNode {
     pub runtime: Arc<FakeRuntime>,
     pub images: Arc<FakeImages>,
     pub addr: SocketAddr,
+    /// The most machines it takes.
+    pub machines: u32,
     rt: Option<tokio::runtime::Runtime>,
 }
 
@@ -37,6 +39,7 @@ impl TestNode {
             runtime: Arc::new(FakeRuntime::new(CLASS)),
             images: Arc::new(FakeImages::new()),
             addr,
+            machines: 64,
             rt: None,
         };
         n.up().await;
@@ -54,7 +57,7 @@ impl TestNode {
                 vcpus: 64,
                 memory_bytes: 64 * 1024 * MIB as u64,
                 disk_bytes: 1024 * 1024 * MIB as u64,
-                machines: 64,
+                machines: self.machines,
             },
             ..NodeConfig::default()
         };

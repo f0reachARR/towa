@@ -68,8 +68,17 @@ impl Filter {
     }
 }
 
-/// Up to `limit` readable events after `after`.
-async fn page(db: &Db, f: &Filter, after: i64, limit: usize) -> ApiResult<(Vec<Event>, i64)> {
+/// Up to `limit` readable events after `after`. With `member`, stops
+/// before a change of that principal's membership after `refreshed` (the
+/// third value is true): the filter is made again, then the change and what
+/// follows are judged with it.
+async fn page(
+    db: &Db,
+    f: &Filter,
+    after: i64,
+    limit: usize,
+    member: Option<(&str, i64)>,
+) -> ApiResult<(Vec<Event>, i64, bool)> {
     let mut out = vec![];
     let mut cursor = after;
     // Unreadable events are skipped; read on until enough or the end.
@@ -81,16 +90,23 @@ async fn page(db: &Db, f: &Filter, after: i64, limit: usize) -> ApiResult<(Vec<E
         let end = rows.len() < 500;
         for r in &rows {
             let e = from_row(r);
+            if let Some((who, refreshed)) = member
+                && e.seq > refreshed
+                && e.subject == who
+                && (e.kind == "project.member_set" || e.kind == "project.member_removed")
+            {
+                return Ok((out, cursor, true));
+            }
             cursor = e.seq;
             if f.allows(&e) {
                 out.push(e);
                 if out.len() >= limit {
-                    return Ok((out, cursor));
+                    return Ok((out, cursor, false));
                 }
             }
         }
         if end {
-            return Ok((out, cursor));
+            return Ok((out, cursor, false));
         }
     }
 }
@@ -102,7 +118,7 @@ async fn list(
 ) -> ApiResult<axum::Json<Value>> {
     let f = filter(&s.db, &caller, q.project.as_deref()).await?;
     let limit = q.limit.unwrap_or(100).clamp(1, 1000) as usize;
-    let (events, cursor) = page(&s.db, &f, q.after.unwrap_or(0), limit).await?;
+    let (events, cursor, _) = page(&s.db, &f, q.after.unwrap_or(0), limit, None).await?;
     Ok(axum::Json(json!({"events": events, "cursor": cursor})))
 }
 
@@ -138,11 +154,14 @@ async fn stream(
         open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _open = Open(open);
         let mut cursor = start;
+        let mut refreshed = start;
         let mut checked = tokio::time::Instant::now();
         loop {
             // Registered before reading, so a commit in between is not lost.
             let woken = db.events.notified();
-            let Ok((events, next)) = page(&db, &f, cursor, 500).await else {
+            let Ok((events, next, member_changed)) =
+                page(&db, &f, cursor, 500, Some((&caller.authority, refreshed))).await
+            else {
                 return;
             };
             cursor = next;
@@ -154,6 +173,15 @@ async fn stream(
                 if tx.send(ev).await.is_err() {
                     return;
                 }
+            }
+            if member_changed {
+                // Projects joined or left: judged from the change on.
+                match filter(&db, &caller, only.as_deref()).await {
+                    Ok(nf) => f = nf,
+                    Err(_) => return,
+                }
+                refreshed = cursor + 1;
+                continue;
             }
             if checked.elapsed() > Duration::from_secs(10) {
                 checked = tokio::time::Instant::now();

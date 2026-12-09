@@ -141,17 +141,16 @@ async fn set_member(
         .await?
         .ok_or_else(|| ApiError::not_found("principal"))?
         .get(0);
-    sqlx::query("DELETE FROM members WHERE project = $1 AND principal = $2")
-        .bind(&project)
-        .bind(&who)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("INSERT INTO members (project, principal, role) VALUES ($1, $2, $3)")
-        .bind(&project)
-        .bind(&who)
-        .bind(role.as_str())
-        .execute(&mut *tx)
-        .await?;
+    // One statement: two of the same request at once both succeed.
+    sqlx::query(
+        "INSERT INTO members (project, principal, role) VALUES ($1, $2, $3) \
+         ON CONFLICT (project, principal) DO UPDATE SET role = excluded.role",
+    )
+    .bind(&project)
+    .bind(&who)
+    .bind(role.as_str())
+    .execute(&mut *tx)
+    .await?;
     emit(
         &mut tx,
         Some(&project),
@@ -173,14 +172,18 @@ async fn remove_member(
 ) -> ApiResult<StatusCode> {
     let project = project(&s.db, &caller, &p, "projects:admin").await?;
     let mut tx = s.db.begin().await?;
-    let n = sqlx::query(
-        "DELETE FROM members WHERE project = $1 AND principal IN (SELECT id FROM principals WHERE id = $2 OR name = $2)",
-    )
-    .bind(&project)
-    .bind(&principal)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    let who: String = sqlx::query("SELECT id FROM principals WHERE id = $1 OR name = $1")
+        .bind(&principal)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ApiError::not_found("member"))?
+        .get(0);
+    let n = sqlx::query("DELETE FROM members WHERE project = $1 AND principal = $2")
+        .bind(&project)
+        .bind(&who)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
     if n == 0 {
         return Err(ApiError::not_found("member"));
     }
@@ -188,7 +191,7 @@ async fn remove_member(
         &mut tx,
         Some(&project),
         "project.member_removed",
-        &principal,
+        &who,
         json!({}),
         &caller.actor(),
     )

@@ -336,6 +336,9 @@ async fn delete_image(
 }
 
 /// Resources from JSON, checked against what nodes take.
+const MAX_MEMORY: i64 = 1 << 40;
+const MAX_DISK: i64 = 64 << 40;
+
 pub(crate) fn resources(v: Option<&Value>, field: &str) -> ApiResult<(i64, i64, i64)> {
     let v = v.ok_or_else(|| ApiError::invalid(field, format!("{field} is required")))?;
     let get = |k: &str| {
@@ -347,16 +350,17 @@ pub(crate) fn resources(v: Option<&Value>, field: &str) -> ApiResult<(i64, i64, 
     if !(1..=64).contains(&vcpus) {
         return Err(ApiError::invalid(&format!("{field}.vcpus"), "1 to 64"));
     }
-    if memory < 128 * MIB || memory % MIB != 0 {
+    // Bounded, so that sums over a node's machines stay far from overflow.
+    if !(128 * MIB..=MAX_MEMORY).contains(&memory) || memory % MIB != 0 {
         return Err(ApiError::invalid(
             &format!("{field}.memory_bytes"),
-            "at least 128 MiB, in whole MiB",
+            "128 MiB to 1 TiB, in whole MiB",
         ));
     }
-    if disk <= 0 || disk % MIB != 0 {
+    if !(MIB..=MAX_DISK).contains(&disk) || disk % MIB != 0 {
         return Err(ApiError::invalid(
             &format!("{field}.disk_bytes"),
-            "positive, in whole MiB",
+            "1 MiB to 64 TiB, in whole MiB",
         ));
     }
     Ok((vcpus, memory, disk))

@@ -47,10 +47,14 @@ async fn create_principal(
     caller.require_operator()?;
     let name = field(&body, "name")?.to_owned();
     let kind = opt_field(&body, "kind")?.unwrap_or("human").to_owned();
-    let operator = body
-        .get("operator")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let operator = match body.get("operator") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(ApiError::invalid("operator", "true or false")),
+    };
+    if operator {
+        caller.require_full_operator()?;
+    }
     // Not idempotent: the answer holds a token, which is not kept.
     let mut tx = s.db.begin().await?;
     let id = auth::create_principal(&mut tx, &name, &kind, operator).await?;
@@ -145,15 +149,20 @@ async fn create_token(
             Some(ids)
         }
     };
-    let expires_ms = match body.get("expires_in_secs").and_then(Value::as_i64) {
-        Some(n) if n > 0 => Some(now_ms() + n * 1000),
-        Some(_) => {
-            return Err(ApiError::invalid(
-                "expires_in_secs",
-                "a positive number of seconds",
-            ));
-        }
-        None => None,
+    // Strict: anything but a whole number in range is refused, never read
+    // as "no expiry".
+    const TEN_YEARS: i64 = 10 * 366 * 24 * 3600;
+    let expires_ms = match body.get("expires_in_secs") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_i64() {
+            Some(n) if (1..=TEN_YEARS).contains(&n) && v.is_i64() => Some(now_ms() + n * 1000),
+            _ => {
+                return Err(ApiError::invalid(
+                    "expires_in_secs",
+                    "a whole number of seconds, from 1 to ten years",
+                ));
+            }
+        },
     };
     let spec = TokenSpec {
         scopes,
@@ -215,8 +224,9 @@ async fn revoke_token(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    auth::revoke(&s.db, &caller, &id).await?;
+    // The revocation and its event together.
     let mut tx = s.db.begin().await?;
+    auth::revoke(&mut tx, &caller, &id).await?;
     emit(
         &mut tx,
         None,

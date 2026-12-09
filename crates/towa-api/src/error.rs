@@ -66,8 +66,9 @@ impl ApiError {
 
 impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
+        // The detail goes to the log only: it names tables and constraints.
         tracing::error!(error = %e, "database");
-        ApiError::internal(format!("database: {e}"))
+        ApiError::internal("internal error (see the towa-api log)")
     }
 }
 

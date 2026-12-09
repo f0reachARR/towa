@@ -850,7 +850,14 @@ async fn exec_out(h: &mut Fc, argv: &[&str]) -> String {
 async fn exec_on(h: &mut Fc, id: &str, argv: &[&str]) -> String {
     let mut s = open(&mut h.data, start(id, argv)).await.unwrap();
     s.started().await;
-    let r = s.read_to_exit().await;
+    // On a failure, the guest's console says what the guest saw.
+    let r = match tokio::spawn(async move { s.read_to_exit().await }).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{argv:?} failed; the console:\n{}", h.host.console());
+            std::panic::resume_unwind(e.into_panic());
+        }
+    };
     assert_eq!(r.exit, Some(exec_exit::Status::Code(0)), "{argv:?}: {r:?}");
     r.stdout_text()
 }

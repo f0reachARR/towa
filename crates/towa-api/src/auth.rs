@@ -110,6 +110,19 @@ impl Caller {
         Ok(())
     }
 
+    /// An operator's action that makes another operator: from a token that
+    /// is neither narrowed to projects nor expiring, since what it makes
+    /// outlives it (a new principal's token has no parent to revoke with).
+    pub fn require_full_operator(&self) -> ApiResult<()> {
+        self.require_operator()?;
+        if self.projects.is_some() || self.expires_ms.is_some() {
+            return Err(ApiError::denied(
+                "only a token neither narrowed to projects nor expiring may make an operator",
+            ));
+        }
+        Ok(())
+    }
+
     /// `scope` in `project`: the token's scope and project restriction, and
     /// the authority's role there (operators have every role).
     pub async fn require(&self, db: &Db, project: &str, scope: &str) -> ApiResult<()> {
@@ -117,7 +130,9 @@ impl Caller {
         if let Some(p) = &self.projects
             && !p.contains(project)
         {
-            return Err(ApiError::denied("the token does not reach this project"));
+            // As for a project that is not there: a token does not learn
+            // which names exist beyond its reach.
+            return Err(ApiError::not_found("project"));
         }
         if self.operator && self.has_scope("operator") {
             return Ok(());
@@ -376,7 +391,7 @@ async fn insert_token(
 
 /// Revokes the caller's token or one made from it (down the chain), or any
 /// token for an operator. A narrowed token cannot revoke its parent.
-pub async fn revoke(db: &Db, caller: &Caller, id: &str) -> ApiResult<()> {
+pub async fn revoke(tx: &mut Tx<'_>, caller: &Caller, id: &str) -> ApiResult<()> {
     caller.require_scope("tokens:write")?;
     let allowed = if caller.operator && caller.has_scope("operator") {
         true
@@ -396,7 +411,7 @@ pub async fn revoke(db: &Db, caller: &Caller, id: &str) -> ApiResult<()> {
             }
             let Some(r) = sqlx::query("SELECT parent FROM tokens WHERE id = $1")
                 .bind(&t)
-                .fetch_optional(&db.pool)
+                .fetch_optional(&mut **tx)
                 .await?
             else {
                 break;
@@ -410,7 +425,7 @@ pub async fn revoke(db: &Db, caller: &Caller, id: &str) -> ApiResult<()> {
     }
     let n = sqlx::query("UPDATE tokens SET revoked = 1 WHERE id = $1")
         .bind(id)
-        .execute(&db.pool)
+        .execute(&mut **tx)
         .await?
         .rows_affected();
     if n == 0 {
@@ -426,8 +441,18 @@ pub async fn create_principal(
     kind: &str,
     operator: bool,
 ) -> ApiResult<String> {
-    if name.is_empty() || name.len() > 100 {
-        return Err(ApiError::invalid("name", "1 to 100 characters"));
+    // No `_`: a name never reads as an ID (`prn_...`), which is looked up
+    // in the same place.
+    let ok = !name.is_empty()
+        && name.len() <= 100
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-.@".contains(&b));
+    if !ok {
+        return Err(ApiError::invalid(
+            "name",
+            "1 to 100 of letters, digits, '-', '.' and '@'",
+        ));
     }
     if !["human", "service", "agent"].contains(&kind) {
         return Err(ApiError::invalid("kind", "human, service or agent"));

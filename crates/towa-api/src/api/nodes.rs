@@ -121,15 +121,13 @@ async fn allow(
     }
     let host = host.to_ascii_lowercase();
     let mut tx = s.db.begin().await?;
-    sqlx::query("DELETE FROM registries WHERE host = $1")
-        .bind(&host)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("INSERT INTO registries (host, created_ms) VALUES ($1, $2)")
-        .bind(&host)
-        .bind(now_ms())
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO registries (host, created_ms) VALUES ($1, $2) ON CONFLICT (host) DO NOTHING",
+    )
+    .bind(&host)
+    .bind(now_ms())
+    .execute(&mut *tx)
+    .await?;
     emit(
         &mut tx,
         None,

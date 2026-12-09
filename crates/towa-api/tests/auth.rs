@@ -163,8 +163,10 @@ async fn tokens_narrow_delegate_and_die_with_their_parent() {
         // A narrowed token cannot revoke its parent; revoking a token ends
         // its whole chain.
         let nc = authenticate(&db, &narrow).await.unwrap();
-        assert!(auth::revoke(&db, &nc, &c.token).await.is_err(), "{name}");
-        auth::revoke(&db, &nc, &nc.token).await.unwrap();
+        let mut tx = db.begin().await.unwrap();
+        assert!(auth::revoke(&mut tx, &nc, &c.token).await.is_err(), "{name}");
+        auth::revoke(&mut tx, &nc, &nc.token).await.unwrap();
+        tx.commit().await.unwrap();
         for t in [&narrow, &delegated, &inherits, &short, &shorter] {
             assert!(
                 authenticate(&db, t).await.is_err(),

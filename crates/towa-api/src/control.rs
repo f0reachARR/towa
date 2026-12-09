@@ -235,8 +235,11 @@ async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
         .into_inner();
     let mut tick = tokio::time::interval(cfg.resync);
     tick.tick().await;
+    // Registered before each step, so a commit during the step wakes the
+    // next one (notify_waiters keeps no permit).
+    let mut woken = std::pin::pin!(db.events.notified());
+    woken.as_mut().enable();
     loop {
-        let woken = db.events.notified();
         tokio::select! {
             m = stream.message() => {
                 match m? {
@@ -249,8 +252,10 @@ async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
                 }
             }
             _ = tick.tick() => {}
-            _ = woken => {}
+            _ = woken.as_mut() => {}
         }
+        woken.set(db.events.notified());
+        woken.as_mut().enable();
         step(db, node, &mut client, &view).await?;
     }
 }
@@ -620,6 +625,39 @@ async fn images(
                     &Actor::default(),
                 )
                 .await?;
+                tx.commit().await?;
+                db.events.notify_waiters();
+                continue;
+            }
+            // The node failed to delete it: the operation fails, the image
+            // goes back to failed (still on the node, unusable for new
+            // machines), and a new deletion may be asked for.
+            if let Some(op) = view.operations.get(&op_id)
+                && op.state() == OperationState::Failed
+            {
+                let e = op.error.clone().unwrap_or_default();
+                let mut tx = db.begin().await?;
+                let n = sqlx::query(
+                    "UPDATE images SET state = 'failed', error = $1, delete_op = NULL WHERE id = $2 AND state = 'deleting' AND delete_op = $3",
+                )
+                .bind(error_json(&e).to_string())
+                .bind(&id)
+                .bind(&op_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if n == 1 {
+                    finish_op(&mut tx, &op_id, Some(&e)).await?;
+                    emit(
+                        &mut tx,
+                        Some(&project),
+                        "image.delete_failed",
+                        &id,
+                        json!({"operation": op_id, "error": error_json(&e)}),
+                        &Actor::default(),
+                    )
+                    .await?;
+                }
                 tx.commit().await?;
                 db.events.notify_waiters();
                 continue;

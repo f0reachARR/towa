@@ -226,6 +226,8 @@ pub struct FakeImages {
     images: Mutex<HashMap<String, String>>,
     /// Hold imports until released, to observe RUNNING operations.
     gate: Arc<tokio::sync::Mutex<()>>,
+    /// The next deletion fails (a busy device, say).
+    fail_delete: std::sync::atomic::AtomicBool,
 }
 
 impl FakeImages {
@@ -236,6 +238,11 @@ impl FakeImages {
     /// While the guard lives, imports wait.
     pub async fn hold(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.gate.clone().lock_owned().await
+    }
+
+    pub fn fail_next_delete(&self) {
+        self.fail_delete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn has(&self, image_id: &str) -> bool {
@@ -272,6 +279,15 @@ impl ImageBackend for FakeImages {
     }
 
     async fn delete(&self, image: &Image) -> Result<()> {
+        if self
+            .fail_delete
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Failure::retry(
+                ErrorKind::Internal,
+                "the volume is busy",
+            ));
+        }
         self.images.lock().unwrap().remove(&image.id);
         Ok(())
     }
