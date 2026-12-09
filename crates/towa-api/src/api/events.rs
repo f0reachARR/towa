@@ -35,6 +35,8 @@ struct Params {
 /// What of the event log the caller may read: the events of its projects,
 /// and for an operator also those of no project (principals, nodes).
 struct Filter {
+    /// Every project, those made later included (an operator's).
+    all: bool,
     projects: BTreeSet<String>,
     global: bool,
 }
@@ -43,18 +45,24 @@ async fn filter(db: &Db, caller: &Caller, only: Option<&str>) -> ApiResult<Filte
     caller.require_scope("machines:read")?;
     let mut projects: BTreeSet<String> = caller.visible_projects(db).await?.into_iter().collect();
     let mut global = caller.operator && caller.has_scope("operator");
+    let mut all = global && caller.projects.is_none();
     if let Some(p) = only {
         let id = super::project(db, caller, p, "machines:read").await?;
         projects = [id].into();
         global = false;
+        all = false;
     }
-    Ok(Filter { projects, global })
+    Ok(Filter {
+        all,
+        projects,
+        global,
+    })
 }
 
 impl Filter {
     fn allows(&self, e: &Event) -> bool {
         match &e.project {
-            Some(p) => self.projects.contains(p),
+            Some(p) => self.all || self.projects.contains(p),
             None => self.global,
         }
     }
@@ -143,7 +151,8 @@ async fn stream(
                 if !still_valid(&db, &caller).await {
                     return;
                 }
-                // Membership may have changed.
+                // Membership may have changed (a project joined shows within
+                // this period).
                 match filter(&db, &caller, only.as_deref()).await {
                     Ok(nf) => f = nf,
                     Err(_) => return,
