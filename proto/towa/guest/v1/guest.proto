@@ -158,3 +158,19 @@ message ExecExit {
 message ShutdownRequest {}
 
 message ShutdownResponse {}
+
+// 誤りは gRPC の状態の符号に加え、details にこれを一つ入れる。
+message ErrorDetail {
+  ErrorKind kind = 1;
+  string message = 2;
+  map<string, string> metadata = 3;
+}
+
+enum ErrorKind {
+  ERROR_KIND_UNSPECIFIED = 0;
+  ERROR_KIND_PROTOCOL_MISMATCH = 1;  // 版が重ならない。
+  ERROR_KIND_INVALID_ARGUMENT = 2;   // 設定の値が不正（アドレスの形、/run の外のファイルなど）。
+  ERROR_KIND_EXEC_NOT_FOUND = 3;     // attach した exec_id がない（再起動で消えたなど）。
+  ERROR_KIND_SPAWN_FAILED = 4;       // コマンドが見つからない、ユーザーがいないなど。
+  ERROR_KIND_INTERNAL = 5;
+}

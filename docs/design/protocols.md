@@ -67,7 +67,7 @@ exec の流れの最初のメッセージは、新しく始める `start` か、
 メッセージには、Firecracker、gVisor、dm-thin、jailer、netns の言葉を出さない。
 
 - ランタイムは、`Hello` で申告された不透明な `runtime_class` の名前と capability の集まりで表す。gVisor は段階 1b でこの名前の一つとして加わる。
-- ディスクは `image_id` と Volume の ID で表し、thin のボリュームの番号は出さない。スナップショットと複製の速さは、ストレージの capability として申告する（[ADR 1](../adr/0001-disk-model.md)）。
+- ディスクは `image_id` と Volume の ID（段階 3。段階 1a の proto では番号だけ確保してある）で表し、thin のボリュームの番号は出さない。スナップショットと複製の速さは、ストレージの capability として申告する（[ADR 1](../adr/0001-disk-model.md)）。
 - ノードの上のアドレス（`10.77.x.y`）も出さない。egress の身元は `NetworkSpec` の中の不透明な値で表し、kanata のクライアントとの対応は towa-node が持つ。
 
 ### 誤りの種類
@@ -76,13 +76,20 @@ exec の流れの最初のメッセージは、新しく始める `start` か、
 
 | 種類 | 意味 |
 | --- | --- |
+| `PROTOCOL_MISMATCH` | 双方の対応する版が重ならない |
 | `ALREADY_EXISTS` | 同じ ID で、中身の違う宣言や操作が来た |
 | `STALE_GENERATION` | すでに受け付けたものより古い世代の宣言 |
+| `INVALID_SPEC` | 変えられないフィールドを変えた、値が範囲外など |
 | `UNSUPPORTED` | 申告していない runtime class や capability を使う宣言 |
 | `NO_CAPACITY` | メモリ、ディスク、アドレスが足りない |
-| `IMAGE_NOT_FOUND` | ノードが持っていない Image |
-| `POOL_UNHEALTHY` | ストレージが読み込み専用になっているなど、ノードが新しい仕事を受けられない |
+| `IMAGE_NOT_FOUND` | ノードが持っていない Image（`DELETING` のものを含む） |
+| `NODE_UNHEALTHY` | ストレージが読み込み専用になっているなど、ノードが新しい仕事を受けられない |
 | `GUEST_UNREACHABLE` | ゲストが応答しない（報告の `conditions` にも出す） |
+| `REVISION_EXPIRED` | `Watch` の `from_revision` が古すぎる |
+| `SOURCE_UNAVAILABLE` | Image の取り込み元に届かない、見つからない |
+| `INTERNAL` | 上のどれにも当たらない、ノードの中の失敗 |
+
+ゲストのプロトコルも同じ形の誤り（`towa.guest.v1.ErrorDetail`）を持つ。
 
 ## ゲストのプロトコル
 

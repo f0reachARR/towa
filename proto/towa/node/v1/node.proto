@@ -128,20 +128,24 @@ message MachineStatus {
   string id = 1;
   uint64 generation = 2;             // 受け付けた最新の宣言の世代。
   uint64 observed_generation = 3;    // 寄せ終えた宣言の世代。
-  Phase phase = 4;                   // いま実際にどうなっているか。寄せている途中は前の値のまま。
+  // 実体がいまどうなっているかだけを表す。寄せている途中は前の値のまま。
+  // 寄せられているかは observed_generation と conditions の "Reconciling" で表し、phase には混ぜない。
+  Phase phase = 4;
   repeated Condition conditions = 5;
-  ErrorDetail error = 6;             // 寄せられなかった理由。寄せられたら消える。
-  Usage usage = 7;
+  // 寄せられなかった理由。寄せられたら消える。
+  // 寄せられなかったあいだも phase は実体のまま（例：起動に失敗したら STOPPED のまま error を持つ）。
+  ErrorDetail error = 6;
+  reserved 7;                        // 使用量は状態の変化の流れに載せない。別の呼び出しにする（段階 1c 以降）。
 }
 
 enum Phase {
   PHASE_UNSPECIFIED = 0;
-  PHASE_PENDING = 1;                 // 受け付けたが、まだ一度も起動していない。
+  PHASE_ABSENT = 1;                  // 実体がまだない（宣言を受け付けた直前の状態）。
   PHASE_RUNNING = 2;
   PHASE_STOPPED = 3;
   PHASE_SUSPENDED = 4;
   PHASE_DELETED = 5;                 // 消し終えた。tombstone として id と世代だけ残る。
-  PHASE_FAILED = 6;                  // 寄せられず、宣言が変わるまでやり直さない。
+  reserved 6;
 }
 
 message Condition {
@@ -150,10 +154,6 @@ message Condition {
   string reason = 3;                 // 機械向けの短い語。
   string message = 4;                // 人向け。
   google.protobuf.Timestamp last_transition = 5;
-}
-
-message Usage {
-  uint64 disk_used_bytes = 1;
 }
 
 // ---- Image ----
@@ -288,4 +288,9 @@ enum ErrorKind {
   ERROR_KIND_REVISION_EXPIRED = 11;  // Watch の from_revision が古すぎる。
   ERROR_KIND_SOURCE_UNAVAILABLE = 12; // 取り込み元に届かない、見つからない。
   ERROR_KIND_INTERNAL = 13;
+  // 以下は Data で使う。
+  ERROR_KIND_MACHINE_NOT_FOUND = 14;
+  ERROR_KIND_MACHINE_NOT_RUNNING = 15;
+  ERROR_KIND_EXEC_NOT_FOUND = 16;    // attach した exec_id がない。
+  ERROR_KIND_SPAWN_FAILED = 17;      // コマンドが見つからない、ユーザーがいないなど。
 }
