@@ -665,6 +665,31 @@ async fn roles_and_scopes_bound_what_a_token_does() {
             )
             .await;
         assert_eq!(st, 400, "{name}");
+        // A project she is not in is answered as one that is not there.
+        api.post("/v1/projects", "secret", json!({"name": "secret"}))
+            .await;
+        let ask = |p: &'static str| {
+            api.call(
+                &alice_token,
+                Method::POST,
+                "/v1/tokens",
+                None,
+                Some(json!({"scopes": ["machines:read"], "projects": [p]})),
+            )
+        };
+        let (a, b) = (ask("secret").await, ask("nope2").await);
+        assert_eq!(
+            (a.0, a.1["error"]["kind"].clone()),
+            (b.0, b.1["error"]["kind"].clone()),
+            "{name}"
+        );
+        assert_eq!(
+            a.1["error"]["message"]
+                .as_str()
+                .map(|m| m.replace("secret", "nope2")),
+            b.1["error"]["message"].as_str().map(str::to_owned),
+            "{name}"
+        );
         // Operators only: nodes, registries, principals.
         let (st, _) = api
             .call(&alice_token, Method::GET, "/v1/nodes", None, None)
@@ -690,6 +715,79 @@ async fn roles_and_scopes_bound_what_a_token_does() {
             "{name}"
         );
         let _ = Value::Null;
+        api.down().await;
+    }
+}
+
+/// A declaration the node refuses: told apart from the node's report, not
+/// sent again, and gone once a later one is accepted; an error left by a
+/// towa-api that died is cleared by the next.
+#[tokio::test]
+async fn a_refused_declaration_is_kept_apart_and_cleared() {
+    for (name, db, _d) in common::dbs().await {
+        let node = TestNode::start().await;
+        let mut api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        let m = api
+            .post(
+                &format!("/v1/projects/{}/machines", s.project),
+                "m",
+                json!({"template": "small"}),
+            )
+            .await;
+        let id = m["id"].as_str().unwrap().to_owned();
+        let path = format!("/v1/machines/{id}");
+        api.wait("running", &path, |m| observed(m, "running", 1))
+            .await;
+
+        // A declaration with a class the node does not have (no API makes
+        // one; the database does).
+        api.down().await;
+        sqlx::query("UPDATE machines SET runtime_class = 'nope', generation = 2 WHERE id = $1")
+            .bind(&id)
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        api.up().await;
+        let v = api
+            .wait("refused", &path, |m| !m["declaration_error"].is_null())
+            .await;
+        assert_eq!(v["declaration_error"]["kind"], "UNSUPPORTED", "{name}: {v}");
+        assert!(v["observed"]["error"].is_null(), "{name}: {v}");
+        assert_eq!(v["observed"]["phase"], "running", "{name}");
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let ev = api.get("/v1/events?limit=1000").await;
+        let refused = ev["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "machine.rejected")
+            .count();
+        assert_eq!(refused, 1, "{name}: told more than once");
+        assert_eq!(node.runtime.starts(), 1, "{name}");
+
+        // Put right: accepted, the error gone.
+        sqlx::query("UPDATE machines SET runtime_class = $1, generation = 3, desired = 'stopped' WHERE id = $2")
+            .bind(CLASS)
+            .bind(&id)
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        api.wait("accepted", &path, |m| {
+            observed(m, "stopped", 3) && m["declaration_error"].is_null()
+        })
+        .await;
+
+        // An error left behind for a declaration the node has.
+        api.down().await;
+        sqlx::query("UPDATE machines SET declaration_error = '{\"kind\":\"GUEST_UNREACHABLE\"}' WHERE id = $1")
+            .bind(&id)
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        api.up().await;
+        api.wait("cleared", &path, |m| m["declaration_error"].is_null())
+            .await;
         api.down().await;
     }
 }

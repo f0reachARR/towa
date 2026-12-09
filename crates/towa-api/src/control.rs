@@ -84,8 +84,10 @@ async fn node_loop(db: Db, cfg: Config, node: String) {
     let mut backoff = Duration::from_millis(500);
     loop {
         let started = tokio::time::Instant::now();
-        if let Err(e) = session(&db, &cfg, &node).await {
-            tracing::warn!(node, error = %e, "node session ended");
+        // Every end is logged the same way, a clean one included.
+        match session(&db, &cfg, &node).await {
+            Err(e) => tracing::warn!(node, error = %e, "node session ended"),
+            Ok(()) => tracing::warn!(node, error = "the stream closed", "node session ended"),
         }
         if started.elapsed() > Duration::from_secs(30) {
             backoff = Duration::from_millis(500);
@@ -427,6 +429,18 @@ async fn machines(
         // The declaration, unless the node has it or refused this one.
         let accepted = status.map_or(0, |s| s.generation as i64);
         if accepted >= generation || m.get::<i64, _>("rejected_generation") == generation {
+            // Accepted, perhaps by a towa-api that died before clearing the
+            // error of an earlier try.
+            if accepted >= generation && m.get::<Option<String>, _>("declaration_error").is_some() {
+                sqlx::query(
+                    "UPDATE machines SET declaration_error = NULL, updated_ms = $1 WHERE id = $2 AND generation = $3",
+                )
+                .bind(now_ms())
+                .bind(&id)
+                .bind(generation)
+                .execute(&db.pool)
+                .await?;
+            }
             continue;
         }
         let spec = MachineSpec {

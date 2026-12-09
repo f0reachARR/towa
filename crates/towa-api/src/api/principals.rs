@@ -120,12 +120,24 @@ async fn create_token(
         Some(refs) => {
             let mut ids = BTreeSet::new();
             for r in refs {
-                let id: Option<String> =
+                // Only among the projects the caller may see: one it may not
+                // is answered as one that is not there.
+                let id: Option<String> = if caller.operator {
                     sqlx::query("SELECT id FROM projects WHERE id = $1 OR name = $1")
                         .bind(&r)
                         .fetch_optional(&s.db.pool)
                         .await?
-                        .map(|row| row.get(0));
+                } else {
+                    sqlx::query(
+                        "SELECT p.id FROM projects p JOIN members m ON m.project = p.id \
+                         WHERE (p.id = $1 OR p.name = $1) AND m.principal = $2",
+                    )
+                    .bind(&r)
+                    .bind(&caller.authority)
+                    .fetch_optional(&s.db.pool)
+                    .await?
+                }
+                .map(|row| row.get(0));
                 ids.insert(
                     id.ok_or_else(|| ApiError::invalid("projects", format!("no project {r}")))?,
                 );

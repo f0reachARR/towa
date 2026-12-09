@@ -122,7 +122,10 @@ running $f 3; running $g 1; same "after both came back"
 log "idle"
 # A quiet session stays up: nothing (a request timeout, say) ends it.
 ended() { grep -c "node session ended" $D/api.log || true; }
-before=$(ended); sleep 40
+before=$(ended)
+# towa-node went down twice with towa-api up: the line is there to count.
+[ "$before" -ge 1 ] || { echo "FAIL: no session end was logged"; exit 1; }
+sleep 40
 [ "$(ended)" = "$before" ] || { echo "FAIL: the node session ended while idle"; grep "node session ended" $D/api.log | tail -3; exit 1; }
 
 log "delete"
