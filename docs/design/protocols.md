@@ -90,7 +90,7 @@ exec の流れの約束は次のとおりである。
 
 メッセージには、Firecracker、gVisor、dm-thin、jailer、netns の言葉を出さない。
 
-- ランタイムは、`Hello` で申告された不透明な `runtime_class` の名前と capability の集まりで表す。gVisor は段階 1b でこの名前の一つとして加わる。
+- ランタイムは、`Hello` で申告された不透明な `runtime_class` の名前と capability の集まりで表す。段階 1b から、`firecracker` と `gvisor` の二つがある。名前の裏の違いは [runtime class の違い](runtime-classes.md) に記録する。マシンの `runtime_class` は、作ったあとで変えられない（二つの class は同じディスクを見るので、変えるとディスクを取り合う）。
 - ディスクは `image_id` と Volume の ID（段階 3。段階 1a の proto では番号だけ確保してある）で表し、thin のボリュームの番号は出さない。スナップショットと複製の速さは、ストレージの capability として申告する（[ADR 1](../adr/0001-disk-model.md)）。
 - ノードの上のアドレス（`10.77.x.y`）も出さない。egress の身元は `NetworkSpec` の中の不透明な値で表し、kanata のクライアントとの対応は towa-node が持つ。
 

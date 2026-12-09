@@ -1,0 +1,35 @@
+# runtime class の違い
+
+段階 1b から、towa-node は二つの runtime class を持つ。
+`firecracker` は Firecracker の VM、`gvisor` は gVisor（runsc）のサンドボックスである。
+towa-api から見ると、どちらも `Hello` で申告される不透明な名前であり、宣言とプロトコルは同じである（[プロトコル](protocols.md#ノードの実装の詳細を出さない)）。
+この文書は、名前の裏で、ゲストから見える振る舞いがどう違うかを記録する。
+
+## 同じところ
+
+- 同じ Image から起動する。Image を class ごとに持つ必要はない（[ADR 4](../adr/0004-images.md)）。
+- exec の契約（[プロトコル](protocols.md#マシンの中の操作はデータプレーンに分ける)）、止めると開いている流れが `GUEST_UNREACHABLE` で終わること、towa-node が落ちても動き続け、次の towa-node が引き取ることは同じである。
+- ディスクは dm-thin のボリュームで、ゲストの書き込みはそこに直接届く（gVisor は `overlay2=none`。[ADR 1](../adr/0001-disk-model.md)）。
+- setuid のファイル（sudo など）とファイルの capability は、どちらでも効く。
+- 段階 1b では、どちらもネットワークを持たない（`lo` だけ）。
+
+## gVisor で違うところ
+
+- **メモリの上限を超えたとき**：Firecracker では、ゲストのカーネルがプロセスへの割り当てを断り、そのプロセスだけが終わる。gVisor では、サンドボックス全体（Sentry）がホストの cgroup の上限を超え、ホストの OOM killer が Sentry を殺す。マシン全体が落ち、towa-node が起動し直す（その間の exec は消える）。
+- **`CAP_NET_RAW`**：gVisor にはない。この capability を持つファイルの実行は `EPERM` になる。
+- **`dmesg`**：gVisor の作りものであり、ゲストのカーネルの記録は読めない。
+- **ファイルシステムの速さ**：gofer を通るので、メタデータの多い操作（小さいファイルを大量に作るなど）はホストの約 2.8 倍の時間がかかる。fsync はホストとほぼ同じ速さでディスクに届く（PoC の[項目 11](poc/11-gvisor-runtime.md)）。
+- **Docker**：確かめていない。gVisor の中の Docker は制約が多いので、Docker を使うマシン（ビルド用のマシンを含む）は Firecracker で作る（[ADR 4](../adr/0004-images.md)）。
+
+## gVisor のサンドボックスに与えている権限
+
+ゲストの root には、Linux の VM の root と同じことができるように、次を与えている。
+gVisor では、これらはホストのカーネルではなく Sentry のカーネルに対して働く。
+
+- すべての capability（gVisor にないものは gVisor が外す）。
+- `noNewPrivileges` を `false` にし、runsc に `--allow-suid` を付ける（setuid のファイルが効く）。
+
+## 決めること
+
+- コンソールのログ（towa-guest-agent の出力）に、どちらの class でも上限がない。テナントがホストのディスクを埋められないように、上限を付ける段階を決める。
+- gVisor のメモリの上限を超えたときに、マシン全体が落ちる代わりに、ゲストの中のプロセスだけを終わらせる方法があるか。

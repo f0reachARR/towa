@@ -37,5 +37,5 @@ rsync -a "$root/target/x86_64-unknown-linux-musl/release/towa-guest-agent" "$HOS
 [ -n "$old_env" ] && rsync -a "$root/target/initramfs-old.cpio.gz" "$HOST:towa-test/initramfs-old.cpio.gz"
 ssh "$HOST" "cd towa-test && sudo env TOWA_FC_TEST=1 \
   TOWA_FC_BIN=$REMOTE_BIN TOWA_FC_KERNEL=$REMOTE_KERNEL TOWA_FC_IMAGE=$REMOTE_IMAGE \
-  TOWA_FC_INITRAMFS=\$HOME/towa-test/initramfs.cpio.gz TOWA_FC_REGISTRY_IMAGE=$registry_image TOWA_NODE_BIN=\$HOME/towa-test/towa-node TOWA_GV_RUNSC=\$HOME/towa-poc/bin/runsc TOWA_GV_AGENT=\$HOME/towa-test/towa-guest-agent $old_env RUST_BACKTRACE=0 \
+  TOWA_FC_INITRAMFS=\$HOME/towa-test/initramfs.cpio.gz TOWA_FC_REGISTRY_IMAGE=$registry_image TOWA_NODE_BIN=\$HOME/towa-test/towa-node TOWA_GV_RUNSC=\$HOME/towa-poc/bin/runsc TOWA_GV_AGENT=\$HOME/towa-test/towa-guest-agent $old_env RUST_BACKTRACE=${RUST_BACKTRACE:-0} \
   ./firecracker-test --nocapture --test-threads=1 ${1:-}"

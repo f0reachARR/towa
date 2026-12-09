@@ -76,6 +76,10 @@ impl Host {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("jail")).unwrap();
         std::fs::create_dir_all(dir.join("log")).unwrap();
+        // gVisor's base_dir is given through a link: towa-node must not get
+        // lost in it (it removes what it made there).
+        std::fs::create_dir_all(dir.join("gvisor")).unwrap();
+        std::os::unix::fs::symlink(dir.join("gvisor"), dir.join("gv-link")).unwrap();
         let host = Host {
             prefix,
             dir,
@@ -125,7 +129,7 @@ impl Host {
             class: GV_CLASS.into(),
             runsc: env("TOWA_GV_RUNSC"),
             agent: env("TOWA_GV_AGENT"),
-            base_dir: self.dir.join("gvisor"),
+            base_dir: self.dir.join("gv-link"),
             log_dir: self.dir.join("log"),
             prefix: self.prefix.clone(),
             max_machines: 16,
@@ -639,6 +643,72 @@ async fn lives_its_whole_life(class: &'static str) {
     s.started().await;
     assert_eq!(s.read_to_exit().await.stdout_text(), "kept\n");
 
+    // Memory: writing four times the memory to the disk is fine. A process
+    // that wants twice the memory: see below, per class.
+    let before = h.host.machine_pid(class);
+    let secs = exec_out(
+        &mut h,
+        &[
+            "sh",
+            "-c",
+            "t0=$(date +%s); dd if=/dev/zero of=/root/big bs=1M count=2048 status=progress && (while sleep 1; do echo syncing >&2; done & sync; kill $!) && rm /root/big; echo $(( $(date +%s) - t0 ))",
+        ],
+    )
+    .await;
+    eprintln!("{class}: 2 GiB written and synced in {}s", secs.trim());
+    assert_eq!(
+        h.host.machine_pid(class),
+        before,
+        "writing a large file took the machine down"
+    );
+    let mut s = open(
+        &mut h.data,
+        start(
+            "m",
+            &["perl", "-e", "my $x = 'a' x (1 << 30); print length $x"],
+        ),
+    )
+    .await
+    .unwrap();
+    s.started().await;
+    if class == FC_CLASS {
+        // The guest kernel refuses the memory: the process ends (perl's
+        // ENOMEM), the VM stays.
+        let r = s.read_to_exit().await;
+        assert_ne!(r.exit, Some(exec_exit::Status::Code(0)), "{r:?}");
+        assert_eq!(
+            h.host.machine_pid(class),
+            before,
+            "a hungry process took the machine down"
+        );
+    } else {
+        // The sandbox as a whole goes over its cgroup's ceiling and the
+        // host's OOM killer ends the Sentry: the machine falls over, and
+        // towa-node starts it again (a property of the gVisor class).
+        let e = loop {
+            match s.next().await {
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("the stream ended without the machine going"),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(e.kind(), ErrorKind::GuestUnreachable);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let now = h.host.machine_pid(class);
+            if !now.is_empty() && now != before {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "not started again");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        h.wait_for("restarted after the OOM kill", 60, |s| {
+            machine(s, "m").is_some_and(|m| m.phase() == Phase::Running && m.error.is_none())
+        })
+        .await;
+    }
+    exec_out(&mut h, &["true"]).await;
+
     // A VM killed behind towa-node's back is started again.
     let old = h.host.machine_pid(class);
     sh(&format!("kill -9 {old}"));
@@ -928,6 +998,23 @@ uid_base = 40000
         k = env("TOWA_FC_KERNEL").display(),
         i = env("TOWA_FC_INITRAMFS").display(),
     );
+    let gv = gvisor_enabled();
+    let config = if gv {
+        format!(
+            r#"{config}
+[gvisor]
+runsc = "{r}"
+agent = "{a}"
+base_dir = "{d}/gv-link"
+log_dir = "{d}/log"
+"#,
+            r = env("TOWA_GV_RUNSC").display(),
+            a = env("TOWA_GV_AGENT").display(),
+            d = host.dir.display(),
+        )
+    } else {
+        config
+    };
     std::fs::write(host.dir.join("towa-node.toml"), config).unwrap();
     let spawn = || {
         let log = std::fs::File::options()
@@ -1056,11 +1143,37 @@ uid_base = 40000
     let find = format!("pgrep -f -- '[-]-id {}-m' || true", host.prefix);
     let vm = sh(&find);
     assert!(!vm.is_empty());
+    // And a gVisor machine beside it, from the real binary's [gvisor].
+    let mut sentry = String::new();
+    if gv {
+        client
+            .put_machine(PutMachineRequest {
+                spec: Some(MachineSpec {
+                    image_id: "img".into(),
+                    ..class_spec(GV_CLASS, "g", 1, DesiredState::Running)
+                }),
+            })
+            .await
+            .unwrap();
+        wait(
+            &mut client,
+            "g running",
+            Box::new(|s| machine(s, "g").is_some_and(|m| reconciled(m, 1, Phase::Running))),
+        )
+        .await;
+        sentry = host.machine_pid(GV_CLASS);
+        assert!(!sentry.is_empty());
+    }
 
     // SIGKILL: no chance to clean up anything.
     daemon.kill().unwrap();
     daemon.wait().unwrap();
     assert_eq!(sh(&find), vm, "the VM did not outlive towa-node");
+    assert_eq!(
+        host.machine_pid(GV_CLASS),
+        sentry,
+        "the sandbox did not outlive towa-node"
+    );
 
     let mut daemon = spawn();
     let (mut client, mut data) = connect().await;
@@ -1079,6 +1192,25 @@ uid_base = 40000
         Some(exec_exit::Status::Code(0))
     );
     assert_eq!(sh(&find), vm, "the VM was started again instead of adopted");
+    if gv {
+        wait(
+            &mut client,
+            "g adopted",
+            Box::new(|s| machine(s, "g").is_some_and(|m| m.phase() == Phase::Running)),
+        )
+        .await;
+        let mut s = open_tok(&mut data, start("g", &["true"])).await.unwrap();
+        s.started().await;
+        assert_eq!(
+            s.read_to_exit().await.exit,
+            Some(exec_exit::Status::Code(0))
+        );
+        assert_eq!(
+            host.machine_pid(GV_CLASS),
+            sentry,
+            "the sandbox was started again"
+        );
+    }
 
     sh(&format!("kill -TERM {}", daemon.id()));
     daemon.wait().unwrap();
@@ -1100,6 +1232,33 @@ uid_base = 40000
     )
     .await;
     assert!(sh(&find).is_empty(), "the VM still runs");
+    if gv {
+        for (generation, desired, phase) in [
+            (2, DesiredState::Stopped, Phase::Stopped),
+            (3, DesiredState::Deleted, Phase::Deleted),
+        ] {
+            client
+                .put_machine(PutMachineRequest {
+                    spec: Some(MachineSpec {
+                        image_id: "img".into(),
+                        ..class_spec(GV_CLASS, "g", generation, desired)
+                    }),
+                })
+                .await
+                .unwrap();
+            wait(
+                &mut client,
+                "g stopped, then deleted",
+                Box::new(move |s| machine(s, "g").is_some_and(|m| m.phase() == phase)),
+            )
+            .await;
+        }
+        assert!(
+            host.machine_pid(GV_CLASS).is_empty(),
+            "the sandbox still runs"
+        );
+        host.assert_no_leftovers("g deleted by another towa-node");
+    }
     assert!(
         host.volumes().is_empty(),
         "a stopped machine's disk is active"
@@ -1378,4 +1537,70 @@ async fn both_classes_share_a_node_and_an_image() {
     }
     assert!(h.host.volumes().is_empty());
     h.host.assert_no_leftovers("after deleting both");
+}
+
+/// The sandbox can write where its agent's socket is. A link put there in
+/// the socket's place must not lead towa-node to a socket of the host.
+#[tokio::test]
+async fn a_sandbox_cannot_redirect_its_agent_socket() {
+    if !enabled() || !gvisor_enabled() {
+        return;
+    }
+    let mut h = Fc::new().await;
+    let image = env("TOWA_FC_IMAGE");
+    import(&mut h, "img", &format!("file://{}", image.display())).await;
+    h.put(class_spec(GV_CLASS, "m", 1, DesiredState::Running))
+        .await;
+    h.wait_machine("m", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    // The socket's directory takes no more than a few files: the sandbox
+    // cannot fill the host's disk through it.
+    let r = exec_on(
+        &mut h,
+        "m",
+        &["sh", "-c", "dd if=/dev/zero of=/run/towa/io/x bs=1M count=64 2>/dev/null; echo $?; rm -f /run/towa/io/x"],
+    )
+    .await;
+    assert_ne!(r.trim(), "0", "64 MiB fit in the socket's directory");
+    // A socket of the host that counts who connects to it.
+    let bait = h.host.dir.join("bait.sock");
+    let listener = tokio::net::UnixListener::bind(&bait).unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = hits.clone();
+    let accepting = tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    exec_out(
+        &mut h,
+        &[
+            "sh",
+            "-c",
+            &format!(
+                "rm -f /run/towa/io/agent.sock && ln -s {} /run/towa/io/agent.sock",
+                bait.display()
+            ),
+        ],
+    )
+    .await;
+    // New connections go nowhere now; stopping still works, within its
+    // deadline, without reaching the bait.
+    let e = open(&mut h.data, start("m", &["true"]))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.kind(), ErrorKind::GuestUnreachable);
+    let t0 = std::time::Instant::now();
+    h.put(class_spec(GV_CLASS, "m", 2, DesiredState::Stopped))
+        .await;
+    h.wait_machine("m", "stopped", |m| reconciled(m, 2, Phase::Stopped))
+        .await;
+    assert!(t0.elapsed() < Duration::from_secs(30));
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "towa-node followed the link"
+    );
+    accepting.abort();
 }

@@ -620,3 +620,37 @@ async fn starts_beyond_the_capacity_wait_for_room() {
     })
     .await;
 }
+
+/// A machine keeps its runtime class: the classes share the disk's name, and
+/// another class would take the disk over.
+#[tokio::test]
+async fn the_runtime_class_cannot_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Arc::new(FakeRuntime::new(CLASS));
+    let b = Arc::new(FakeRuntime::new("fake-b"));
+    let images = Arc::new(FakeImages::new());
+    let (_node, _server, mut client, _data) =
+        serve_any(&db(dir.path()), vec![a, b], images.clone(), config()).await;
+    client
+        .start_operation(StartOperationRequest {
+            id: "import".into(),
+            spec: Some(import_op("img", "registry.example/img:1")),
+        })
+        .await
+        .unwrap();
+    client
+        .put_machine(PutMachineRequest {
+            spec: Some(spec("m1", 1, DesiredState::Stopped)),
+        })
+        .await
+        .unwrap();
+    let mut s = spec("m1", 2, DesiredState::Stopped);
+    s.runtime_class = "fake-b".into();
+    let e = client
+        .put_machine(PutMachineRequest { spec: Some(s) })
+        .await
+        .unwrap_err();
+    let e = ErrorDetail::from_status(&e).expect("a typed error");
+    assert_eq!(e.kind(), ErrorKind::InvalidSpec);
+    assert_eq!(e.metadata["field"], "runtime_class");
+}

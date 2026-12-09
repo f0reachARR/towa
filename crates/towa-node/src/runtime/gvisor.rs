@@ -13,8 +13,8 @@
 //!   version, bind-mounted read-only as `/run/towa/agent`.
 //! - `runsc/`: runsc's state (`--root`).
 //! - `m/<sandbox>/`: `config.json`, `rootfs/` (the disk, mounted `nosuid,nodev`)
-//!   and `io/` (bind-mounted as `/run/towa/io`, where the agent makes its
-//!   socket).
+//!   and `io/` (a tiny tmpfs, bind-mounted as `/run/towa/io`, where the agent
+//!   makes its socket).
 //!
 //! The sandbox can write in `io/`; the socket is opened without following
 //! links and checked to be a socket before towa-node connects to it.
@@ -149,16 +149,32 @@ async fn dial_socket(path: &Path) -> std::io::Result<UnixStream> {
     Ok(s)
 }
 
-/// Whether `path` is a mount point, from the kernel's table.
+/// Whether something is mounted on `path`: it is on another filesystem than
+/// its parent. (Comparing with the kernel's mount table would miss a path
+/// with a link or an escaped character in it.)
 fn is_mounted(path: &Path) -> bool {
-    let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") else {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(me), Some(Ok(parent))) = (
+        std::fs::symlink_metadata(path),
+        path.parent().map(std::fs::symlink_metadata),
+    ) else {
         return false;
     };
-    let p = path.to_string_lossy();
-    mounts
-        .lines()
-        .filter_map(|l| l.split(' ').nth(1))
-        .any(|t| t == p)
+    me.dev() != parent.dev()
+}
+
+/// Unmounts `path` if something is mounted there, retrying while the gofer
+/// lets go. Never lazily: what was mounted is released when this returns.
+async fn unmount(path: &Path) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while is_mounted(path) {
+        match run("umount", &[&path.to_string_lossy()]).await {
+            Ok(_) => {}
+            Err(e) if tokio::time::Instant::now() > deadline => return Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    Ok(())
 }
 
 fn sha256_file(path: &Path) -> std::io::Result<String> {
@@ -174,6 +190,8 @@ impl Gvisor {
         }
         std::fs::set_permissions(&cfg.base_dir, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| io("base_dir", e))?;
+        let mut cfg = cfg;
+        cfg.base_dir = cfg.base_dir.canonicalize().map_err(|e| io("base_dir", e))?;
         for d in ["agents", "runsc", "m"] {
             std::fs::create_dir_all(cfg.base_dir.join(d)).map_err(|e| io(d, e))?;
         }
@@ -335,7 +353,6 @@ impl Gvisor {
                 "rlimits": [{"type": "RLIMIT_NOFILE", "hard": 1048576, "soft": 1048576}],
             },
             "root": {"path": dir.join("rootfs"), "readonly": false},
-            "hostname": spec.id,
             "mounts": [
                 {"destination": "/proc", "type": "proc", "source": "proc"},
                 {"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
@@ -376,6 +393,23 @@ impl Gvisor {
             std::fs::create_dir_all(&d).map_err(|e| io("making the bundle", e))?;
             std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| io("making the bundle", e))?;
+        }
+        // The socket's directory, writable from the sandbox: a tiny tmpfs, so
+        // the sandbox cannot fill the host's disk through it.
+        let io_dir = dir.join("io");
+        if !is_mounted(&io_dir) {
+            run(
+                "mount",
+                &[
+                    "-t",
+                    "tmpfs",
+                    "-o",
+                    "size=64k,nr_inodes=16,mode=700,nosuid,nodev,noexec",
+                    "towa-io",
+                    &io_dir.to_string_lossy(),
+                ],
+            )
+            .await?;
         }
         let rootfs = dir.join("rootfs");
         if !is_mounted(&rootfs) {
@@ -502,20 +536,26 @@ impl Gvisor {
         // Idempotent: runsc answers 0 for a sandbox it does not know.
         self.runsc(&["delete", "--force", &sandbox]).await?;
         let dir = self.dir(&sandbox);
-        let rootfs = dir.join("rootfs");
-        // Not lazily: the disk must be inactive when this returns.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while is_mounted(&rootfs) {
-            match run("umount", &[&rootfs.to_string_lossy()]).await {
-                Ok(_) => {}
-                Err(e) if tokio::time::Instant::now() > deadline => return Err(e),
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        unmount(&dir.join("io")).await?;
+        unmount(&dir.join("rootfs")).await?;
+        // Not recursively: if a mount were still there, removing would go
+        // into the tenant's disk. A directory that is not empty stops it.
+        let rm = |p: PathBuf, file: bool| {
+            let r = if file {
+                std::fs::remove_file(&p)
+            } else {
+                std::fs::remove_dir(&p)
+            };
+            match r {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(internal(format!("removing {}: {e}", p.display()))),
             }
-        }
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)
-                .map_err(|e| internal(format!("removing {}: {e}", dir.display())))?;
-        }
+        };
+        rm(dir.join("config.json"), true)?;
+        rm(dir.join("io"), false)?;
+        rm(dir.join("rootfs"), false)?;
+        rm(dir.clone(), false)?;
         if cg.exists() {
             std::fs::remove_dir(&cg)
                 .map_err(|e| internal(format!("removing {}: {e}", cg.display())))?;
