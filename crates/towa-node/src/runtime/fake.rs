@@ -267,6 +267,7 @@ impl ImageBackend for FakeImages {
         Ok(Imported {
             digest: format!("fake:{}", source.reference),
             size_bytes: 100,
+            user: String::new(),
         })
     }
 

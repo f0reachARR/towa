@@ -172,6 +172,8 @@ message Image {
   uint64 size_bytes = 3;
   ImageState state = 4;
   google.protobuf.Timestamp created_at = 5;
+  // exec の既定のユーザー（OCI のイメージの設定の User）。空なら root。
+  string user = 6;
 }
 
 enum ImageState {

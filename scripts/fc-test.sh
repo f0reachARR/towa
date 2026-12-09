@@ -14,9 +14,13 @@ REMOTE_IMAGE=${TOWA_FC_IMAGE:-'$HOME/towa-spike/ubuntu.ext4'}
 test_bin=$(cargo test -p towa-node --test firecracker --no-run --message-format=json --manifest-path "$root/Cargo.toml" 2>/dev/null \
   | jq -r 'select(.reason=="compiler-artifact" and .target.name=="firecracker" and .executable!=null) | .executable')
 ssh "$HOST" mkdir -p towa-test
+rsync -a "$root/scripts/fc-test/registry.sh" "$HOST:towa-test/registry.sh"
+# A throwaway registry with an image that has a file capability and a user.
+registry_image=$(ssh "$HOST" bash towa-test/registry.sh up)
+trap 'ssh "$HOST" bash towa-test/registry.sh down' EXIT
 rsync -a "$test_bin" "$HOST:towa-test/firecracker-test"
 rsync -a "$root/target/initramfs.cpio.gz" "$HOST:towa-test/initramfs.cpio.gz"
-ssh -t "$HOST" "cd towa-test && sudo env TOWA_FC_TEST=1 \
+ssh "$HOST" "cd towa-test && sudo env TOWA_FC_TEST=1 \
   TOWA_FC_BIN=$REMOTE_BIN TOWA_FC_KERNEL=$REMOTE_KERNEL TOWA_FC_IMAGE=$REMOTE_IMAGE \
-  TOWA_FC_INITRAMFS=\$HOME/towa-test/initramfs.cpio.gz RUST_BACKTRACE=0 \
+  TOWA_FC_INITRAMFS=\$HOME/towa-test/initramfs.cpio.gz TOWA_FC_REGISTRY_IMAGE=$registry_image RUST_BACKTRACE=0 \
   ./firecracker-test --nocapture --test-threads=1 ${1:-}"

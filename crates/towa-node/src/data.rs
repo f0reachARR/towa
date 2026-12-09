@@ -149,9 +149,14 @@ impl data_server::Data for DataService {
             Some(exec_request::Msg::Attach(a)) => a.machine_id.clone(),
             _ => return Err(invalid("the first message must be start or attach")),
         };
-        let first = first.expect("matched above");
+        let mut first = first.expect("matched above");
 
-        let runtime = self.node.running(&machine_id)?;
+        let (runtime, default_user) = self.node.running(&machine_id)?;
+        if let exec_request::Msg::Start(s) = &mut first
+            && s.user.is_empty()
+        {
+            s.user = default_user;
+        }
         let channel = runtime
             .guest(&machine_id)
             .await

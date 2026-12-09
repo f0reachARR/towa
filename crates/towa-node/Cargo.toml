@@ -11,12 +11,17 @@ workspace = true
 
 [dependencies]
 async-trait = "0.1.92"
+hex = "0.4.3"
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 libc = "0.2.191"
 prost = "0.14.6"
 prost-types = "0.14.6"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "http2", "query"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
+tar = "0.4.46"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["net", "sync"] }
@@ -27,6 +32,7 @@ towa-node-proto = { version = "0.0.0", path = "../towa-node-proto" }
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"
 uuid = { version = "1.29.3", features = ["v4"] }
+xattr = "1.7.0"
 
 [features]
 # The in-memory runtime and image store of the protocol tests.
@@ -37,3 +43,4 @@ fake = ["dep:towa-guest-agent"]
 towa-node = { path = ".", features = ["fake"] }
 towa-guest-agent = { version = "0.0.0", path = "../towa-guest-agent" }
 tempfile = "3.27.0"
+async-trait = "0.1.92"

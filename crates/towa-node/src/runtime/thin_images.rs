@@ -14,16 +14,25 @@ use towa_node_proto::v1::{ErrorKind, Image, OciSource};
 use super::thin::{self, ThinPool};
 use super::{Failure, ImageBackend, Imported, Result};
 
+/// An image made into an ext4 file.
+pub struct Fetched {
+    pub ext4: PathBuf,
+    pub digest: String,
+    /// The default user of exec; empty for root.
+    pub user: String,
+    /// Remove `ext4` once it is written into the pool.
+    pub temporary: bool,
+}
+
 #[async_trait]
 pub trait Fetch: Send + Sync + 'static {
-    /// Makes the image as an ext4 file, in `work` if it needs room. Returns
-    /// the file and the image's digest.
+    /// Makes the image as an ext4 file, in `work` if it needs room.
     async fn fetch(
         &self,
         source: &OciSource,
         work: &Path,
         progress: &(dyn Fn(u64, u64) + Send + Sync),
-    ) -> Result<(PathBuf, String)>;
+    ) -> Result<Fetched>;
 }
 
 /// For tests only (feature `fake`): a reference `file:///path/to/image.ext4`
@@ -40,7 +49,7 @@ impl Fetch for LocalFiles {
         source: &OciSource,
         _work: &Path,
         _progress: &(dyn Fn(u64, u64) + Send + Sync),
-    ) -> Result<(PathBuf, String)> {
+    ) -> Result<Fetched> {
         let Some(path) = source.reference.strip_prefix("file://") else {
             return Err(Failure::permanent(
                 ErrorKind::SourceUnavailable,
@@ -53,7 +62,12 @@ impl Fetch for LocalFiles {
                 format!("{path} does not exist"),
             ));
         }
-        Ok((path.into(), format!("file:{path}")))
+        Ok(Fetched {
+            ext4: path.into(),
+            digest: format!("file:{path}"),
+            user: String::new(),
+            temporary: false,
+        })
     }
 }
 
@@ -127,7 +141,34 @@ impl ImageBackend for ThinImages {
         self.pool.check_health().await?;
         std::fs::create_dir_all(&self.work)
             .map_err(|e| Failure::retry(ErrorKind::Internal, format!("work dir: {e}")))?;
-        let (file, digest) = self.fetch.fetch(source, &self.work, progress).await?;
+        let fetched = self.fetch.fetch(source, &self.work, progress).await?;
+        let result = self.write(image_id, &fetched, progress).await;
+        if fetched.temporary {
+            let _ = std::fs::remove_file(&fetched.ext4);
+        }
+        let size = result?;
+        Ok(Imported {
+            digest: fetched.digest,
+            size_bytes: size,
+            user: fetched.user,
+        })
+    }
+
+    async fn delete(&self, image: &Image) -> Result<()> {
+        self.pool.remove(&thin::image_owner(&image.id)).await
+    }
+}
+
+impl ThinImages {
+    /// Writes the ext4 file into a new volume; returns its size.
+    async fn write(
+        &self,
+        image_id: &str,
+        fetched: &Fetched,
+        progress: &(dyn Fn(u64, u64) + Send + Sync),
+    ) -> Result<u64> {
+        let owner = thin::image_owner(image_id);
+        let file = &fetched.ext4;
         let size = std::fs::metadata(&file)
             .map_err(|e| Failure::retry(ErrorKind::Internal, format!("{}: {e}", file.display())))?
             .len();
@@ -153,13 +194,6 @@ impl ImageBackend for ThinImages {
         copied
             .map_err(|e| Failure::retry(ErrorKind::Internal, format!("writing the image: {e}")))?;
         self.pool.complete(&owner, thin_id, sectors)?;
-        Ok(Imported {
-            digest,
-            size_bytes: size,
-        })
-    }
-
-    async fn delete(&self, image: &Image) -> Result<()> {
-        self.pool.remove(&thin::image_owner(&image.id)).await
+        Ok(size)
     }
 }

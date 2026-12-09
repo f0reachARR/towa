@@ -27,7 +27,7 @@ message ExecStart {
   repeated string argv = 2;
   map<string, string> env = 3;
   string cwd = 4;                    // 空ならユーザーのホーム。
-  string user = 5;                   // 空なら Image の既定のユーザー（OCI の取り込みで記録する。それまでは root）。
+  string user = 5;                   // 空なら Image の既定のユーザー（Image.user）。それも空なら root。
   reserved 6;                        // tty（段階 1d）
 }
 

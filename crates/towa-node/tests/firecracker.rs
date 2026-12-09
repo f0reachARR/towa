@@ -21,10 +21,11 @@ use common::exec::*;
 use common::exec_cases as cases;
 use common::*;
 use towa_node::runtime::firecracker::{self, Firecracker};
+use towa_node::runtime::oci::Oci;
 use towa_node::runtime::thin::ThinPool;
-use towa_node::runtime::thin_images::{LocalFiles, ThinImages};
+use towa_node::runtime::thin_images::{Fetch, Fetched, LocalFiles, ThinImages};
 use towa_node::runtime::{ImageBackend, Runtime};
-use towa_node_proto::v1::{CloseStdin, ExecStart, exec_exit, exec_request};
+use towa_node_proto::v1::{CloseStdin, ExecStart, OciSource, exec_exit, exec_request};
 
 const FC_CLASS: &str = "firecracker";
 
@@ -183,6 +184,25 @@ fn fc_node_config() -> Config {
     }
 }
 
+/// `file://` from the host for speed, anything else from its registry.
+struct TestFetch;
+
+#[async_trait::async_trait]
+impl Fetch for TestFetch {
+    async fn fetch(
+        &self,
+        source: &OciSource,
+        work: &Path,
+        progress: &(dyn Fn(u64, u64) + Send + Sync),
+    ) -> towa_node::runtime::Result<Fetched> {
+        if source.reference.starts_with("file://") {
+            LocalFiles.fetch(source, work, progress).await
+        } else {
+            Oci.fetch(source, work, progress).await
+        }
+    }
+}
+
 async fn serve_fc(
     host: &Host,
     db: &Path,
@@ -203,7 +223,7 @@ async fn serve_fc(
         Arc::new(Firecracker::new(host.fc_config(), pool.clone(), db).unwrap());
     let images: Arc<dyn ImageBackend> = Arc::new(ThinImages::new(
         pool,
-        Arc::new(LocalFiles),
+        Arc::new(TestFetch),
         host.dir.join("work"),
     ));
     serve_any(db, vec![rt], images, fc_node_config()).await
@@ -289,8 +309,7 @@ fn fc_spec(id: &str, generation: u64, desired: DesiredState) -> MachineSpec {
 
 #[tokio::test]
 async fn a_firecracker_machine_lives_its_whole_life() {
-    if std::env::var("TOWA_FC_TEST").as_deref() != Ok("1") {
-        eprintln!("skipped: TOWA_FC_TEST is not 1");
+    if !enabled() {
         return;
     }
     let mut h = Fc::new().await;
@@ -576,4 +595,105 @@ async fn a_firecracker_machine_lives_its_whole_life() {
         h.host.prefix
     ));
     assert!(left.is_empty(), "netns left: {left}");
+}
+
+fn enabled() -> bool {
+    if std::env::var("TOWA_FC_TEST").as_deref() != Ok("1") {
+        eprintln!("skipped: TOWA_FC_TEST is not 1");
+        return false;
+    }
+    true
+}
+
+async fn exec_out(h: &mut Fc, argv: &[&str]) -> String {
+    let mut s = open(&mut h.data, start("m", argv)).await.unwrap();
+    s.started().await;
+    let r = s.read_to_exit().await;
+    assert_eq!(r.exit, Some(exec_exit::Status::Code(0)), "{argv:?}: {r:?}");
+    r.stdout_text()
+}
+
+async fn import(h: &mut Fc, image_id: &str, reference: &str) -> towa_node_proto::v1::Image {
+    h.client
+        .start_operation(StartOperationRequest {
+            id: format!("import-{image_id}"),
+            spec: Some(import_op(image_id, reference)),
+        })
+        .await
+        .unwrap();
+    let s = h
+        .wait_for("the import", 600, |s| {
+            s.images
+                .iter()
+                .any(|i| i.id == image_id && i.state() == ImageState::Ready)
+                || op(s, &format!("import-{image_id}")).is_some_and(|o| o.error.is_some())
+        })
+        .await;
+    if let Some(e) = op(&s, &format!("import-{image_id}")).and_then(|o| o.error.clone()) {
+        panic!("importing {reference}: {e:?}");
+    }
+    s.images.into_iter().find(|i| i.id == image_id).unwrap()
+}
+
+/// Images from registries: Docker Hub (with its anonymous token) and, when
+/// TOWA_FC_REGISTRY_IMAGE names one (scripts/fc-test/registry.sh), an image
+/// with a file capability and a default user.
+#[tokio::test]
+async fn images_from_registries_boot_with_their_attributes() {
+    if !enabled() {
+        return;
+    }
+    let mut h = Fc::new().await;
+
+    let img = import(&mut h, "hub", "docker.io/library/ubuntu:24.04").await;
+    assert!(img.digest.starts_with("sha256:"), "{img:?}");
+    assert_eq!(img.user, "");
+    h.put(MachineSpec {
+        image_id: "hub".into(),
+        ..fc_spec("m", 1, DesiredState::Running)
+    })
+    .await;
+    h.wait_machine("m", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    assert!(
+        exec_out(&mut h, &["cat", "/etc/os-release"])
+            .await
+            .contains("Ubuntu")
+    );
+    assert_eq!(exec_out(&mut h, &["id", "-u"]).await, "0\n");
+
+    let Ok(reference) = std::env::var("TOWA_FC_REGISTRY_IMAGE") else {
+        eprintln!("skipped the capability image: TOWA_FC_REGISTRY_IMAGE is not set");
+        return;
+    };
+    let img = import(&mut h, "caps", &reference).await;
+    assert_eq!(img.user, "nobody");
+    h.put(MachineSpec {
+        image_id: "caps".into(),
+        ..fc_spec("c", 1, DesiredState::Running)
+    })
+    .await;
+    h.wait_machine("c", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    // The image's default user, unless the exec names one.
+    let mut s = open(&mut h.data, start("c", &["id", "-u"])).await.unwrap();
+    s.started().await;
+    assert_eq!(s.read_to_exit().await.stdout_text(), "65534\n");
+    let mut s = open(
+        &mut h.data,
+        exec_request::Msg::Start(ExecStart {
+            machine_id: "c".into(),
+            argv: vec!["getcap".into(), "/usr/local/bin/capsleep".into()],
+            user: "root".into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    s.started().await;
+    let caps = s.read_to_exit().await.stdout_text();
+    assert!(
+        caps.contains("cap_net_raw"),
+        "the file capability was lost: {caps:?}"
+    );
 }

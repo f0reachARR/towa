@@ -455,28 +455,51 @@ struct User {
     home: String,
 }
 
-fn lookup_user(passwd: &std::path::Path, name: &str) -> Result<User, ErrorDetail> {
-    let text = std::fs::read_to_string(passwd).map_err(|e| {
-        error(
-            ErrorKind::SpawnFailed,
-            format!("cannot read {}: {e}", passwd.display()),
-        )
-    })?;
+/// A user as images name them: `name`, `uid`, `name:group` or `uid:gid`.
+/// A numeric uid need not be in passwd; a name must. A group, if given,
+/// must be numeric (group names are not looked up yet).
+fn lookup_user(passwd: &std::path::Path, spec: &str) -> Result<User, ErrorDetail> {
+    let (who, group) = match spec.split_once(':') {
+        Some((u, g)) => (u, Some(g)),
+        None => (spec, None),
+    };
+    let gid_override = match group {
+        None => None,
+        Some(g) => Some(g.parse::<u32>().map_err(|_| {
+            error(
+                ErrorKind::SpawnFailed,
+                format!("group {g}: only numeric groups are supported"),
+            )
+        })?),
+    };
+    let text = std::fs::read_to_string(passwd).unwrap_or_default();
+    let numeric = who.parse::<u32>().ok();
     for line in text.lines() {
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() >= 7
-            && f[0] == name
-            && let (Ok(uid), Ok(gid)) = (f[2].parse(), f[3].parse())
-        {
+        if f.len() < 7 {
+            continue;
+        }
+        let (Ok(uid), Ok(gid)) = (f[2].parse::<u32>(), f[3].parse::<u32>()) else {
+            continue;
+        };
+        if f[0] == who || numeric == Some(uid) {
             return Ok(User {
-                name: name.into(),
+                name: f[0].into(),
                 uid,
-                gid,
+                gid: gid_override.unwrap_or(gid),
                 home: f[5].into(),
             });
         }
     }
-    Err(error(ErrorKind::SpawnFailed, format!("no user {name}")))
+    match numeric {
+        Some(uid) => Ok(User {
+            name: uid.to_string(),
+            uid,
+            gid: gid_override.unwrap_or(uid),
+            home: "/".into(),
+        }),
+        None => Err(error(ErrorKind::SpawnFailed, format!("no user {who}"))),
+    }
 }
 
 #[cfg(test)]
@@ -539,6 +562,11 @@ mod tests {
         .unwrap();
         let u = lookup_user(&dir, "agent").unwrap();
         assert_eq!((u.uid, u.gid, u.home.as_str()), (1000, 1001, "/home/agent"));
+        let u = lookup_user(&dir, "1000:5").unwrap();
+        assert_eq!((u.name.as_str(), u.uid, u.gid), ("agent", 1000, 5));
+        let u = lookup_user(&dir, "4242").unwrap();
+        assert_eq!((u.uid, u.gid, u.home.as_str()), (4242, 4242, "/"));
+        assert!(lookup_user(&dir, "agent:staff").is_err());
         let e = lookup_user(&dir, "nobody").err().unwrap();
         assert_eq!(e.kind(), ErrorKind::SpawnFailed);
         std::fs::remove_file(dir).unwrap();

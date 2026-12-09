@@ -486,9 +486,10 @@ impl Node {
         Ok(())
     }
 
-    /// The runtime of a running machine, for the data plane. Does not go
-    /// through the reconciler: exec does not change what is declared.
-    pub fn running(&self, id: &str) -> Result<Arc<dyn Runtime>, ErrorDetail> {
+    /// The runtime of a running machine, for the data plane, and the default
+    /// user of its image. Does not go through the reconciler: exec does not
+    /// change what is declared.
+    pub fn running(&self, id: &str) -> Result<(Arc<dyn Runtime>, String), ErrorDetail> {
         let st = self.state();
         let record = st.store.machine(id).map_err(internal)?;
         let Some(record) = record.filter(|r| !r.deleted) else {
@@ -501,11 +502,19 @@ impl Node {
                 format!("machine {id} is not running"),
             ));
         }
-        self.inner
+        let user = st
+            .store
+            .image(&record.spec.image_id)
+            .map_err(internal)?
+            .map(|i| i.user)
+            .unwrap_or_default();
+        let rt = self
+            .inner
             .runtimes
             .get(&record.spec.runtime_class)
             .cloned()
-            .ok_or_else(|| err(ErrorKind::Internal, "the machine's runtime class is gone"))
+            .ok_or_else(|| err(ErrorKind::Internal, "the machine's runtime class is gone"))?;
+        Ok((rt, user))
     }
 
     // ---- reporting ----
@@ -1032,6 +1041,7 @@ impl Node {
                             size_bytes: imported.size_bytes,
                             state: ImageState::Ready as i32,
                             created_at: op.finished_at,
+                            user: imported.user,
                         };
                         op.state = OperationState::Succeeded as i32;
                         op.result = Some(operation::Result::Image(img.clone()));

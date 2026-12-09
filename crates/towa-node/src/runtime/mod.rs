@@ -7,6 +7,7 @@
 #[cfg(feature = "fake")]
 pub mod fake;
 pub mod firecracker;
+pub mod oci;
 pub mod thin;
 pub mod thin_images;
 
@@ -82,6 +83,8 @@ pub trait Runtime: Send + Sync + 'static {
 pub struct Imported {
     pub digest: String,
     pub size_bytes: u64,
+    /// The default user of exec, from the image's config. Empty: root.
+    pub user: String,
 }
 
 #[async_trait]

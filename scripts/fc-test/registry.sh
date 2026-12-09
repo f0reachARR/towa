@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# On the KVM host: a throwaway registry on 127.0.0.1:5077 with one image that
+# carries a file capability and a default user, for the OCI import test.
+# Usage: registry.sh up | down
+set -euo pipefail
+NAME=towa-test-registry
+case "${1:-}" in
+up)
+  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  docker run -d --name "$NAME" -p 127.0.0.1:5077:5000 registry:2 >/dev/null
+  dir=$(mktemp -d)
+  cat > "$dir/Dockerfile" <<'DOCKERFILE'
+FROM ubuntu:24.04
+RUN apt-get update -qq && apt-get install -y -qq libcap2-bin >/dev/null \
+ && cp /bin/sleep /usr/local/bin/capsleep \
+ && setcap cap_net_raw+ep /usr/local/bin/capsleep \
+ && rm -rf /var/lib/apt/lists/*
+USER nobody
+DOCKERFILE
+  docker build -q -t 127.0.0.1:5077/towa/caps:test "$dir" >/dev/null
+  for _ in $(seq 1 50); do curl -sf http://127.0.0.1:5077/v2/ >/dev/null && break; sleep 0.2; done
+  docker push -q 127.0.0.1:5077/towa/caps:test >/dev/null
+  rm -rf "$dir"
+  echo "127.0.0.1:5077/towa/caps:test"
+  ;;
+down)
+  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  docker rmi 127.0.0.1:5077/towa/caps:test >/dev/null 2>&1 || true
+  ;;
+*) echo "usage: $0 up|down"; exit 2 ;;
+esac
