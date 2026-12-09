@@ -105,11 +105,30 @@ fn fail(what: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
+/// Every exec and attach holds a connection to its guest: the soft limit on
+/// open files (often 1024) goes up to the hard one.
+fn raise_nofile() {
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit and setrlimit only read and write `l`.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 && l.rlim_cur < l.rlim_max {
+            l.rlim_cur = l.rlim_max;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &l) != 0 {
+                tracing::warn!("could not raise the open file limit");
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
+    raise_nofile();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [path] = &args[..] else {
         eprintln!("usage: towa-node CONFIG.toml");

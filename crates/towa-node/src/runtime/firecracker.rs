@@ -212,6 +212,17 @@ fn find_process(jail_id: &str) -> Option<i32> {
 }
 
 impl Firecracker {
+    /// No host swap beyond the memory ceiling, where the kernel has swap
+    /// (without it, the cgroup has no such file and the jailer would fail).
+    fn no_swap(&self) -> Vec<String> {
+        let parent = Path::new("/sys/fs/cgroup").join(&self.cfg.prefix);
+        if parent.join("memory.swap.max").exists() {
+            vec!["--cgroup".into(), "memory.swap.max=0".into()]
+        } else {
+            vec![]
+        }
+    }
+
     pub fn new(cfg: Config, pool: Arc<ThinPool>, db: &Path) -> Result<Self> {
         let store = Store::open(db).map_err(store_failure)?;
         Ok(Firecracker {
@@ -372,6 +383,7 @@ impl Firecracker {
             .arg(format!("memory.max={}", (mem_mib + VMM_OVERHEAD_MIB) * MIB))
             .arg("--cgroup")
             .arg(format!("cpu.max={} 100000", res.vcpus.max(1) * 100_000))
+            .args(self.no_swap())
             .args(["--", "--api-sock", "/run/firecracker.socket"])
             .stdin(Stdio::null())
             .stdout(console)

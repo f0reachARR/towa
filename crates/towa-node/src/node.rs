@@ -590,12 +590,20 @@ impl Node {
 
     // ---- reconciling ----
 
+    /// One reconciler per machine: the lookup and the insertion under one
+    /// lock, so two declarations at once do not start two.
     fn wake_or_spawn(&self, id: &str) {
-        let waker = self.inner.wakers.lock().unwrap().get(id).cloned();
-        match waker {
-            Some(n) => n.notify_one(),
-            None => self.spawn_reconciler(id),
-        }
+        let notify = {
+            let mut wakers = self.inner.wakers.lock().unwrap();
+            if let Some(n) = wakers.get(id) {
+                n.notify_one();
+                return;
+            }
+            let n = Arc::new(Notify::new());
+            wakers.insert(id.to_owned(), n.clone());
+            n
+        };
+        self.run_reconciler(id, notify);
     }
 
     fn wake_all(&self) {
@@ -611,6 +619,10 @@ impl Node {
             .lock()
             .unwrap()
             .insert(id.to_owned(), notify.clone());
+        self.run_reconciler(id, notify);
+    }
+
+    fn run_reconciler(&self, id: &str, notify: Arc<Notify>) {
         let node = self.clone();
         let id = id.to_owned();
         self.spawn(async move {

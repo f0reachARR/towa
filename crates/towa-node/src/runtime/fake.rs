@@ -283,10 +283,7 @@ impl ImageBackend for FakeImages {
             .fail_delete
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            return Err(Failure::retry(
-                ErrorKind::Internal,
-                "the volume is busy",
-            ));
+            return Err(Failure::retry(ErrorKind::Internal, "the volume is busy"));
         }
         self.images.lock().unwrap().remove(&image.id);
         Ok(())

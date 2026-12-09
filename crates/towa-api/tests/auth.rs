@@ -164,7 +164,10 @@ async fn tokens_narrow_delegate_and_die_with_their_parent() {
         // its whole chain.
         let nc = authenticate(&db, &narrow).await.unwrap();
         let mut tx = db.begin().await.unwrap();
-        assert!(auth::revoke(&mut tx, &nc, &c.token).await.is_err(), "{name}");
+        assert!(
+            auth::revoke(&mut tx, &nc, &c.token).await.is_err(),
+            "{name}"
+        );
         auth::revoke(&mut tx, &nc, &nc.token).await.unwrap();
         tx.commit().await.unwrap();
         for t in [&narrow, &delegated, &inherits, &short, &shorter] {
