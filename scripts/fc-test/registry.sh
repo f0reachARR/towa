@@ -19,14 +19,23 @@ RUN apt-get update -qq && apt-get install -y -qq libcap2-bin >/dev/null \
 USER nobody:nogroup
 DOCKERFILE
   docker build -q -t 127.0.0.1:5077/towa/caps:test "$dir" >/dev/null
+  # Docker inside the machine (no network in stage 1a: everything local).
+  cat > "$dir/Dockerfile" <<'DOCKERFILE'
+FROM ubuntu:24.04
+RUN apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io docker-buildx iptables busybox-static >/dev/null \
+ && rm -rf /var/lib/apt/lists/*
+DOCKERFILE
+  docker build -q -t 127.0.0.1:5077/towa/docker:test "$dir" >/dev/null
   for _ in $(seq 1 50); do curl -sf http://127.0.0.1:5077/v2/ >/dev/null && break; sleep 0.2; done
   docker push -q 127.0.0.1:5077/towa/caps:test >/dev/null
+  docker push -q 127.0.0.1:5077/towa/docker:test >/dev/null
   rm -rf "$dir"
   echo "127.0.0.1:5077/towa/caps:test"
   ;;
 down)
   docker rm -f "$NAME" >/dev/null 2>&1 || true
-  docker rmi 127.0.0.1:5077/towa/caps:test >/dev/null 2>&1 || true
+  docker rmi 127.0.0.1:5077/towa/caps:test 127.0.0.1:5077/towa/docker:test >/dev/null 2>&1 || true
   ;;
 *) echo "usage: $0 up|down"; exit 2 ;;
 esac

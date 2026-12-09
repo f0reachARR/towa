@@ -981,3 +981,100 @@ uid_base = 40000
     sh(&format!("kill -TERM {}", daemon.id()));
     daemon.wait().unwrap();
 }
+
+/// Docker inside a machine: dockerd starts (cgroup2, overlayfs, iptables in
+/// the guest kernel), runs a container and builds an image. Stage 1a
+/// machines have no network, so the image brings what it needs.
+#[tokio::test]
+async fn docker_runs_inside_a_machine() {
+    if !enabled() {
+        return;
+    }
+    let Ok(reference) = std::env::var("TOWA_FC_REGISTRY_IMAGE") else {
+        eprintln!("skipped: TOWA_FC_REGISTRY_IMAGE is not set");
+        return;
+    };
+    let reference = reference.replace("/caps:", "/docker:");
+    let mut h = Fc::new().await;
+    import(&mut h, "docker", &reference).await;
+    h.put(MachineSpec {
+        image_id: "docker".into(),
+        resources: Some(Resources {
+            vcpus: 2,
+            memory_bytes: 2048 * MIB,
+            disk_bytes: 8192 * MIB,
+        }),
+        ..fc_spec("m", 1, DesiredState::Running)
+    })
+    .await;
+    h.wait_machine("m", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+
+    exec_out(
+        &mut h,
+        &["sh", "-c", "dockerd >/var/log/dockerd.log 2>&1 &"],
+    )
+    .await;
+    let mut up = false;
+    for _ in 0..60 {
+        let mut s = open(
+            &mut h.data,
+            start(
+                "m",
+                &[
+                    "docker",
+                    "info",
+                    "--format",
+                    "{{.Driver}} {{.CgroupVersion}}",
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+        s.started().await;
+        let r = s.read_to_exit().await;
+        if r.exit == Some(exec_exit::Status::Code(0)) {
+            eprintln!("docker: {}", r.stdout_text().trim());
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    if !up {
+        let log = exec_out(&mut h, &["cat", "/var/log/dockerd.log"]).await;
+        panic!("dockerd did not come up:\n{log}");
+    }
+
+    // A container from a local tar, on the default bridge.
+    let script = "set -e; mkdir -p /ctx/bin; cp /bin/busybox /ctx/bin/; \
+        tar -C /ctx -c . | docker import - local/busybox >/dev/null; \
+        docker run --rm local/busybox /bin/busybox echo hello-from-a-container";
+    let mut s = open(&mut h.data, start("m", &["sh", "-c", script]))
+        .await
+        .unwrap();
+    s.started().await;
+    let r = s.read_to_exit().await;
+    assert_eq!(
+        r.exit,
+        Some(exec_exit::Status::Code(0)),
+        "docker run: {r:?}"
+    );
+    assert!(r.stdout_text().contains("hello-from-a-container"), "{r:?}");
+
+    // A build with BuildKit.
+    let script = "set -e; cd /ctx; \
+        printf 'FROM local/busybox\\nRUN [\"/bin/busybox\", \"sh\", \"-c\", \"echo built > /built\"]\\n' > Dockerfile; \
+        docker build -q -t local/built . >/dev/null; \
+        docker run --rm local/built /bin/busybox cat /built";
+    let mut s = open(&mut h.data, start("m", &["sh", "-c", script]))
+        .await
+        .unwrap();
+    s.started().await;
+    let r = s.read_to_exit().await;
+    assert_eq!(
+        r.exit,
+        Some(exec_exit::Status::Code(0)),
+        "docker build: {r:?}"
+    );
+    assert_eq!(r.stdout_text().trim(), "built");
+}
