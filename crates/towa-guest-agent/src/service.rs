@@ -9,9 +9,10 @@ use tonic::{Request, Response, Status, Streaming};
 use towa_guest_proto::v1::guest_server::{self, GuestServer};
 use towa_guest_proto::v1::{
     ConfigureRequest, ConfigureResponse, ErrorDetail, ErrorKind, ExecExit, ExecRequest,
-    ExecResponse, ExecStarted, HelloRequest, HelloResponse, NotifyRestoredRequest,
-    NotifyRestoredResponse, Output, OutputStream, ShutdownRequest, ShutdownResponse, exec_exit,
-    exec_request, exec_response,
+    ExecResponse, ExecStarted, FileChunk, FileInfo, HelloRequest, HelloResponse,
+    NotifyRestoredRequest, NotifyRestoredResponse, Output, OutputStream, ReadFileRequest,
+    ShutdownRequest, ShutdownResponse, StatFileRequest, Tty, WriteFileRequest, WriteFileResponse,
+    exec_exit, exec_request, exec_response, write_file_request,
 };
 
 use crate::exec::{self, Event, Execs, Exit};
@@ -73,6 +74,19 @@ fn response(ev: Event) -> ExecResponse {
 }
 
 type ExecStream = Pin<Box<dyn Stream<Item = Result<ExecResponse, Status>> + Send>>;
+type FileStream = Pin<Box<dyn Stream<Item = Result<FileChunk, Status>> + Send>>;
+
+/// A terminal size from the wire: within reason, 24x80 when unset.
+fn tty_size(t: &Tty) -> exec::TtySize {
+    let clamp = |v: u32, unset: u16| if v == 0 { unset } else { v.min(1000) as u16 };
+    exec::TtySize {
+        rows: clamp(t.rows, 24),
+        cols: clamp(t.cols, 80),
+    }
+}
+
+/// What this agent can do, for towa-node to check before asking.
+pub const CAPABILITIES: &[&str] = &["exec", "exec.tty", "files"];
 
 #[tonic::async_trait]
 impl guest_server::Guest for GuestService {
@@ -82,7 +96,7 @@ impl guest_server::Guest for GuestService {
             .unwrap_or_default();
         Ok(Response::new(HelloResponse {
             agent_version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec!["exec".into()],
+            capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             previous_machine_id: String::new(),
             boot_id,
         }))
@@ -120,6 +134,8 @@ impl guest_server::Guest for GuestService {
                     env: s.env.into_iter().collect(),
                     cwd: s.cwd,
                     user: s.user,
+                    tty: s.tty.as_ref().map(tty_size),
+                    term: s.tty.map(|t| t.term).unwrap_or_default(),
                 })?;
                 let reader = exec.reader(0, 0)?;
                 let started = ExecResponse {
@@ -138,6 +154,13 @@ impl guest_server::Guest for GuestService {
                     ))
                 })?;
                 let reader = exec.reader(a.stdout_offset, a.stderr_offset)?;
+                // Back to a terminal: its size, and a redraw.
+                if let Some(t) = &a.tty
+                    && exec.is_tty()
+                {
+                    let (e, size) = (exec.clone(), tty_size(t));
+                    tokio::spawn(async move { e.redraw(size).await });
+                }
                 (exec, reader)
             }
             _ => return Err(invalid("the first message must be start or attach")),
@@ -160,6 +183,11 @@ impl guest_server::Guest for GuestService {
                 match msg.msg {
                     Some(exec_request::Msg::Stdin(data)) => exec.write_stdin(&data).await,
                     Some(exec_request::Msg::CloseStdin(_)) => exec.close_stdin().await,
+                    Some(exec_request::Msg::Resize(r)) => exec.resize(tty_size(&Tty {
+                        rows: r.rows,
+                        cols: r.cols,
+                        term: String::new(),
+                    })),
                     Some(exec_request::Msg::Signal(s)) => {
                         if let Err(e) = exec.signal(s.number) {
                             if let Some(tx) = weak.upgrade() {
@@ -204,6 +232,65 @@ impl guest_server::Guest for GuestService {
             }
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    type ReadFileStream = FileStream;
+
+    async fn read_file(
+        &self,
+        req: Request<ReadFileRequest>,
+    ) -> Result<Response<FileStream>, Status> {
+        let r = req.into_inner();
+        // Errors before the first byte are the call's; open it here.
+        crate::files::stat(&r.path)?;
+        let (tx, rx) = mpsc::channel(4);
+        tokio::task::spawn_blocking(move || {
+            let res = crate::files::read(&r.path, r.offset, r.length, |data| {
+                tx.blocking_send(Ok(FileChunk { data })).is_ok()
+            });
+            if let Err(e) = res {
+                let _ = tx.blocking_send(Err(e.into()));
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn write_file(
+        &self,
+        req: Request<Streaming<WriteFileRequest>>,
+    ) -> Result<Response<WriteFileResponse>, Status> {
+        let mut input = req.into_inner();
+        let Some(write_file_request::Msg::Header(h)) = input.message().await?.and_then(|m| m.msg)
+        else {
+            return Err(invalid("the first message must be the header"));
+        };
+        let mut w = crate::files::Writer::create(&h.path, h.mode, &h.user)?;
+        while let Some(m) = input.message().await? {
+            match m.msg {
+                Some(write_file_request::Msg::Data(d)) => w.write(&d)?,
+                Some(write_file_request::Msg::Header(_)) => {
+                    return Err(invalid("a header after the first message"));
+                }
+                None => {}
+            }
+        }
+        // The client closed its side; the file is whole only if all of it
+        // came (a stream cut short may still end cleanly on this side).
+        if w.size() != h.size {
+            return Err(invalid(&format!(
+                "{} bytes came of {}: the file is left as it was",
+                w.size(),
+                h.size
+            )));
+        }
+        let size = tokio::task::spawn_blocking(move || w.finish())
+            .await
+            .map_err(|e| Status::internal(e.to_string()))??;
+        Ok(Response::new(WriteFileResponse { size }))
+    }
+
+    async fn stat_file(&self, req: Request<StatFileRequest>) -> Result<Response<FileInfo>, Status> {
+        Ok(Response::new(crate::files::stat(&req.into_inner().path)?))
     }
 
     async fn shutdown(

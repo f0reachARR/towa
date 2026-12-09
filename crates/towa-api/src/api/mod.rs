@@ -7,6 +7,7 @@ mod machines;
 mod nodes;
 mod principals;
 mod projects;
+mod sessions;
 
 use axum::Router;
 use axum::extract::FromRequestParts;
@@ -26,6 +27,8 @@ pub struct AppState {
     pub db: Db,
     /// Event streams open now.
     pub streams: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Signs data plane tokens; without it, no machine can be connected to.
+    pub signing_key: Option<std::sync::Arc<ed25519_dalek::SigningKey>>,
 }
 
 impl AppState {
@@ -33,7 +36,13 @@ impl AppState {
         AppState {
             db,
             streams: Default::default(),
+            signing_key: None,
         }
+    }
+
+    pub fn with_signing_key(mut self, key: ed25519_dalek::SigningKey) -> Self {
+        self.signing_key = Some(std::sync::Arc::new(key));
+        self
     }
 }
 
@@ -45,6 +54,7 @@ pub fn router(state: AppState) -> Router {
         .merge(images::routes())
         .merge(machines::routes())
         .merge(events::routes())
+        .merge(sessions::routes())
         .fallback(|| async { ApiError::not_found("route") })
         .with_state(state)
 }

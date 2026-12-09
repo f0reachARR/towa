@@ -21,6 +21,10 @@ struct Config {
     database_url: String,
     #[serde(default = "default_resync")]
     resync_secs: u64,
+    /// The key that signs data plane tokens (`towa-api keygen` makes one;
+    /// towa-node gets the public half). Without it, no machine can be
+    /// connected to.
+    data_signing_key_file: Option<std::path::PathBuf>,
 }
 
 fn default_resync() -> u64 {
@@ -33,7 +37,9 @@ fn fail(what: impl std::fmt::Display) -> ! {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: towa-api serve CONFIG.toml | towa-api bootstrap CONFIG.toml NAME");
+    eprintln!(
+        "usage: towa-api serve CONFIG.toml | towa-api bootstrap CONFIG.toml NAME | towa-api keygen KEYFILE"
+    );
     std::process::exit(2);
 }
 
@@ -61,8 +67,50 @@ async fn main() {
             eprintln!("operator {name} ({id})");
             println!("{}", token.token);
         }
+        ["keygen", path] => keygen(path),
         _ => usage(),
     }
+}
+
+/// A new data plane signing key in `path` (made, never overwritten, 0600);
+/// its public half on stdout, for towa-node's data_public_keys.
+fn keygen(path: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).unwrap_or_else(|e| fail(e));
+    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap_or_else(|e| fail(format!("{path}: {e}")));
+    writeln!(
+        f,
+        "{}",
+        towa_node_proto::data_token::signing_key_string(&key)
+    )
+    .unwrap_or_else(|e| fail(format!("{path}: {e}")));
+    println!(
+        "{}",
+        towa_node_proto::data_token::public_key_string(&key.verifying_key())
+    );
+}
+
+fn signing_key(path: &std::path::Path) -> ed25519_dalek::SigningKey {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
+    if meta.permissions().mode() & 0o077 != 0 {
+        fail(format!(
+            "{}: readable by others (chmod 600)",
+            path.display()
+        ));
+    }
+    let text =
+        std::fs::read_to_string(path).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
+    towa_node_proto::data_token::parse_signing_key(&text)
+        .unwrap_or_else(|| fail(format!("{}: not a signing key", path.display())))
 }
 
 async fn serve(cfg: Config) {
@@ -98,7 +146,12 @@ async fn serve(cfg: Config) {
         .await
         .unwrap_or_else(|e| fail(format!("{}: {e}", cfg.listen)));
     tracing::info!(listen = %cfg.listen, backend = ?db.backend, "towa-api started");
-    let app = router(AppState::new(db));
+    let mut state = AppState::new(db);
+    match &cfg.data_signing_key_file {
+        Some(p) => state = state.with_signing_key(signing_key(p)),
+        None => tracing::warn!("no data_signing_key_file: machines cannot be connected to"),
+    }
+    let app = router(state);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .unwrap_or_else(|e| fail(e));
     tokio::select! {

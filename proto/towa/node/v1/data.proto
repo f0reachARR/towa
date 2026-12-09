@@ -1,6 +1,6 @@
 // データプレーン：マシンの中の操作。上位層が towa-api の発行した短い期限のトークンで直接つなぐ。
-// トークンは gRPC のメタデータ "authorization: Bearer <token>" で渡す（段階 1d。段階 1a は試験用の固定の鍵）。
-// 段階 1a は Exec だけ。PTY、ファイル、ポートの転送は段階 1d で加える。
+// トークンは gRPC のメタデータ "authorization: Bearer <token>" で渡す（docs/design/machine-ops.md）。
+// 段階 1d で PTY セッションとファイルを加えた。ポートの転送はまだない。
 syntax = "proto3";
 
 package towa.node.v1;
@@ -9,6 +9,11 @@ service Data {
   // 最初のメッセージは start か attach。
   // exec のプロセスは接続が切れても動き続け、attach で出力の続きを読める。
   rpc Exec(stream ExecRequest) returns (stream ExecResponse);
+  // 位置と長さを指定して読む。
+  rpc ReadFile(ReadFileRequest) returns (stream FileChunk);
+  // 最初のメッセージが header、続けて data。一時ファイルに書いてから rename する。
+  rpc WriteFile(stream WriteFileRequest) returns (WriteFileResponse);
+  rpc StatFile(StatFileRequest) returns (FileInfo);
 }
 
 message ExecRequest {
@@ -18,7 +23,7 @@ message ExecRequest {
     bytes stdin = 3;
     CloseStdin close_stdin = 4;
     Signal signal = 5;
-    // 6: resize（段階 1d、PTY）
+    Resize resize = 6;               // tty のときだけ。
   }
 }
 
@@ -28,7 +33,18 @@ message ExecStart {
   map<string, string> env = 3;
   string cwd = 4;                    // 空ならユーザーのホーム。
   string user = 5;                   // 空なら Image の既定のユーザー（Image.user）。それも空なら root。
-  reserved 6;                        // tty（段階 1d）
+  Tty tty = 6;                       // あれば PTY セッション。出力は stdout の一本になる。
+}
+
+message Tty {
+  uint32 rows = 1;
+  uint32 cols = 2;
+  string term = 3;                   // 空なら "xterm-256color"。
+}
+
+message Resize {
+  uint32 rows = 1;
+  uint32 cols = 2;
 }
 
 message ExecAttach {
@@ -36,6 +52,8 @@ message ExecAttach {
   string exec_id = 2;
   uint64 stdout_offset = 3;          // この位置から読む。
   uint64 stderr_offset = 4;
+  // tty のとき、つないだクライアントの大きさ。大きさを一度変えて戻し、描き直させる。
+  Tty tty = 5;
 }
 
 message CloseStdin {}
@@ -75,4 +93,57 @@ message ExecExit {
     int32 code = 1;
     int32 signal = 2;
   }
+}
+
+message ReadFileRequest {
+  string machine_id = 1;
+  string path = 2;                   // 絶対パス。
+  uint64 offset = 3;
+  uint64 length = 4;                 // 0 なら終わりまで。
+}
+
+message FileChunk {
+  bytes data = 1;
+}
+
+message WriteFileRequest {
+  oneof msg {
+    WriteFileHeader header = 1;      // 最初のメッセージだけ。
+    bytes data = 2;
+  }
+}
+
+message WriteFileHeader {
+  string machine_id = 1;
+  string path = 2;                   // 絶対パス。ディレクトリはあること。
+  uint32 mode = 3;                   // 0 なら 0644。
+  string user = 4;                   // 持ち主。空なら root。
+  // 中身の大きさ。届いた大きさがこれと違えば（途中で切れたなど）、ファイルを置き換えない。
+  uint64 size = 5;
+}
+
+message WriteFileResponse {
+  uint64 size = 1;
+}
+
+message StatFileRequest {
+  string machine_id = 1;
+  string path = 2;
+}
+
+message FileInfo {
+  uint64 size = 1;
+  FileKind kind = 2;
+  uint32 mode = 3;                   // パーミッションのビット。
+  uint32 uid = 4;
+  uint32 gid = 5;
+  int64 mtime_ms = 6;
+}
+
+enum FileKind {
+  FILE_KIND_UNSPECIFIED = 0;
+  FILE_KIND_FILE = 1;
+  FILE_KIND_DIRECTORY = 2;
+  FILE_KIND_SYMLINK = 3;
+  FILE_KIND_OTHER = 4;
 }

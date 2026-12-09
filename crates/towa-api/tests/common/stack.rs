@@ -17,6 +17,11 @@ use towa_node::server::NodeService;
 use towa_node::store::Store;
 
 pub const CLASS: &str = "fake";
+
+/// towa-api's data plane key in the tests; towa-node has its public half.
+pub fn signing_key() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[9; 32])
+}
 pub const MIB: i64 = 1024 * 1024;
 
 pub struct TestNode {
@@ -53,6 +58,7 @@ impl TestNode {
         let cfg = NodeConfig {
             resync: Duration::from_millis(50),
             max_backoff: Duration::from_millis(200),
+            data_endpoint: format!("http://{}", self.addr),
             capacity: towa_node_proto::v1::Capacity {
                 vcpus: 64,
                 memory_bytes: 64 * 1024 * MIB as u64,
@@ -80,6 +86,11 @@ impl TestNode {
                 .await
                 .unwrap();
             let svc = NodeService::new(node.clone()).into_server();
+            let data = towa_node::data::DataService::new(
+                node.clone(),
+                vec![signing_key().verifying_key()],
+            )
+            .into_server();
             let mut listener = None;
             for _ in 0..50 {
                 match tokio::net::TcpListener::bind(addr).await {
@@ -94,6 +105,7 @@ impl TestNode {
             let _ = ready_tx.send(());
             let _ = tonic::transport::Server::builder()
                 .add_service(svc)
+                .add_service(data)
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await;
             drop(node);
@@ -151,7 +163,7 @@ impl TestApi {
     /// connections and the control loop, as a process that dies.
     pub async fn up(&mut self) {
         let (db, addr) = (self.db.clone(), self.addr);
-        let state = AppState::new(db.clone());
+        let state = AppState::new(db.clone()).with_signing_key(signing_key());
         self.streams = state.streams.clone();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

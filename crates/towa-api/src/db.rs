@@ -38,7 +38,8 @@ pub type Tx<'a> = sqlx::Transaction<'a, sqlx::Any>;
 
 /// The schema, version by version. Only types and syntax both databases
 /// take: one script serves both.
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE principals (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
@@ -174,7 +175,20 @@ CREATE TABLE events (
     token TEXT
 );
 CREATE INDEX events_project ON events (project, seq);
-"#];
+"#,
+    r#"
+CREATE TABLE leases (
+    id TEXT PRIMARY KEY,
+    machine TEXT NOT NULL,
+    project TEXT NOT NULL,
+    holder TEXT NOT NULL,
+    note TEXT NOT NULL,
+    expires_ms BIGINT NOT NULL,
+    created_ms BIGINT NOT NULL
+);
+CREATE INDEX leases_machine ON leases (machine, expires_ms);
+"#,
+];
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()

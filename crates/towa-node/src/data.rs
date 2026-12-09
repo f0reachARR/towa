@@ -1,38 +1,75 @@
-//! The data plane: exec in a running machine.
+//! The data plane: exec, PTY sessions and files in a running machine.
 //!
 //! towa-node keeps no exec state. It checks the token and the machine, then
 //! relays the stream to towa-guest-agent, which holds the exec ids and the
 //! output buffers. An exec therefore survives a towa-node restart.
+//!
+//! Tokens are signed by towa-api and checked here without asking it, when a
+//! stream opens (docs/design/machine-ops.md).
 
+use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::MetadataMap;
+use tonic::transport::Channel;
 use tonic::{Request, Response, Status, Streaming};
 use towa_guest_proto::v1 as guest;
 use towa_guest_proto::v1::guest_client::GuestClient;
+use towa_node_proto::data_token;
 use towa_node_proto::v1::data_server::{self, DataServer};
 use towa_node_proto::v1::{
-    ErrorDetail, ErrorKind, ExecExit, ExecRequest, ExecResponse, ExecStarted, Output, Signal,
-    exec_exit, exec_request, exec_response,
+    ErrorDetail, ErrorKind, ExecExit, ExecRequest, ExecResponse, ExecStarted, FileChunk, FileInfo,
+    Output, ReadFileRequest, Resize, Signal, StatFileRequest, Tty, WriteFileRequest,
+    WriteFileResponse, exec_exit, exec_request, exec_response, write_file_request,
 };
 
 use crate::node::Node;
 
+/// Streams one machine may have open at once.
+pub const MAX_STREAMS: usize = 64;
+
 pub struct DataService {
     node: Node,
-    /// Stage 1a: one fixed key for test clients. Stage 1d replaces it with
-    /// short-lived tokens issued by towa-api.
-    token: String,
+    /// towa-api's public keys (more than one while keys are changed).
+    keys: Vec<ed25519_dalek::VerifyingKey>,
+    open: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+/// One open stream of a machine, counted while it lives.
+struct Open {
+    open: Arc<Mutex<HashMap<String, usize>>>,
+    machine: String,
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        let mut open = self.open.lock().unwrap();
+        if let Some(n) = open.get_mut(&self.machine) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.machine);
+            }
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 impl DataService {
-    pub fn new(node: Node, token: impl Into<String>) -> Self {
+    pub fn new(node: Node, keys: Vec<ed25519_dalek::VerifyingKey>) -> Self {
         DataService {
             node,
-            token: token.into(),
+            keys,
+            open: Arc::default(),
         }
     }
 
@@ -40,22 +77,77 @@ impl DataService {
         DataServer::new(self)
     }
 
-    fn authorize(&self, metadata: &MetadataMap) -> Result<(), Status> {
+    /// The token allows `op` on `machine` of this node.
+    fn authorize(&self, metadata: &MetadataMap, machine: &str, op: &str) -> Result<(), Status> {
+        let unauthenticated =
+            |m: String| -> Status { ErrorDetail::new(ErrorKind::Unauthenticated, m).into() };
         let given = metadata
             .get("authorization")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "));
-        match given {
-            Some(t) if constant_time_eq(t.as_bytes(), self.token.as_bytes()) => Ok(()),
-            _ => Err(
-                ErrorDetail::new(ErrorKind::Unauthenticated, "a valid token is required").into(),
-            ),
-        }
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or_else(|| unauthenticated("a token is required".into()))?;
+        let claims = data_token::verify(
+            &self.keys,
+            given,
+            self.node.node_id(),
+            machine,
+            op,
+            now_ms(),
+        )
+        .map_err(|r| unauthenticated(r.to_string()))?;
+        tracing::info!(machine, op, token = %claims.token, authority = %claims.authority, "data plane stream");
+        Ok(())
     }
-}
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
+    /// Counts a new stream of `machine`, if it has room.
+    fn open(&self, machine: &str) -> Result<Open, Status> {
+        let mut open = self.open.lock().unwrap();
+        let n = open.entry(machine.to_owned()).or_default();
+        if *n >= MAX_STREAMS {
+            return Err(ErrorDetail::new(
+                ErrorKind::NoCapacity,
+                format!("{machine} has {MAX_STREAMS} streams open"),
+            )
+            .into());
+        }
+        *n += 1;
+        Ok(Open {
+            open: self.open.clone(),
+            machine: machine.to_owned(),
+        })
+    }
+
+    /// The machine's guest, if it can do `capability` (an older agent
+    /// would silently ignore what it does not know), and the Image's user.
+    async fn guest(
+        &self,
+        machine: &str,
+        capability: Option<&str>,
+    ) -> Result<(GuestClient<Channel>, String), Status> {
+        let (runtime, default_user) = self.node.running(machine)?;
+        let channel = runtime
+            .guest(machine)
+            .await
+            .map_err(|f| Status::from(f.detail))?;
+        let mut client = GuestClient::new(channel);
+        if let Some(cap) = capability {
+            let hello = client
+                .hello(guest::HelloRequest {
+                    machine_id: machine.into(),
+                })
+                .await
+                .map_err(from_guest)?
+                .into_inner();
+            if !hello.capabilities.iter().any(|c| c == cap) {
+                return Err(ErrorDetail::new(
+                    ErrorKind::Unsupported,
+                    format!("the machine's guest agent cannot do {cap}"),
+                )
+                .into());
+            }
+        }
+        Ok((client, default_user))
+    }
 }
 
 fn invalid(message: &str) -> Status {
@@ -85,6 +177,14 @@ fn from_guest(status: Status) -> Status {
     }
 }
 
+fn guest_tty(t: Tty) -> guest::Tty {
+    guest::Tty {
+        rows: t.rows,
+        cols: t.cols,
+        term: t.term,
+    }
+}
+
 fn to_guest(msg: exec_request::Msg) -> guest::exec_request::Msg {
     use guest::exec_request::Msg as G;
     match msg {
@@ -93,15 +193,18 @@ fn to_guest(msg: exec_request::Msg) -> guest::exec_request::Msg {
             env: s.env,
             cwd: s.cwd,
             user: s.user,
+            tty: s.tty.map(guest_tty),
         }),
         exec_request::Msg::Attach(a) => G::Attach(guest::ExecAttach {
             exec_id: a.exec_id,
             stdout_offset: a.stdout_offset,
             stderr_offset: a.stderr_offset,
+            tty: a.tty.map(guest_tty),
         }),
         exec_request::Msg::Stdin(d) => G::Stdin(d),
         exec_request::Msg::CloseStdin(_) => G::CloseStdin(guest::CloseStdin {}),
         exec_request::Msg::Signal(Signal { number }) => G::Signal(guest::Signal { number }),
+        exec_request::Msg::Resize(Resize { rows, cols }) => G::Resize(guest::Resize { rows, cols }),
     }
 }
 
@@ -131,7 +234,20 @@ fn guest_request(msg: exec_request::Msg) -> guest::ExecRequest {
     }
 }
 
+fn from_guest_info(i: guest::FileInfo) -> FileInfo {
+    FileInfo {
+        size: i.size,
+        // The kinds are numbered alike in both protocols.
+        kind: i.kind,
+        mode: i.mode,
+        uid: i.uid,
+        gid: i.gid,
+        mtime_ms: i.mtime_ms,
+    }
+}
+
 type ExecStream = Pin<Box<dyn Stream<Item = Result<ExecResponse, Status>> + Send>>;
+type FileStream = Pin<Box<dyn Stream<Item = Result<FileChunk, Status>> + Send>>;
 
 #[tonic::async_trait]
 impl data_server::Data for DataService {
@@ -141,29 +257,27 @@ impl data_server::Data for DataService {
         &self,
         req: Request<Streaming<ExecRequest>>,
     ) -> Result<Response<ExecStream>, Status> {
-        self.authorize(req.metadata())?;
+        let metadata = req.metadata().clone();
         let mut input = req.into_inner();
         let first = input.message().await?.and_then(|m| m.msg);
-        let machine_id = match &first {
-            Some(exec_request::Msg::Start(s)) => s.machine_id.clone(),
-            Some(exec_request::Msg::Attach(a)) => a.machine_id.clone(),
+        let (machine_id, tty) = match &first {
+            Some(exec_request::Msg::Start(s)) => (s.machine_id.clone(), s.tty.is_some()),
+            Some(exec_request::Msg::Attach(a)) => (a.machine_id.clone(), a.tty.is_some()),
             _ => return Err(invalid("the first message must be start or attach")),
         };
+        self.authorize(&metadata, &machine_id, "exec")?;
+        let opened = self.open(&machine_id)?;
         let mut first = first.expect("matched above");
 
-        let (runtime, default_user) = self.node.running(&machine_id)?;
+        let (mut client, default_user) = self.guest(&machine_id, tty.then_some("exec.tty")).await?;
         if let exec_request::Msg::Start(s) = &mut first
             && s.user.is_empty()
         {
             s.user = default_user;
         }
-        let channel = runtime
-            .guest(&machine_id)
-            .await
-            .map_err(|f| Status::from(f.detail))?;
         let (to_guest_tx, to_guest_rx) = mpsc::channel(16);
         to_guest_tx.send(guest_request(first)).await.ok();
-        let mut from_guest_stream = GuestClient::new(channel)
+        let mut from_guest_stream = client
             .exec(ReceiverStream::new(to_guest_rx))
             .await
             .map_err(from_guest)?
@@ -202,6 +316,7 @@ impl data_server::Data for DataService {
         // Output: ends the response when the guest's ends.
         tokio::spawn(async move {
             let _done = done_tx;
+            let _opened = opened;
             loop {
                 let next = tokio::select! {
                     m = from_guest_stream.message() => m,
@@ -223,5 +338,138 @@ impl data_server::Data for DataService {
             }
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    type ReadFileStream = FileStream;
+
+    async fn read_file(
+        &self,
+        req: Request<ReadFileRequest>,
+    ) -> Result<Response<FileStream>, Status> {
+        let metadata = req.metadata().clone();
+        let r = req.into_inner();
+        self.authorize(&metadata, &r.machine_id, "files")?;
+        let opened = self.open(&r.machine_id)?;
+        let (mut client, _) = self.guest(&r.machine_id, Some("files")).await?;
+        let mut from = client
+            .read_file(guest::ReadFileRequest {
+                path: r.path,
+                offset: r.offset,
+                length: r.length,
+            })
+            .await
+            .map_err(from_guest)?
+            .into_inner();
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let _opened = opened;
+            loop {
+                let next = tokio::select! {
+                    m = from.message() => m,
+                    _ = tx.closed() => return,
+                };
+                let item = match next {
+                    Ok(Some(c)) => Ok(FileChunk { data: c.data }),
+                    Ok(None) => return,
+                    Err(s) => Err(from_guest(s)),
+                };
+                let last = item.is_err();
+                if tx.send(item).await.is_err() || last {
+                    return;
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn write_file(
+        &self,
+        req: Request<Streaming<WriteFileRequest>>,
+    ) -> Result<Response<WriteFileResponse>, Status> {
+        let metadata = req.metadata().clone();
+        let mut input = req.into_inner();
+        let Some(write_file_request::Msg::Header(h)) = input.message().await?.and_then(|m| m.msg)
+        else {
+            return Err(invalid("the first message must be the header"));
+        };
+        self.authorize(&metadata, &h.machine_id, "files")?;
+        let _opened = self.open(&h.machine_id)?;
+        let (mut client, _) = self.guest(&h.machine_id, Some("files")).await?;
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(guest::WriteFileRequest {
+            msg: Some(guest::write_file_request::Msg::Header(
+                guest::WriteFileHeader {
+                    path: h.path,
+                    mode: h.mode,
+                    user: h.user,
+                    size: h.size,
+                },
+            )),
+        })
+        .await
+        .ok();
+        // The client's chunks go on to the guest. Only the clean end of the
+        // client's side ends the guest's: on a broken input, the guest call
+        // is dropped unfinished, and the guest leaves nothing.
+        let mut pump = tokio::spawn(async move {
+            loop {
+                match input.message().await {
+                    Ok(Some(WriteFileRequest {
+                        msg: Some(write_file_request::Msg::Data(d)),
+                    })) => {
+                        let m = guest::WriteFileRequest {
+                            msg: Some(guest::write_file_request::Msg::Data(d)),
+                        };
+                        if tx.send(m).await.is_err() {
+                            return Ok(tx);
+                        }
+                    }
+                    Ok(Some(WriteFileRequest {
+                        msg: Some(write_file_request::Msg::Header(_)),
+                    })) => return Err((invalid("a header after the first message"), tx)),
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Ok(tx),
+                    // The sender goes back with the error, so the guest does
+                    // not see a clean end before its call is cancelled.
+                    Err(s) => return Err((s, tx)),
+                }
+            }
+        });
+        let mut written = Box::pin(client.write_file(ReceiverStream::new(rx)));
+        tokio::select! {
+            r = &mut pump => match r.map_err(|e| Status::internal(e.to_string()))? {
+                // The sender is dropped here: the guest sees the end.
+                Ok(tx) => drop(tx),
+                Err((status, tx)) => {
+                    // The call first (cancelled, the guest keeps nothing),
+                    // then the sender.
+                    drop(written);
+                    drop(tx);
+                    return Err(status);
+                }
+            },
+            r = &mut written => {
+                // The guest answered before the input ended: its error.
+                pump.abort();
+                let r = r.map_err(from_guest)?;
+                return Ok(Response::new(WriteFileResponse { size: r.into_inner().size }));
+            }
+        }
+        let r = written.await.map_err(from_guest)?.into_inner();
+        Ok(Response::new(WriteFileResponse { size: r.size }))
+    }
+
+    async fn stat_file(&self, req: Request<StatFileRequest>) -> Result<Response<FileInfo>, Status> {
+        let metadata = req.metadata().clone();
+        let r = req.into_inner();
+        self.authorize(&metadata, &r.machine_id, "files")?;
+        let _opened = self.open(&r.machine_id)?;
+        let (mut client, _) = self.guest(&r.machine_id, Some("files")).await?;
+        let info = client
+            .stat_file(guest::StatFileRequest { path: r.path })
+            .await
+            .map_err(from_guest)?
+            .into_inner();
+        Ok(Response::new(from_guest_info(info)))
     }
 }

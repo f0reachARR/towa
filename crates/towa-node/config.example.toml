@@ -1,11 +1,12 @@
 # towa-node's configuration: the whole of it, in this one file.
 
 state_dir = "/var/lib/towa-node"
-# The node protocol, for towa-api. No mTLS yet (stage 1a): keep it private.
+# The node protocol, for towa-api. No mTLS yet (stage 4): loopback only.
 listen = "127.0.0.1:7440"
-# The data plane (exec), with the key in data_token_file (16+ characters).
+# The data plane (exec, PTY sessions, files), for tokens signed by towa-api.
 data_listen = "127.0.0.1:7441"
-data_token_file = "/etc/towa-node/data-token"
+# towa-api's public keys (`towa-api keygen` prints one).
+data_public_keys = ["<base64url public key>"]
 # Host-wide names (dm devices, jails, netns, cgroup) start with this.
 prefix = "towa"
 

@@ -30,7 +30,7 @@ pub use towa_node_proto::v1::{
 };
 
 pub const CLASS: &str = "fake";
-pub const TOKEN: &str = "test-token";
+pub use exec::{Data, public_key, token};
 
 pub struct Harness {
     pub config: Config,
@@ -40,7 +40,7 @@ pub struct Harness {
     pub node: Node,
     pub server: JoinHandle<()>,
     pub client: NodeClient<Channel>,
-    pub data: DataClient<Channel>,
+    pub data: Data,
 }
 
 pub fn config() -> Config {
@@ -56,12 +56,7 @@ pub async fn serve(
     runtime: Arc<FakeRuntime>,
     images: Arc<FakeImages>,
     config: Config,
-) -> (
-    Node,
-    JoinHandle<()>,
-    NodeClient<Channel>,
-    DataClient<Channel>,
-) {
+) -> (Node, JoinHandle<()>, NodeClient<Channel>, Data) {
     serve_any(db, vec![runtime], images, config).await
 }
 
@@ -71,19 +66,14 @@ pub async fn serve_any(
     runtimes: Vec<Arc<dyn towa_node::runtime::Runtime>>,
     images: Arc<dyn towa_node::runtime::ImageBackend>,
     config: Config,
-) -> (
-    Node,
-    JoinHandle<()>,
-    NodeClient<Channel>,
-    DataClient<Channel>,
-) {
+) -> (Node, JoinHandle<()>, NodeClient<Channel>, Data) {
     let node = Node::start(Store::open(db).unwrap(), runtimes, images, config)
         .await
         .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let svc = NodeService::new(node.clone()).into_server();
-    let data = DataService::new(node.clone(), TOKEN).into_server();
+    let data = DataService::new(node.clone(), vec![public_key()]).into_server();
     let server = tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(svc)
@@ -97,11 +87,15 @@ pub async fn serve_any(
         .connect()
         .await
         .unwrap();
+    let node_id = node.node_id().to_owned();
     (
         node,
         server,
         NodeClient::new(channel.clone()),
-        DataClient::new(channel),
+        Data {
+            client: DataClient::new(channel),
+            node_id,
+        },
     )
 }
 

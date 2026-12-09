@@ -172,3 +172,120 @@ async fn a_reader_that_leaves_a_silent_exec_frees_its_connection() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+#[tokio::test]
+async fn a_pty_session_resumes_where_it_was_left() {
+    let mut h = Harness::new().await;
+    running_machine(&mut h, "m").await;
+    cases::a_pty_session_resumes_where_it_was_left(&mut h.data, "m").await;
+}
+
+#[tokio::test]
+async fn coming_back_to_a_terminal_redraws_it() {
+    let mut h = Harness::new().await;
+    running_machine(&mut h, "m").await;
+    cases::coming_back_to_a_terminal_redraws_it(&mut h.data, "m").await;
+}
+
+#[tokio::test]
+async fn files_are_written_whole_and_read_in_parts() {
+    let mut h = Harness::new().await;
+    running_machine(&mut h, "m").await;
+    cases::files_are_written_whole_and_read_in_parts(&mut h.data, "m").await;
+}
+
+/// Tokens: checked when a stream opens, for this node, this machine and
+/// this operation, signed by towa-api's key, not expired.
+#[tokio::test]
+async fn the_data_plane_takes_only_tokens_meant_for_it() {
+    use towa_node_proto::data_token::{Claims, sign};
+    let mut h = Harness::new().await;
+    running_machine(&mut h, "m").await;
+    running_machine(&mut h, "other").await;
+    let node = h.data.node_id.clone();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let key = signing_key();
+    let forger = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+    let cases = [
+        (
+            "another machine's",
+            sign(&key, &Claims::new("other", &node, &["exec"], now, 60_000)),
+        ),
+        (
+            "another node's",
+            sign(
+                &key,
+                &Claims::new("m", "not-this-node", &["exec"], now, 60_000),
+            ),
+        ),
+        (
+            "expired",
+            sign(
+                &key,
+                &Claims::new("m", &node, &["exec"], now - 120_000, 60_000),
+            ),
+        ),
+        (
+            "for files only",
+            sign(&key, &Claims::new("m", &node, &["files"], now, 60_000)),
+        ),
+        (
+            "signed by another key",
+            sign(&forger, &Claims::new("m", &node, &["exec"], now, 60_000)),
+        ),
+    ];
+    for (what, t) in cases {
+        let e = open_with(&mut h.data, Some(&t), start("m", &["true"]))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.kind(), ErrorKind::Unauthenticated, "{what}");
+    }
+    // Files need "files".
+    let exec_only = sign(&key, &Claims::new("m", &node, &["exec"], now, 60_000));
+    let mut req = tonic::Request::new(towa_node_proto::v1::StatFileRequest {
+        machine_id: "m".into(),
+        path: "/".into(),
+    });
+    req.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {exec_only}").parse().unwrap(),
+    );
+    let e = status_error(h.data.client.stat_file(req).await.err().unwrap());
+    assert_eq!(e.kind(), ErrorKind::Unauthenticated);
+
+    // A stream opened before its token expired stays open past it.
+    let short = sign(&key, &Claims::new("m", &node, &["exec"], now, 1));
+    let mut s = open_with(&mut h.data, Some(&short), start("m", &["cat"]))
+        .await
+        .unwrap();
+    s.started().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    s.stdin("still\n").await;
+    s.read_until(|r| r.stdout_text() == "still\n").await;
+}
+
+/// A machine has at most MAX_STREAMS streams open at once.
+#[tokio::test]
+async fn a_machine_has_a_bounded_number_of_streams() {
+    let mut h = Harness::new().await;
+    running_machine(&mut h, "m").await;
+    let mut s = open(&mut h.data, start("m", &["cat"])).await.unwrap();
+    let id = s.started().await;
+    let mut open_ones = vec![s];
+    for _ in 1..towa_node::data::MAX_STREAMS {
+        open_ones.push(open(&mut h.data, attach("m", &id, 0, 0)).await.unwrap());
+    }
+    let e = open(&mut h.data, attach("m", &id, 0, 0))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.kind(), ErrorKind::NoCapacity);
+    // One closes: room for one more.
+    open_ones.pop();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    open(&mut h.data, attach("m", &id, 0, 0)).await.unwrap();
+}

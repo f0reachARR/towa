@@ -23,6 +23,9 @@ use crate::ids::{new_id, new_secret, sha256_hex};
 pub const SCOPES: &[&str] = &[
     "machines:read",
     "machines:write",
+    // Exec, PTY sessions and files in a machine: root in it, so apart from
+    // machines:write (docs/design/machine-ops.md).
+    "machines:exec",
     "images:write",
     "projects:admin",
     "tokens:write",

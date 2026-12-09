@@ -7,11 +7,13 @@
 //! still there and sees the gap in the offset.
 
 use std::collections::{HashMap, VecDeque};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::watch;
@@ -78,6 +80,130 @@ pub struct Spec {
     pub env: HashMap<String, String>,
     pub cwd: String,
     pub user: String,
+    /// A PTY session: the process gets a new terminal of this size as its
+    /// controlling terminal; its output is one stream (stdout).
+    pub tty: Option<TtySize>,
+    /// `TERM` for a PTY session.
+    pub term: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TtySize {
+    pub rows: u16,
+    pub cols: u16,
+}
+
+/// A PTY's master side, nonblocking, for tokio.
+struct Pty {
+    master: AsyncFd<OwnedFd>,
+    size: Mutex<TtySize>,
+}
+
+impl Pty {
+    fn open(size: TtySize) -> Result<(Pty, OwnedFd), ErrorDetail> {
+        let (mut m, mut s) = (0, 0);
+        let ws = libc::winsize {
+            ws_row: size.rows,
+            ws_col: size.cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: out-pointers to two ints and a valid winsize.
+        let rc =
+            unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), &ws) };
+        if rc != 0 {
+            return Err(error(
+                ErrorKind::SpawnFailed,
+                format!("openpty: {}", std::io::Error::last_os_error()),
+            ));
+        }
+        // SAFETY: openpty gave us these two descriptors.
+        let (master, slave) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
+        for fd in [&master, &slave] {
+            // SAFETY: fcntl on a descriptor we own.
+            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        // SAFETY: as above.
+        unsafe {
+            let fl = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+        // SAFETY: the descriptor is owned by the AsyncFd from here on and
+        // never duplicated or closed elsewhere while registered.
+        let master = unsafe { AsyncFd::register(master) }
+            .map_err(|e| error(ErrorKind::SpawnFailed, format!("the PTY: {e}")))?;
+        Ok((
+            Pty {
+                master,
+                size: Mutex::new(size),
+            },
+            slave,
+        ))
+    }
+
+    /// Sets the terminal's size; the foreground process gets SIGWINCH.
+    fn resize(&self, size: TtySize) {
+        let ws = libc::winsize {
+            ws_row: size.rows,
+            ws_col: size.cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: TIOCSWINSZ reads a winsize.
+        unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+        *self.size.lock().unwrap() = size;
+    }
+
+    async fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let mut ready = self.master.readable().await?;
+            match ready.try_io(|fd| {
+                // SAFETY: reading into a buffer we own.
+                let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if n < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            }) {
+                Ok(r) => return r,
+                Err(_would_block) => continue,
+            }
+        }
+    }
+
+    async fn write_all(&self, mut data: &[u8]) -> std::io::Result<()> {
+        while !data.is_empty() {
+            let mut ready = self.master.writable().await?;
+            match ready.try_io(|fd| {
+                // SAFETY: writing from a slice we hold.
+                let n = unsafe { libc::write(fd.as_raw_fd(), data.as_ptr().cast(), data.len()) };
+                if n < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            }) {
+                Ok(Ok(n)) => data = &data[n..],
+                Ok(Err(e)) => return Err(e),
+                Err(_would_block) => continue,
+            }
+        }
+        Ok(())
+    }
+
+    /// The terminal's end-of-file character (Ctrl-D unless changed).
+    fn veof(&self) -> u8 {
+        // SAFETY: tcgetattr fills a termios we own.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(self.master.as_raw_fd(), &mut t) == 0 {
+                t.c_cc[libc::VEOF]
+            } else {
+                4
+            }
+        }
+    }
 }
 
 fn error(kind: ErrorKind, message: impl Into<String>) -> ErrorDetail {
@@ -147,12 +273,47 @@ impl Execs {
             .env_clear()
             .env("PATH", DEFAULT_PATH)
             .env("HOME", &home)
-            .current_dir(&cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // Its own group, so a signal reaches what it started too.
-            .process_group(0);
+            .current_dir(&cwd);
+        let pty = match spec.tty {
+            None => {
+                cmd.stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    // Its own group, so a signal reaches what it started too.
+                    .process_group(0);
+                None
+            }
+            Some(size) => {
+                let (pty, slave) = Pty::open(size)?;
+                let dup = |fd: &OwnedFd| {
+                    fd.try_clone()
+                        .map_err(|e| error(ErrorKind::SpawnFailed, format!("the PTY: {e}")))
+                };
+                cmd.stdin(Stdio::from(dup(&slave)?))
+                    .stdout(Stdio::from(dup(&slave)?))
+                    .stderr(Stdio::from(slave))
+                    .env(
+                        "TERM",
+                        if spec.term.is_empty() {
+                            "xterm-256color"
+                        } else {
+                            &spec.term
+                        },
+                    );
+                // A session of its own (so also its own group), with the
+                // terminal as its controlling terminal.
+                // SAFETY: only async-signal-safe calls between fork and exec.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                Some(Arc::new(pty))
+            }
+        };
         if let Some(u) = &user {
             cmd.uid(u.uid)
                 .gid(u.gid)
@@ -167,9 +328,12 @@ impl Execs {
                 format!("cannot start {program}: {e}"),
             )
         })?;
+        // The slave's copies in this process close with the command, so the
+        // master reads EIO once the session's processes are gone.
+        drop(cmd);
         let pid = child.id().expect("a child that was just spawned has a pid") as i32;
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let stderr = child.stderr.take().expect("stderr is piped");
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         let cap = self.shared.config.buffer_bytes;
         let (changed, _) = watch::channel(());
         let exec = Arc::new(Exec {
@@ -181,6 +345,7 @@ impl Execs {
             }),
             changed,
             stdin: tokio::sync::Mutex::new(child.stdin.take()),
+            pty: pty.clone(),
         });
         self.shared
             .table
@@ -192,8 +357,14 @@ impl Execs {
         let shared = self.shared.clone();
         let e = exec.clone();
         tokio::spawn(async move {
-            let out = tokio::spawn(pump(e.clone(), Stream::Stdout, stdout));
-            let err = tokio::spawn(pump(e.clone(), Stream::Stderr, stderr));
+            let (out, err) = match (pty, stdout, stderr) {
+                (Some(p), _, _) => (tokio::spawn(pump_pty(e.clone(), p)), tokio::spawn(async {})),
+                (None, Some(o), Some(r)) => (
+                    tokio::spawn(pump(e.clone(), Stream::Stdout, o)),
+                    tokio::spawn(pump(e.clone(), Stream::Stderr, r)),
+                ),
+                _ => unreachable!("pipes or a PTY"),
+            };
             let (out_abort, err_abort) = (out.abort_handle(), err.abort_handle());
             let exit = match child.wait().await {
                 Ok(status) => {
@@ -270,6 +441,20 @@ async fn pump(exec: Arc<Exec>, stream: Stream, mut pipe: impl AsyncRead + Unpin)
     }
 }
 
+/// A PTY's output, into stdout. EIO (every slave closed) is the end.
+async fn pump_pty(exec: Arc<Exec>, pty: Arc<Pty>) {
+    let mut buf = vec![0; CHUNK];
+    loop {
+        match pty.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                exec.state.lock().unwrap().out[Stream::Stdout as usize].push(&buf[..n]);
+                exec.changed.send_replace(());
+            }
+        }
+    }
+}
+
 pub struct Exec {
     id: String,
     /// Also the process group.
@@ -277,6 +462,8 @@ pub struct Exec {
     state: Mutex<State>,
     changed: watch::Sender<()>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    /// A PTY session's terminal.
+    pty: Option<Arc<Pty>>,
 }
 
 struct State {
@@ -317,6 +504,10 @@ impl Exec {
     /// Writes to the process's stdin. Ignored once stdin is closed or the
     /// process stopped reading.
     pub async fn write_stdin(&self, data: &[u8]) {
+        if let Some(p) = &self.pty {
+            let _ = p.write_all(data).await;
+            return;
+        }
         let mut stdin = self.stdin.lock().await;
         if let Some(pipe) = stdin.as_mut()
             && pipe.write_all(data).await.is_err()
@@ -325,8 +516,44 @@ impl Exec {
         }
     }
 
+    /// Closes stdin; for a PTY session, sends the terminal's end of file.
     pub async fn close_stdin(&self) {
+        if let Some(p) = &self.pty {
+            let _ = p.write_all(&[p.veof()]).await;
+            return;
+        }
         self.stdin.lock().await.take();
+    }
+
+    pub fn is_tty(&self) -> bool {
+        self.pty.is_some()
+    }
+
+    /// A PTY session's new size. Ignored for an exec without one.
+    pub fn resize(&self, size: TtySize) {
+        if let Some(p) = &self.pty {
+            p.resize(size);
+        }
+    }
+
+    /// For a client that comes back to a PTY session: its size, and a
+    /// redraw. Full-screen programs draw again on SIGWINCH, but only if the
+    /// size they read differs from what they had, and two quick changes may
+    /// arrive as one: so the size changes, a moment passes, and it changes
+    /// to the client's.
+    pub async fn redraw(&self, size: TtySize) {
+        let Some(p) = &self.pty else { return };
+        let other = TtySize {
+            rows: size.rows,
+            cols: if size.cols > 1 {
+                size.cols - 1
+            } else {
+                size.cols + 1
+            },
+        };
+        p.resize(other);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        p.resize(size);
     }
 
     /// Sends `signal` to the process and what it started.
@@ -448,11 +675,11 @@ impl Ring {
     }
 }
 
-struct User {
-    name: String,
-    uid: u32,
-    gid: u32,
-    home: String,
+pub(crate) struct User {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub home: String,
 }
 
 fn lookup_group(group: &std::path::Path, name: &str) -> Result<u32, ErrorDetail> {
@@ -469,7 +696,7 @@ fn lookup_group(group: &std::path::Path, name: &str) -> Result<u32, ErrorDetail>
 /// A user as images name them: `name`, `uid`, `name:group` or `uid:gid`.
 /// A numeric uid need not be in passwd; a name must, and so must a group
 /// name in `group` beside it.
-fn lookup_user(passwd: &std::path::Path, spec: &str) -> Result<User, ErrorDetail> {
+pub(crate) fn lookup_user(passwd: &std::path::Path, spec: &str) -> Result<User, ErrorDetail> {
     let (who, group) = match spec.split_once(':') {
         Some((u, g)) => (u, Some(g)),
         None => (spec, None),
@@ -559,6 +786,41 @@ mod tests {
         let c = run_to_exit(&execs, &["printf", "0123456789abcdef"]).await;
         assert!(execs.get(b.id()).is_none());
         assert!(execs.get(c.id()).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_pty_session_echoes_and_reports_its_terminal() {
+        let execs = Execs::new(Config::default());
+        let e = execs
+            .start(Spec {
+                argv: vec!["sh".into()],
+                tty: Some(TtySize { rows: 24, cols: 80 }),
+                ..Default::default()
+            })
+            .unwrap();
+        e.write_stdin(b"stty size; exit 3\n").await;
+        let mut r = e.reader(0, 0).unwrap();
+        let mut out = vec![];
+        let exit = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match r.next().await {
+                    Some(Event::Output { data, stream, .. }) => {
+                        assert_eq!(stream, Stream::Stdout);
+                        out.extend(data);
+                    }
+                    Some(Event::Exit(x)) => return x,
+                    None => panic!("no exit"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out; read {:?}", String::from_utf8_lossy(&out)));
+        assert_eq!(exit, Exit::Code(3));
+        assert!(
+            String::from_utf8_lossy(&out).contains("24 80"),
+            "{:?}",
+            String::from_utf8_lossy(&out)
+        );
     }
 
     #[test]

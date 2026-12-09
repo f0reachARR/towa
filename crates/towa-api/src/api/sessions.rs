@@ -1,0 +1,280 @@
+//! Into a machine: data plane tokens, and Leases (docs/design/machine-ops.md).
+
+use axum::Router;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::{post, put};
+use serde_json::{Value, json};
+use sqlx::Row;
+use towa_node_proto::data_token;
+
+use super::images::owned;
+use super::{AppState, Reply, opt_field};
+use crate::auth::Caller;
+use crate::db::now_ms;
+use crate::error::{ApiError, ApiResult};
+use crate::events::emit;
+use crate::ids::new_id;
+
+/// How long a data plane token may be used to open a stream.
+pub const TOKEN_TTL_MS: i64 = 60_000;
+const OPS: &[&str] = &["exec", "files"];
+const MAX_LEASE_SECS: i64 = 7 * 24 * 3600;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/machines/{id}/connect", post(connect))
+        .route(
+            "/v1/machines/{id}/leases",
+            post(create_lease).get(list_leases),
+        )
+        .route("/v1/leases/{id}", put(renew_lease).delete(release_lease))
+}
+
+/// A token for the machine's node, and where that node's data plane is.
+/// Not idempotent: the answer is a credential, not kept anywhere.
+async fn connect(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    body: Option<axum::Json<Value>>,
+) -> ApiResult<Reply> {
+    let m = owned(&s, &caller, "machines", &id, "machines:exec").await?;
+    if m.get::<i64, _>("forgotten") != 0 {
+        return Err(ApiError::not_found("machine"));
+    }
+    let ops: Vec<String> = match body.as_ref().and_then(|b| b.get("ops")) {
+        None | Some(Value::Null) => OPS.iter().map(|s| s.to_string()).collect(),
+        Some(v) => serde_json::from_value(v.clone())
+            .ok()
+            .filter(|o: &Vec<String>| !o.is_empty() && o.iter().all(|x| OPS.contains(&x.as_str())))
+            .ok_or_else(|| ApiError::invalid("ops", "a list of exec and files"))?,
+    };
+    let key = s
+        .signing_key
+        .clone()
+        .ok_or_else(|| ApiError::precondition("towa-api has no data_signing_key_file"))?;
+    let node: String = m.get("node");
+    let n = sqlx::query("SELECT node_id, hello FROM nodes WHERE id = $1")
+        .bind(&node)
+        .fetch_one(&s.db.pool)
+        .await?;
+    let node_id: Option<String> = n.get("node_id");
+    let hello: Value = n
+        .get::<Option<String>, _>("hello")
+        .and_then(|h| serde_json::from_str(&h).ok())
+        .unwrap_or(Value::Null);
+    let (Some(node_id), Some(endpoint)) = (
+        node_id,
+        hello["data_endpoint"].as_str().filter(|e| !e.is_empty()),
+    ) else {
+        return Err(ApiError::precondition(
+            "the machine's node has not reported its data plane",
+        ));
+    };
+    let now = now_ms();
+    let ops_ref: Vec<&str> = ops.iter().map(String::as_str).collect();
+    let mut claims = data_token::Claims::new(&id, &node_id, &ops_ref, now, TOKEN_TTL_MS);
+    claims.token = caller.token.clone();
+    claims.authority = caller.authority.clone();
+    let token = data_token::sign(&key, &claims);
+    let project: String = m.get("project");
+    let mut tx = s.db.begin().await?;
+    emit(
+        &mut tx,
+        Some(&project),
+        "machine.connect",
+        &id,
+        json!({"ops": ops, "expires_ms": claims.exp}),
+        &caller.actor(),
+    )
+    .await?;
+    tx.commit().await?;
+    s.db.events.notify_waiters();
+    Ok(Reply(
+        StatusCode::OK,
+        json!({"machine": id, "endpoint": endpoint, "token": token, "expires_ms": claims.exp, "ops": ops}),
+    ))
+}
+
+fn ttl(body: &Value) -> ApiResult<i64> {
+    match body.get("ttl_secs") {
+        Some(v) if v.is_i64() && (1..=MAX_LEASE_SECS).contains(&v.as_i64().unwrap()) => {
+            Ok(v.as_i64().unwrap() * 1000)
+        }
+        _ => Err(ApiError::invalid(
+            "ttl_secs",
+            "a whole number of seconds, 1 to 7 days",
+        )),
+    }
+}
+
+fn lease_json(r: &sqlx::any::AnyRow) -> Value {
+    json!({
+        "id": r.get::<String, _>("id"),
+        "machine": r.get::<String, _>("machine"),
+        "holder": r.get::<String, _>("holder"),
+        "note": r.get::<String, _>("note"),
+        "expires_ms": r.get::<i64, _>("expires_ms"),
+        "created_ms": r.get::<i64, _>("created_ms"),
+    })
+}
+
+/// "This machine is in use" until the lease runs out or is released.
+async fn create_lease(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    axum::Json(body): axum::Json<Value>,
+) -> ApiResult<Reply> {
+    let m = owned(&s, &caller, "machines", &id, "machines:write").await?;
+    if m.get::<i64, _>("forgotten") != 0 {
+        return Err(ApiError::not_found("machine"));
+    }
+    let ttl = ttl(&body)?;
+    let note = opt_field(&body, "note")?.unwrap_or("").to_owned();
+    if note.len() > 200 {
+        return Err(ApiError::invalid("note", "at most 200 bytes"));
+    }
+    let project: String = m.get("project");
+    let lease = new_id("lse");
+    let now = now_ms();
+    let mut tx = s.db.begin().await?;
+    sqlx::query(
+        "INSERT INTO leases (id, machine, project, holder, note, expires_ms, created_ms) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(&lease)
+    .bind(&id)
+    .bind(&project)
+    .bind(&caller.holder)
+    .bind(&note)
+    .bind(now + ttl)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    emit(
+        &mut tx,
+        Some(&project),
+        "lease.created",
+        &lease,
+        json!({"machine": id, "expires_ms": now + ttl}),
+        &caller.actor(),
+    )
+    .await?;
+    let r = sqlx::query("SELECT * FROM leases WHERE id = $1")
+        .bind(&lease)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    s.db.events.notify_waiters();
+    Ok(Reply(StatusCode::CREATED, lease_json(&r)))
+}
+
+/// The leases still running (expiry is compared when read; nothing sweeps).
+async fn list_leases(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<axum::Json<Value>> {
+    owned(&s, &caller, "machines", &id, "machines:read").await?;
+    let rows = sqlx::query(
+        "SELECT * FROM leases WHERE machine = $1 AND expires_ms > $2 ORDER BY created_ms",
+    )
+    .bind(&id)
+    .bind(now_ms())
+    .fetch_all(&s.db.pool)
+    .await?;
+    Ok(axum::Json(
+        json!({"leases": rows.iter().map(lease_json).collect::<Vec<_>>()}),
+    ))
+}
+
+/// A lease and its machine, if the caller may change the machine.
+async fn lease(s: &AppState, caller: &Caller, id: &str) -> ApiResult<sqlx::any::AnyRow> {
+    let r = sqlx::query("SELECT * FROM leases WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&s.db.pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("lease"))?;
+    owned(
+        s,
+        caller,
+        "machines",
+        &r.get::<String, _>("machine"),
+        "machines:write",
+    )
+    .await
+    .map_err(|e| {
+        if e.kind == "NOT_FOUND" {
+            ApiError::not_found("lease")
+        } else {
+            e
+        }
+    })?;
+    Ok(r)
+}
+
+async fn renew_lease(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    axum::Json(body): axum::Json<Value>,
+) -> ApiResult<axum::Json<Value>> {
+    let r = lease(&s, &caller, &id).await?;
+    let ttl = ttl(&body)?;
+    let now = now_ms();
+    if r.get::<i64, _>("expires_ms") <= now {
+        return Err(ApiError::precondition(
+            "the lease has run out: make a new one",
+        ));
+    }
+    let project: String = r.get("project");
+    let mut tx = s.db.begin().await?;
+    sqlx::query("UPDATE leases SET expires_ms = $1 WHERE id = $2")
+        .bind(now + ttl)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    emit(
+        &mut tx,
+        Some(&project),
+        "lease.renewed",
+        &id,
+        json!({"expires_ms": now + ttl}),
+        &caller.actor(),
+    )
+    .await?;
+    let r = sqlx::query("SELECT * FROM leases WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    s.db.events.notify_waiters();
+    Ok(axum::Json(lease_json(&r)))
+}
+
+async fn release_lease(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let r = lease(&s, &caller, &id).await?;
+    let project: String = r.get("project");
+    let mut tx = s.db.begin().await?;
+    sqlx::query("DELETE FROM leases WHERE id = $1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    emit(
+        &mut tx,
+        Some(&project),
+        "lease.released",
+        &id,
+        json!({}),
+        &caller.actor(),
+    )
+    .await?;
+    tx.commit().await?;
+    s.db.events.notify_waiters();
+    Ok(StatusCode::NO_CONTENT)
+}

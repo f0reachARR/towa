@@ -8,11 +8,48 @@ use tonic::Streaming;
 use tonic::transport::Channel;
 use towa_node_proto::v1::data_client::DataClient;
 use towa_node_proto::v1::{
-    ErrorDetail, ExecAttach, ExecRequest, ExecResponse, ExecStart, OutputStream, exec_exit,
-    exec_request, exec_response,
+    ErrorDetail, ExecAttach, ExecRequest, ExecResponse, ExecStart, FileInfo, OutputStream,
+    ReadFileRequest, StatFileRequest, Tty, WriteFileHeader, WriteFileRequest, exec_exit,
+    exec_request, exec_response, write_file_request,
 };
 
-use super::TOKEN;
+use ed25519_dalek::SigningKey;
+use towa_node_proto::data_token;
+
+/// The test's stand-in for towa-api's signing key.
+pub fn signing_key() -> SigningKey {
+    SigningKey::from_bytes(&[42; 32])
+}
+
+pub fn public_key() -> ed25519_dalek::VerifyingKey {
+    signing_key().verifying_key()
+}
+
+/// A data plane token, as towa-api would sign it.
+pub fn token(node_id: &str, machine: &str, ops: &[&str]) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    data_token::sign(
+        &signing_key(),
+        &data_token::Claims::new(machine, node_id, ops, now, 60_000),
+    )
+}
+
+/// The data plane as the tests use it: the client, and the node's id for
+/// the tokens.
+#[derive(Clone)]
+pub struct Data {
+    pub client: DataClient<Channel>,
+    pub node_id: String,
+}
+
+impl Data {
+    pub fn token(&self, machine: &str) -> String {
+        token(&self.node_id, machine, &["exec", "files"])
+    }
+}
 
 pub struct Session {
     pub tx: Option<mpsc::Sender<ExecRequest>>,
@@ -24,7 +61,7 @@ pub fn status_error(s: tonic::Status) -> ErrorDetail {
 }
 
 pub async fn open_with(
-    data: &mut DataClient<Channel>,
+    data: &mut Data,
     token: Option<&str>,
     first: exec_request::Msg,
 ) -> Result<Session, ErrorDetail> {
@@ -35,15 +72,25 @@ pub async fn open_with(
         req.metadata_mut()
             .insert("authorization", format!("Bearer {t}").parse().unwrap());
     }
-    let rx = data.exec(req).await.map_err(status_error)?.into_inner();
+    let rx = data
+        .client
+        .exec(req)
+        .await
+        .map_err(status_error)?
+        .into_inner();
     Ok(Session { tx: Some(tx), rx })
 }
 
-pub async fn open(
-    data: &mut DataClient<Channel>,
-    first: exec_request::Msg,
-) -> Result<Session, ErrorDetail> {
-    open_with(data, Some(TOKEN), first).await
+/// Opens an exec stream with a token for the machine the first message
+/// names.
+pub async fn open(data: &mut Data, first: exec_request::Msg) -> Result<Session, ErrorDetail> {
+    let machine = match &first {
+        exec_request::Msg::Start(s) => s.machine_id.clone(),
+        exec_request::Msg::Attach(a) => a.machine_id.clone(),
+        _ => String::new(),
+    };
+    let t = data.token(&machine);
+    open_with(data, Some(&t), first).await
 }
 
 pub fn start(machine: &str, argv: &[&str]) -> exec_request::Msg {
@@ -60,6 +107,7 @@ pub fn attach(machine: &str, exec_id: &str, stdout: u64, stderr: u64) -> exec_re
         exec_id: exec_id.into(),
         stdout_offset: stdout,
         stderr_offset: stderr,
+        tty: None,
     })
 }
 
@@ -80,6 +128,16 @@ impl Read {
     }
     pub fn stderr_text(&self) -> String {
         Self::text(&self.stderr)
+    }
+    pub fn stdout_text_lossy(&self) -> String {
+        String::from_utf8_lossy(
+            &self
+                .stdout
+                .iter()
+                .flat_map(|(_, d)| d.clone())
+                .collect::<Vec<_>>(),
+        )
+        .into_owned()
     }
 }
 
@@ -120,7 +178,16 @@ impl Session {
     pub async fn read_until(&mut self, done: impl Fn(&Read) -> bool) -> Read {
         let mut r = Read::default();
         while !done(&r) {
-            match self.next().await.unwrap() {
+            let next = match tokio::time::timeout(Duration::from_secs(30), self.rx.message()).await
+            {
+                Err(_) => panic!(
+                    "timed out waiting for exec output; read so far: {r:?} ({:?})",
+                    r.stdout_text_lossy()
+                ),
+                Ok(Ok(m)) => Ok(m.and_then(|m| m.msg)),
+                Ok(Err(s)) => Err(status_error(s)),
+            };
+            match next.unwrap() {
                 Some(exec_response::Msg::Output(o)) => {
                     let chunks = match o.stream() {
                         OutputStream::Stdout => &mut r.stdout,
@@ -155,4 +222,131 @@ pub fn assert_contiguous(chunks: &[(u64, Vec<u8>)], from: u64) {
         assert_eq!(*offset, at, "a gap in the output: {chunks:?}");
         at += data.len() as u64;
     }
+}
+
+/// A PTY session's start.
+pub fn start_tty(machine: &str, argv: &[&str], rows: u32, cols: u32) -> exec_request::Msg {
+    exec_request::Msg::Start(ExecStart {
+        machine_id: machine.into(),
+        argv: argv.iter().map(|s| s.to_string()).collect(),
+        tty: Some(Tty {
+            rows,
+            cols,
+            term: String::new(),
+        }),
+        ..Default::default()
+    })
+}
+
+/// Back to a PTY session, at `offset`, with the client's size.
+pub fn attach_tty(
+    machine: &str,
+    exec_id: &str,
+    offset: u64,
+    rows: u32,
+    cols: u32,
+) -> exec_request::Msg {
+    exec_request::Msg::Attach(ExecAttach {
+        machine_id: machine.into(),
+        exec_id: exec_id.into(),
+        stdout_offset: offset,
+        stderr_offset: 0,
+        tty: Some(Tty {
+            rows,
+            cols,
+            term: String::new(),
+        }),
+    })
+}
+
+fn authorized<T>(data: &Data, machine: &str, msg: T) -> tonic::Request<T> {
+    let mut req = tonic::Request::new(msg);
+    req.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {}", data.token(machine)).parse().unwrap(),
+    );
+    req
+}
+
+/// Writes a whole file.
+pub async fn write_file(
+    data: &mut Data,
+    machine: &str,
+    path: &str,
+    content: &[u8],
+    mode: u32,
+) -> Result<u64, ErrorDetail> {
+    let mut msgs = vec![WriteFileRequest {
+        msg: Some(write_file_request::Msg::Header(WriteFileHeader {
+            machine_id: machine.into(),
+            path: path.into(),
+            mode,
+            user: String::new(),
+            size: content.len() as u64,
+        })),
+    }];
+    for c in content.chunks(100 * 1024) {
+        msgs.push(WriteFileRequest {
+            msg: Some(write_file_request::Msg::Data(c.to_vec())),
+        });
+    }
+    let req = authorized(data, machine, tokio_stream::iter(msgs));
+    Ok(data
+        .client
+        .write_file(req)
+        .await
+        .map_err(status_error)?
+        .into_inner()
+        .size)
+}
+
+pub async fn read_file(
+    data: &mut Data,
+    machine: &str,
+    path: &str,
+    offset: u64,
+    length: u64,
+) -> Result<Vec<u8>, ErrorDetail> {
+    let req = authorized(
+        data,
+        machine,
+        ReadFileRequest {
+            machine_id: machine.into(),
+            path: path.into(),
+            offset,
+            length,
+        },
+    );
+    let mut s = data
+        .client
+        .read_file(req)
+        .await
+        .map_err(status_error)?
+        .into_inner();
+    let mut out = vec![];
+    while let Some(c) = s.message().await.map_err(status_error)? {
+        out.extend(c.data);
+    }
+    Ok(out)
+}
+
+pub async fn stat_file(
+    data: &mut Data,
+    machine: &str,
+    path: &str,
+) -> Result<FileInfo, ErrorDetail> {
+    let req = authorized(
+        data,
+        machine,
+        StatFileRequest {
+            machine_id: machine.into(),
+            path: path.into(),
+        },
+    );
+    Ok(data
+        .client
+        .stat_file(req)
+        .await
+        .map_err(status_error)?
+        .into_inner())
 }

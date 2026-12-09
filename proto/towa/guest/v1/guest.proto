@@ -23,6 +23,10 @@ service Guest {
 
   // 最初のメッセージは start か attach。node の Data.Exec と同じ形だが、別の契約として持つ。
   rpc Exec(stream ExecRequest) returns (stream ExecResponse);
+  // ファイル。capabilities に "files" を申告したゲストだけ。
+  rpc ReadFile(ReadFileRequest) returns (stream FileChunk);
+  rpc WriteFile(stream WriteFileRequest) returns (WriteFileResponse);
+  rpc StatFile(StatFileRequest) returns (FileInfo);
 
   // ファイルシステムを書き出してから電源を切る。開いている exec の流れは、プロセスを止める前に切る
   // （towa-node は、マシンの停止で終わった流れを GUEST_UNREACHABLE として上位層に返す）。
@@ -99,6 +103,7 @@ message ExecRequest {
     bytes stdin = 3;
     CloseStdin close_stdin = 4;
     Signal signal = 5;
+    Resize resize = 6;
   }
 }
 
@@ -107,12 +112,25 @@ message ExecStart {
   map<string, string> env = 2;       // Configure の env に重ねる。
   string cwd = 3;
   string user = 4;                   // 空なら towa-guest-agent と同じユーザー。Image の既定のユーザーは towa-node が埋める。
+  Tty tty = 5;                       // capabilities に "exec.tty" を申告したゲストだけ。
+}
+
+message Tty {
+  uint32 rows = 1;
+  uint32 cols = 2;
+  string term = 3;
+}
+
+message Resize {
+  uint32 rows = 1;
+  uint32 cols = 2;
 }
 
 message ExecAttach {
   string exec_id = 1;
   uint64 stdout_offset = 2;
   uint64 stderr_offset = 3;
+  Tty tty = 4;                       // tty のとき、描き直させる大きさ。
 }
 
 message CloseStdin {}
@@ -171,4 +189,53 @@ enum ErrorKind {
   ERROR_KIND_EXEC_NOT_FOUND = 3;     // attach した exec_id がない（再起動で消えたなど）。
   ERROR_KIND_SPAWN_FAILED = 4;       // コマンドが見つからない、ユーザーがいないなど。
   ERROR_KIND_INTERNAL = 5;
+}
+
+message ReadFileRequest {
+  string path = 1;
+  uint64 offset = 2;
+  uint64 length = 3;
+}
+
+message FileChunk {
+  bytes data = 1;
+}
+
+message WriteFileRequest {
+  oneof msg {
+    WriteFileHeader header = 1;
+    bytes data = 2;
+  }
+}
+
+message WriteFileHeader {
+  string path = 1;
+  uint32 mode = 2;
+  string user = 3;
+  uint64 size = 4;                   // 届いた大きさがこれと違えば、置き換えない。
+}
+
+message WriteFileResponse {
+  uint64 size = 1;
+}
+
+message StatFileRequest {
+  string path = 1;
+}
+
+message FileInfo {
+  uint64 size = 1;
+  FileKind kind = 2;
+  uint32 mode = 3;
+  uint32 uid = 4;
+  uint32 gid = 5;
+  int64 mtime_ms = 6;
+}
+
+enum FileKind {
+  FILE_KIND_UNSPECIFIED = 0;
+  FILE_KIND_FILE = 1;
+  FILE_KIND_DIRECTORY = 2;
+  FILE_KIND_SYMLINK = 3;
+  FILE_KIND_OTHER = 4;
 }

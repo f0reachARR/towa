@@ -30,13 +30,14 @@ use towa_node_proto::v1::Capacity;
 struct Config {
     /// The state store and the image work area live here.
     state_dir: PathBuf,
-    /// The node protocol, for towa-api. Stage 1a has no mTLS yet: keep it on
-    /// a loopback or otherwise private address.
+    /// The node protocol, for towa-api. No mTLS until there are several
+    /// nodes (stage 4): a loopback address only.
     listen: SocketAddr,
-    /// The data plane (exec).
+    /// The data plane (exec, PTY sessions, files).
     data_listen: SocketAddr,
-    /// A file holding the data plane's key (stage 1a: one fixed key).
-    data_token_file: PathBuf,
+    /// towa-api's public keys for data plane tokens (`towa-api keygen`
+    /// prints one). More than one while keys are changed.
+    data_public_keys: Vec<String>,
     /// Host-wide names (dm devices, jails, netns, cgroup) start with this.
     prefix: String,
     capacity: CapacityConfig,
@@ -136,16 +137,20 @@ async fn main() {
     };
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
     let cfg: Config = toml::from_str(&text).unwrap_or_else(|e| fail(format!("{path}: {e}")));
-    // The node protocol has no authentication until mTLS (stage 1d).
+    // The node protocol has no authentication until mTLS (stage 4).
     if !cfg.listen.ip().is_loopback() {
         fail("listen must be a loopback address until the node protocol has mTLS");
     }
-    let token = std::fs::read_to_string(&cfg.data_token_file)
-        .unwrap_or_else(|e| fail(format!("{}: {e}", cfg.data_token_file.display())))
-        .trim()
-        .to_owned();
-    if token.len() < 16 {
-        fail("the data token must be at least 16 characters");
+    let keys: Vec<_> = cfg
+        .data_public_keys
+        .iter()
+        .map(|k| {
+            towa_node_proto::data_token::parse_public_key(k)
+                .unwrap_or_else(|| fail(format!("data_public_keys: {k:?} is not a public key")))
+        })
+        .collect();
+    if keys.is_empty() {
+        fail("data_public_keys: at least one key (towa-api keygen prints one)");
     }
 
     if cfg.firecracker.is_none() && cfg.gvisor.is_none() {
@@ -220,6 +225,7 @@ async fn main() {
             disk_bytes: cfg.capacity.disk_gib * 1024 * MIB,
             machines: cfg.capacity.machines,
         },
+        data_endpoint: format!("http://{}", cfg.data_listen),
         ..node::Config::default()
     };
     let node = Node::start(store, runtimes, images, node_cfg)
@@ -237,7 +243,7 @@ async fn main() {
         .add_service(NodeService::new(node.clone()).into_server())
         .serve_with_incoming(TcpListenerStream::new(control));
     let data = tonic::transport::Server::builder()
-        .add_service(DataService::new(node.clone(), token).into_server())
+        .add_service(DataService::new(node.clone(), keys).into_server())
         .serve_with_incoming(TcpListenerStream::new(data));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .unwrap_or_else(|e| fail(e));

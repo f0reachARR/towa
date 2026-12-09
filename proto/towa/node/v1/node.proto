@@ -53,6 +53,7 @@ message HelloResponse {
   repeated RuntimeClass runtime_classes = 5;
   StorageInfo storage = 6;
   Capacity capacity = 7;             // 総量。使用中の量は NodeStatus。
+  string data_endpoint = 8;          // データプレーン（Data）の宛先。
 }
 
 message RuntimeClass {

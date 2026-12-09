@@ -6,3 +6,7 @@ listen = "127.0.0.1:7400"
 # SQLite or PostgreSQL.
 database_url = "sqlite:///var/lib/towa-api/towa.db?mode=rwc"
 # database_url = "postgres://towa:secret@127.0.0.1/towa"
+# Signs data plane tokens (exec, PTY sessions, files). Make it with
+# `towa-api keygen /etc/towa-api/data.key`; put the printed public key in
+# each towa-node's data_public_keys.
+data_signing_key_file = "/etc/towa-api/data.key"

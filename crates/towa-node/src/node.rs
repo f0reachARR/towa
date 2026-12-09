@@ -34,6 +34,8 @@ pub struct Config {
     /// How long finished operations stay in `GetState`.
     pub operation_retention: Duration,
     pub event_history: usize,
+    /// The data plane's address, told to towa-api in Hello.
+    pub data_endpoint: String,
 }
 
 impl Default for Config {
@@ -50,6 +52,7 @@ impl Default for Config {
             max_backoff: Duration::from_secs(60),
             operation_retention: Duration::from_secs(3600),
             event_history: 4096,
+            data_endpoint: String::new(),
         }
     }
 }
@@ -220,12 +223,17 @@ impl Node {
         HelloResponse {
             node_id: self.inner.node_id.clone(),
             node_version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec!["image.import.oci".into()],
+            capabilities: vec![
+                "image.import.oci".into(),
+                "data.exec.tty".into(),
+                "data.files".into(),
+            ],
             runtime_classes: classes,
             storage: Some(StorageInfo {
                 capabilities: self.inner.config.storage_capabilities.clone(),
             }),
             capacity: Some(self.inner.config.capacity),
+            data_endpoint: self.inner.config.data_endpoint.clone(),
         }
     }
 

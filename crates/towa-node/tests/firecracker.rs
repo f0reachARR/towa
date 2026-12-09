@@ -277,7 +277,7 @@ struct Fc {
     node: Node,
     server: tokio::task::JoinHandle<()>,
     client: NodeClient<Channel>,
-    data: DataClient<Channel>,
+    data: Data,
 }
 
 fn fc_node_config() -> Config {
@@ -310,12 +310,7 @@ impl Fetch for TestFetch {
 async fn serve_fc(
     host: &Host,
     db: &Path,
-) -> (
-    Node,
-    tokio::task::JoinHandle<()>,
-    NodeClient<Channel>,
-    DataClient<Channel>,
-) {
+) -> (Node, tokio::task::JoinHandle<()>, NodeClient<Channel>, Data) {
     // Store first, so the node id exists before the pool is stamped.
     Store::open(db).unwrap().node_id().unwrap();
     let pool = Arc::new(
@@ -1083,15 +1078,14 @@ async fn the_daemon_leaves_its_machines_running_when_killed() {
             .unwrap()
     };
     let (listen, data_listen) = (free(), free());
-    let token = "a-test-token-of-enough-length";
-    std::fs::write(host.dir.join("token"), token).unwrap();
+    let public_key = towa_node_proto::data_token::public_key_string(&public_key());
     let bin_dir = env("TOWA_FC_BIN");
     let config = format!(
         r#"
 state_dir = "{d}/state"
 listen = "{listen}"
 data_listen = "{data_listen}"
-data_token_file = "{d}/token"
+data_public_keys = ["{public_key}"]
 prefix = "{p}"
 [capacity]
 vcpus = 4
@@ -1158,7 +1152,15 @@ log_dir = "{d}/log"
                     .connect()
                     .await
             {
-                return (NodeClient::new(ch), DataClient::new(dch));
+                let mut client = NodeClient::new(ch);
+                let Ok(hello) = client.hello(HelloRequest::default()).await else {
+                    continue;
+                };
+                let data = Data {
+                    client: DataClient::new(dch),
+                    node_id: hello.into_inner().node_id,
+                };
+                return (client, data);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1260,9 +1262,9 @@ log_dir = "{d}/log"
         Box::new(|s| machine(s, "m").is_some_and(|m| reconciled(m, 1, Phase::Running))),
     )
     .await;
-    let open_tok = |data: &mut DataClient<Channel>, first| {
+    let open_tok = |data: &mut Data, first| {
         let mut data = data.clone();
-        async move { open_with(&mut data, Some(token), first).await }
+        async move { open(&mut data, first).await }
     };
     let mut s = open_tok(&mut data, start("m", &["cat"])).await.unwrap();
     let id = s.started().await;

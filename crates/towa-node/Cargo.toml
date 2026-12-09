@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 async-trait = "0.1.92"
+ed25519-dalek = "3.0.0"
 hex = "0.4.3"
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 libc = "0.2.191"

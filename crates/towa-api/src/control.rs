@@ -197,6 +197,7 @@ async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
         "runtime_classes": hello.runtime_classes.iter()
             .map(|c| json!({"name": c.name, "capabilities": c.capabilities}))
             .collect::<Vec<_>>(),
+        "data_endpoint": hello.data_endpoint,
         "capacity": hello.capacity.map(|c| json!({
             "vcpus": c.vcpus, "memory_bytes": c.memory_bytes, "disk_bytes": c.disk_bytes, "machines": c.machines,
         })),

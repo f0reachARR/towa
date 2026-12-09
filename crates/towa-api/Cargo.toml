@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 axum = "0.8.9"
+ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
 futures-util = "0.3.34"
 getrandom = "0.4.4"
 hex = "0.4.3"

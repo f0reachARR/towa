@@ -5,12 +5,15 @@ use std::time::Duration;
 
 use tonic::transport::Channel;
 use towa_node_proto::v1::data_client::DataClient;
-use towa_node_proto::v1::{CloseStdin, ErrorKind, ExecStart, Signal, exec_exit, exec_request};
+use towa_node_proto::v1::{
+    CloseStdin, ErrorKind, ExecStart, FileKind, Resize, Signal, exec_exit, exec_request,
+    write_file_request,
+};
 
 use super::exec::*;
 
 /// Every case, one after the other, on one machine.
-pub async fn all(data: &mut DataClient<Channel>, m: &str) {
+pub async fn all(data: &mut Data, m: &str) {
     eprintln!("exec case: exec_runs_a_command_and_reports_its_exit");
     exec_runs_a_command_and_reports_its_exit(data, m).await;
     eprintln!("exec case: env_and_cwd_reach_the_process");
@@ -27,9 +30,15 @@ pub async fn all(data: &mut DataClient<Channel>, m: &str) {
     closing_the_sending_side_does_not_end_the_exec(data, m).await;
     eprintln!("exec case: exec_rejects_bad_requests");
     exec_rejects_bad_requests(data, m).await;
+    eprintln!("exec case: a_pty_session_resumes_where_it_was_left");
+    a_pty_session_resumes_where_it_was_left(data, m).await;
+    eprintln!("exec case: coming_back_to_a_terminal_redraws_it");
+    coming_back_to_a_terminal_redraws_it(data, m).await;
+    eprintln!("exec case: files_are_written_whole_and_read_in_parts");
+    files_are_written_whole_and_read_in_parts(data, m).await;
 }
 
-pub async fn exec_runs_a_command_and_reports_its_exit(data: &mut DataClient<Channel>, m: &str) {
+pub async fn exec_runs_a_command_and_reports_its_exit(data: &mut Data, m: &str) {
     let mut s = open(
         data,
         start(m, &["sh", "-c", "echo out; echo err >&2; exit 3"]),
@@ -45,7 +54,7 @@ pub async fn exec_runs_a_command_and_reports_its_exit(data: &mut DataClient<Chan
     assert_eq!(r.exit, Some(exec_exit::Status::Code(3)));
 }
 
-pub async fn env_and_cwd_reach_the_process(data: &mut DataClient<Channel>, m: &str) {
+pub async fn env_and_cwd_reach_the_process(data: &mut Data, m: &str) {
     let mut s = open(
         data,
         exec_request::Msg::Start(ExecStart {
@@ -53,7 +62,7 @@ pub async fn env_and_cwd_reach_the_process(data: &mut DataClient<Channel>, m: &s
             argv: vec!["sh".into(), "-c".into(), "echo $GREETING; pwd".into()],
             env: [("GREETING".to_string(), "hi".to_string())].into(),
             cwd: "/".into(),
-            user: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -64,10 +73,7 @@ pub async fn env_and_cwd_reach_the_process(data: &mut DataClient<Channel>, m: &s
     assert_eq!(r.exit, Some(exec_exit::Status::Code(0)));
 }
 
-pub async fn attach_reads_on_from_the_offsets_and_shares_stdin(
-    data: &mut DataClient<Channel>,
-    m: &str,
-) {
+pub async fn attach_reads_on_from_the_offsets_and_shares_stdin(data: &mut Data, m: &str) {
     let mut s = open(data, start(m, &["cat"])).await.unwrap();
     let id = s.started().await;
     s.stdin("one\n").await;
@@ -86,7 +92,7 @@ pub async fn attach_reads_on_from_the_offsets_and_shares_stdin(
     assert_eq!(r.exit, Some(exec_exit::Status::Code(0)));
 }
 
-pub async fn output_written_while_nobody_reads_is_kept(data: &mut DataClient<Channel>, m: &str) {
+pub async fn output_written_while_nobody_reads_is_kept(data: &mut Data, m: &str) {
     let mut s = open(data, start(m, &["sh", "-c", "echo early; exec cat"]))
         .await
         .unwrap();
@@ -103,10 +109,7 @@ pub async fn output_written_while_nobody_reads_is_kept(data: &mut DataClient<Cha
     );
 }
 
-pub async fn a_finished_exec_still_gives_its_output_and_exit(
-    data: &mut DataClient<Channel>,
-    m: &str,
-) {
+pub async fn a_finished_exec_still_gives_its_output_and_exit(data: &mut Data, m: &str) {
     let mut s = open(data, start(m, &["sh", "-c", "echo done"]))
         .await
         .unwrap();
@@ -129,7 +132,7 @@ pub async fn a_finished_exec_still_gives_its_output_and_exit(
     assert_eq!(e.kind(), ErrorKind::InvalidArgument);
 }
 
-pub async fn a_signal_reaches_the_process(data: &mut DataClient<Channel>, m: &str) {
+pub async fn a_signal_reaches_the_process(data: &mut Data, m: &str) {
     let mut s = open(data, start(m, &["sleep", "30"])).await.unwrap();
     s.started().await;
     s.send(exec_request::Msg::Signal(Signal { number: 15 }))
@@ -140,10 +143,7 @@ pub async fn a_signal_reaches_the_process(data: &mut DataClient<Channel>, m: &st
     );
 }
 
-pub async fn closing_the_sending_side_does_not_end_the_exec(
-    data: &mut DataClient<Channel>,
-    m: &str,
-) {
+pub async fn closing_the_sending_side_does_not_end_the_exec(data: &mut Data, m: &str) {
     let mut s = open(data, start(m, &["sh", "-c", "sleep 0.2; echo late"]))
         .await
         .unwrap();
@@ -154,7 +154,7 @@ pub async fn closing_the_sending_side_does_not_end_the_exec(
     assert_eq!(r.exit, Some(exec_exit::Status::Code(0)));
 }
 
-pub async fn exec_rejects_bad_requests(data: &mut DataClient<Channel>, m: &str) {
+pub async fn exec_rejects_bad_requests(data: &mut Data, m: &str) {
     for token in [None, Some("wrong")] {
         let e = open_with(data, token, start(m, &["true"]))
             .await
@@ -193,4 +193,152 @@ pub async fn exec_rejects_bad_requests(data: &mut DataClient<Channel>, m: &str) 
     s.send(start(m, &["true"])).await;
     let e = s.next().await.err().unwrap();
     assert_eq!(e.kind(), ErrorKind::InvalidArgument);
+}
+
+/// A PTY session: a terminal of its own, input echoed, its size settable,
+/// and the output read on from where a client left it.
+pub async fn a_pty_session_resumes_where_it_was_left(data: &mut Data, m: &str) {
+    let mut s = open(data, start_tty(m, &["sh"], 24, 80)).await.unwrap();
+    let id = s.started().await;
+    s.stdin("tty; stty size; echo $TERM\n").await;
+    let r = s
+        .read_until(|r| r.stdout_text().contains("xterm-256color\r\n"))
+        .await;
+    let text = r.stdout_text();
+    assert!(
+        text.contains("/dev/pts/") && text.contains("24 80"),
+        "{text:?}"
+    );
+    assert!(r.stderr.is_empty(), "a terminal has one output");
+    let seen: u64 = r.stdout.iter().map(|(_, d)| d.len() as u64).sum();
+    s.send(exec_request::Msg::Resize(Resize {
+        rows: 40,
+        cols: 120,
+    }))
+    .await;
+    // Gone while the shell writes on (once the terminal has echoed the
+    // line, so the shell has it).
+    s.stdin("sleep 0.3; echo after-$((6*7))\n").await;
+    let r = s.read_until(|r| r.stdout_text().contains("$((6*7))")).await;
+    let seen = seen + r.stdout.iter().map(|(_, d)| d.len() as u64).sum::<u64>();
+    drop(s);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let mut s = open(data, attach_tty(m, &id, seen, 40, 120)).await.unwrap();
+    let r = s.read_until(|r| r.stdout_text().contains("after-42")).await;
+    assert_eq!(r.stdout[0].0, seen, "not read on from where it was left");
+    // After the redraw (the size changes and comes back to the client's).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s.stdin("stty size\n").await;
+    s.read_until(|r| r.stdout_text().contains("40 120")).await;
+    // The terminal's end of file ends the shell.
+    s.send(exec_request::Msg::CloseStdin(CloseStdin {})).await;
+    let r = s.read_to_exit().await;
+    assert_eq!(r.exit, Some(exec_exit::Status::Code(0)));
+}
+
+/// Full-screen programs draw again on SIGWINCH when the size they read has
+/// changed; coming back to a terminal sends them one, even at the same size.
+pub async fn coming_back_to_a_terminal_redraws_it(data: &mut Data, m: &str) {
+    let script = "trap 'echo winch $(stty size)' WINCH; echo ready; while :; do sleep 0.05; done";
+    let mut s = open(data, start_tty(m, &["bash", "-c", script], 30, 100))
+        .await
+        .unwrap();
+    let id = s.started().await;
+    let r = s.read_until(|r| r.stdout_text().contains("ready")).await;
+    let seen: u64 = r.stdout.iter().map(|(_, d)| d.len() as u64).sum();
+    drop(s);
+    let mut s = open(data, attach_tty(m, &id, seen, 30, 100)).await.unwrap();
+    s.read_until(|r| r.stdout_text().contains("winch 30 100"))
+        .await;
+    s.send(exec_request::Msg::Signal(Signal { number: 9 }))
+        .await;
+    s.read_to_exit().await;
+}
+
+/// Files: written whole (never half), read in parts, stat'ed; a write cut
+/// short leaves nothing.
+pub async fn files_are_written_whole_and_read_in_parts(data: &mut Data, m: &str) {
+    let dir = format!("/tmp/towa-files-{}", std::process::id());
+    let mut s = open(data, start(m, &["mkdir", "-p", &dir])).await.unwrap();
+    s.started().await;
+    s.read_to_exit().await;
+    let path = format!("{dir}/f");
+    // Bigger than a chunk, with every byte value.
+    let content: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    assert_eq!(
+        write_file(data, m, &path, &content, 0o640).await.unwrap(),
+        300_000
+    );
+    assert_eq!(read_file(data, m, &path, 0, 0).await.unwrap(), content);
+    assert_eq!(
+        read_file(data, m, &path, 1000, 10).await.unwrap(),
+        content[1000..1010]
+    );
+    let st = stat_file(data, m, &path).await.unwrap();
+    assert_eq!(
+        (st.size, st.mode, st.kind()),
+        (300_000, 0o640, FileKind::File)
+    );
+    assert_eq!(
+        stat_file(data, m, &dir).await.unwrap().kind(),
+        FileKind::Directory
+    );
+    let e = read_file(data, m, &format!("{dir}/none"), 0, 0)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.kind(), ErrorKind::InvalidArgument);
+    let e = write_file(data, m, "relative", b"x", 0)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.kind(), ErrorKind::InvalidArgument);
+
+    // Cut short: the call goes away mid-file.
+    let mut client = data.client.clone();
+    let token = data.token(m);
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let header = towa_node_proto::v1::WriteFileRequest {
+        msg: Some(write_file_request::Msg::Header(
+            towa_node_proto::v1::WriteFileHeader {
+                machine_id: m.into(),
+                path: path.clone(),
+                mode: 0,
+                user: String::new(),
+                size: 300_000,
+            },
+        )),
+    };
+    tx.send(header).await.unwrap();
+    tx.send(towa_node_proto::v1::WriteFileRequest {
+        msg: Some(write_file_request::Msg::Data(b"partial".to_vec())),
+    })
+    .await
+    .unwrap();
+    let call = tokio::spawn(async move {
+        let mut req = tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(rx));
+        req.metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        client.write_file(req).await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    call.abort();
+    let _ = call.await;
+    drop(tx);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        read_file(data, m, &path, 0, 0).await.unwrap(),
+        content,
+        "a cut write replaced it"
+    );
+    let mut s = open(data, start(m, &["ls", "-A", &dir])).await.unwrap();
+    s.started().await;
+    assert_eq!(
+        s.read_to_exit().await.stdout_text(),
+        "f\n",
+        "a temporary file stayed"
+    );
+    let mut s = open(data, start(m, &["rm", "-r", &dir])).await.unwrap();
+    s.started().await;
+    s.read_to_exit().await;
 }
