@@ -1,0 +1,8 @@
+# buf: only the compatibility check (docs/design/protocols.md). Lint rules
+# are not applied: the message names follow the design, not buf's style.
+version: v2
+modules:
+  - path: proto
+breaking:
+  use:
+    - FILE
