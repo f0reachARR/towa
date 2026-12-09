@@ -7,8 +7,22 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
+axum = "0.8.9"
+futures-util = "0.3.34"
+getrandom = "0.4.4"
+hex = "0.4.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = ["any", "sqlite", "postgres", "runtime-tokio", "migrate"] }
+subtle = "2.6.1"
 tokio = { version = "1.54.1", features = ["full"] }
+tokio-stream = "0.1.19"
+toml = "1.2.3"
+tonic = "0.14.9"
+towa-node-proto = { version = "0.0.0", path = "../towa-node-proto" }
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
 
 [lints]
 workspace = true

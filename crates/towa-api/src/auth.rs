@@ -1,0 +1,468 @@
+//! Principals, tokens and the permission check (docs/design/api.md,
+//! "認証と権限").
+//!
+//! A token has two principals: the authority, whose permissions bound what
+//! the token may do, and the holder, who presents it (the same for an
+//! ordinary token; a service holding a user's delegation for a delegated
+//! one). A token made from a token only narrows: scopes a subset, expiry no
+//! later, projects a subset; the holder may change, the authority never.
+//! Revoking a token ends every token made from it: the chain is walked at
+//! every use.
+
+use std::collections::BTreeSet;
+
+use serde::Serialize;
+use sqlx::Row;
+use subtle::ConstantTimeEq;
+
+use crate::db::{Db, Tx, flag, now_ms};
+use crate::error::{ApiError, ApiResult};
+use crate::events::Actor;
+use crate::ids::{new_id, new_secret, sha256_hex};
+
+pub const SCOPES: &[&str] = &[
+    "machines:read",
+    "machines:write",
+    "images:write",
+    "projects:admin",
+    "tokens:write",
+    "operator",
+];
+
+/// A role in a project; each includes the ones before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Viewer,
+    Member,
+    Admin,
+}
+
+impl Role {
+    pub fn parse(s: &str) -> Option<Role> {
+        match s {
+            "viewer" => Some(Role::Viewer),
+            "member" => Some(Role::Member),
+            "admin" => Some(Role::Admin),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Viewer => "viewer",
+            Role::Member => "member",
+            Role::Admin => "admin",
+        }
+    }
+}
+
+/// The role each scope needs in the project it acts on.
+pub fn role_for(scope: &str) -> Role {
+    match scope {
+        "machines:read" => Role::Viewer,
+        "projects:admin" => Role::Admin,
+        _ => Role::Member,
+    }
+}
+
+/// Who calls, from a valid token.
+#[derive(Clone, Debug)]
+pub struct Caller {
+    pub token: String,
+    pub authority: String,
+    pub holder: String,
+    pub operator: bool,
+    pub scopes: BTreeSet<String>,
+    /// None: every project the authority may use.
+    pub projects: Option<BTreeSet<String>>,
+    pub expires_ms: Option<i64>,
+}
+
+impl Caller {
+    pub fn actor(&self) -> Actor {
+        Actor {
+            authority: Some(self.authority.clone()),
+            holder: Some(self.holder.clone()),
+            token: Some(self.token.clone()),
+        }
+    }
+
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.contains(scope)
+    }
+
+    pub fn require_scope(&self, scope: &str) -> ApiResult<()> {
+        if self.has_scope(scope) {
+            Ok(())
+        } else {
+            Err(ApiError::denied(format!(
+                "the token lacks the scope {scope}"
+            )))
+        }
+    }
+
+    /// An operator's action: the scope, and an operator as the authority.
+    pub fn require_operator(&self) -> ApiResult<()> {
+        self.require_scope("operator")?;
+        if !self.operator {
+            return Err(ApiError::denied("only an operator may do this"));
+        }
+        Ok(())
+    }
+
+    /// `scope` in `project`: the token's scope and project restriction, and
+    /// the authority's role there (operators have every role).
+    pub async fn require(&self, db: &Db, project: &str, scope: &str) -> ApiResult<()> {
+        self.require_scope(scope)?;
+        if let Some(p) = &self.projects
+            && !p.contains(project)
+        {
+            return Err(ApiError::denied("the token does not reach this project"));
+        }
+        if self.operator && self.has_scope("operator") {
+            return Ok(());
+        }
+        let role = sqlx::query("SELECT role FROM members WHERE project = $1 AND principal = $2")
+            .bind(project)
+            .bind(&self.authority)
+            .fetch_optional(&db.pool)
+            .await?
+            .and_then(|r| Role::parse(&r.get::<String, _>(0)));
+        match role {
+            Some(r) if r >= role_for(scope) => Ok(()),
+            // Not telling apart "no such project" and "not yours".
+            _ => Err(ApiError::not_found("project")),
+        }
+    }
+
+    /// The projects this caller can see.
+    pub async fn visible_projects(&self, db: &Db) -> ApiResult<Vec<String>> {
+        let all: Vec<String> = if self.operator && self.has_scope("operator") {
+            sqlx::query("SELECT id FROM projects")
+                .fetch_all(&db.pool)
+                .await?
+                .iter()
+                .map(|r| r.get(0))
+                .collect()
+        } else {
+            sqlx::query("SELECT project FROM members WHERE principal = $1")
+                .bind(&self.authority)
+                .fetch_all(&db.pool)
+                .await?
+                .iter()
+                .map(|r| r.get(0))
+                .collect()
+        };
+        Ok(all
+            .into_iter()
+            .filter(|p| self.projects.as_ref().is_none_or(|s| s.contains(p)))
+            .collect())
+    }
+}
+
+fn parse_token(s: &str) -> Option<(&str, &str)> {
+    let rest = s.strip_prefix("towa_")?;
+    let (kind, rest) = rest.split_at_checked(4)?;
+    // The ID is `tok_<20>`; the secret follows after `_`.
+    if kind != "tok_" {
+        return None;
+    }
+    let (id_tail, secret) = rest.split_once('_')?;
+    if id_tail.len() != 20 || secret.is_empty() {
+        return None;
+    }
+    let id = &s["towa_".len().."towa_".len() + 4 + 20];
+    Some((id, secret))
+}
+
+/// Checks a bearer token and its whole chain.
+pub async fn authenticate(db: &Db, bearer: &str) -> ApiResult<Caller> {
+    let bad = || ApiError::unauthenticated("the token is not valid");
+    let (id, secret) = parse_token(bearer).ok_or_else(bad)?;
+    let now = now_ms();
+    let mut caller: Option<Caller> = None;
+    let mut next = Some(id.to_owned());
+    let mut depth = 0;
+    while let Some(id) = next.take() {
+        depth += 1;
+        if depth > 32 {
+            return Err(bad());
+        }
+        let r = sqlx::query(
+            "SELECT t.id, t.secret_hash, t.authority, t.holder, t.parent, t.scopes, t.projects, \
+             t.expires_ms, t.revoked, a.operator, a.disabled AS a_disabled, h.disabled AS h_disabled \
+             FROM tokens t JOIN principals a ON a.id = t.authority JOIN principals h ON h.id = t.holder \
+             WHERE t.id = $1",
+        )
+        .bind(&id)
+        .fetch_optional(&db.pool)
+        .await?
+        .ok_or_else(bad)?;
+        if caller.is_none() {
+            let want = r.get::<String, _>("secret_hash");
+            let got = sha256_hex(secret.as_bytes());
+            if !bool::from(want.as_bytes().ct_eq(got.as_bytes())) {
+                return Err(bad());
+            }
+        }
+        let revoked: i64 = r.get("revoked");
+        let expires: Option<i64> = r.get("expires_ms");
+        let disabled = r.get::<i64, _>("a_disabled") != 0 || r.get::<i64, _>("h_disabled") != 0;
+        if revoked != 0 || expires.is_some_and(|e| e <= now) || disabled {
+            return Err(bad());
+        }
+        if caller.is_none() {
+            let scopes: BTreeSet<String> =
+                serde_json::from_str(&r.get::<String, _>("scopes")).map_err(ApiError::internal)?;
+            let projects: Option<BTreeSet<String>> = r
+                .get::<Option<String>, _>("projects")
+                .map(|p| serde_json::from_str(&p))
+                .transpose()
+                .map_err(ApiError::internal)?;
+            caller = Some(Caller {
+                token: r.get("id"),
+                authority: r.get("authority"),
+                holder: r.get("holder"),
+                operator: r.get::<i64, _>("operator") != 0,
+                scopes,
+                projects,
+                expires_ms: expires,
+            });
+        }
+        next = r.get("parent");
+    }
+    caller.ok_or_else(bad)
+}
+
+/// What a new token may hold.
+#[derive(Clone, Debug, Default)]
+pub struct TokenSpec {
+    pub scopes: BTreeSet<String>,
+    pub projects: Option<BTreeSet<String>>,
+    pub expires_ms: Option<i64>,
+    pub holder: Option<String>,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct IssuedToken {
+    pub id: String,
+    /// Shown once; only its hash is kept.
+    pub token: String,
+}
+
+/// A token made from `caller`'s, narrowing it.
+pub async fn issue(tx: &mut Tx<'_>, caller: &Caller, spec: TokenSpec) -> ApiResult<IssuedToken> {
+    caller.require_scope("tokens:write")?;
+    for s in &spec.scopes {
+        if !SCOPES.contains(&s.as_str()) {
+            return Err(ApiError::invalid("scopes", format!("unknown scope {s}")));
+        }
+        if !caller.has_scope(s) {
+            return Err(ApiError::invalid(
+                "scopes",
+                format!("the token lacks {s}: a new token only narrows"),
+            ));
+        }
+    }
+    let projects = match (&caller.projects, spec.projects) {
+        (None, p) => p,
+        (Some(mine), None) => Some(mine.clone()),
+        (Some(mine), Some(p)) => {
+            if !p.is_subset(mine) {
+                return Err(ApiError::invalid("projects", "a new token only narrows"));
+            }
+            Some(p)
+        }
+    };
+    let expires_ms = match (caller.expires_ms, spec.expires_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let holder = spec.holder.unwrap_or_else(|| caller.holder.clone());
+    if holder != caller.holder {
+        let exists = sqlx::query("SELECT id FROM principals WHERE id = $1 AND disabled = 0")
+            .bind(&holder)
+            .fetch_optional(&mut **tx)
+            .await?;
+        if exists.is_none() {
+            return Err(ApiError::invalid("holder", "no such principal"));
+        }
+    }
+    insert_token(
+        tx,
+        &caller.authority,
+        &holder,
+        Some(&caller.token),
+        &spec.scopes,
+        projects.as_ref(),
+        expires_ms,
+        &spec.description,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_token(
+    tx: &mut Tx<'_>,
+    authority: &str,
+    holder: &str,
+    parent: Option<&str>,
+    scopes: &BTreeSet<String>,
+    projects: Option<&BTreeSet<String>>,
+    expires_ms: Option<i64>,
+    description: &str,
+) -> ApiResult<IssuedToken> {
+    let id = new_id("tok");
+    let secret = new_secret();
+    sqlx::query(
+        "INSERT INTO tokens (id, secret_hash, authority, holder, parent, scopes, projects, \
+         expires_ms, revoked, description, created_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, $10)",
+    )
+    .bind(&id)
+    .bind(sha256_hex(secret.as_bytes()))
+    .bind(authority)
+    .bind(holder)
+    .bind(parent)
+    .bind(serde_json::to_string(scopes).expect("JSON"))
+    .bind(projects.map(|p| serde_json::to_string(p).expect("JSON")))
+    .bind(expires_ms)
+    .bind(description)
+    .bind(now_ms())
+    .execute(&mut **tx)
+    .await?;
+    Ok(IssuedToken {
+        token: format!("towa_{id}_{secret}"),
+        id,
+    })
+}
+
+/// Revokes the caller's token or one made from it (down the chain), or any
+/// token for an operator. A narrowed token cannot revoke its parent.
+pub async fn revoke(db: &Db, caller: &Caller, id: &str) -> ApiResult<()> {
+    caller.require_scope("tokens:write")?;
+    let allowed = if caller.operator && caller.has_scope("operator") {
+        true
+    } else {
+        // Walk up from `id`: it must reach the caller's token.
+        let mut cur = Some(id.to_owned());
+        let mut ok = false;
+        let mut depth = 0;
+        while let Some(t) = cur.take() {
+            depth += 1;
+            if depth > 32 {
+                break;
+            }
+            if t == caller.token {
+                ok = true;
+                break;
+            }
+            let Some(r) = sqlx::query("SELECT parent FROM tokens WHERE id = $1")
+                .bind(&t)
+                .fetch_optional(&db.pool)
+                .await?
+            else {
+                break;
+            };
+            cur = r.get("parent");
+        }
+        ok
+    };
+    if !allowed {
+        return Err(ApiError::not_found("token"));
+    }
+    let n = sqlx::query("UPDATE tokens SET revoked = 1 WHERE id = $1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(ApiError::not_found("token"));
+    }
+    Ok(())
+}
+
+/// Makes a principal; `operator` principals act on every project.
+pub async fn create_principal(
+    tx: &mut Tx<'_>,
+    name: &str,
+    kind: &str,
+    operator: bool,
+) -> ApiResult<String> {
+    if name.is_empty() || name.len() > 100 {
+        return Err(ApiError::invalid("name", "1 to 100 characters"));
+    }
+    if !["human", "service", "agent"].contains(&kind) {
+        return Err(ApiError::invalid("kind", "human, service or agent"));
+    }
+    let id = new_id("prn");
+    let r = sqlx::query(
+        "INSERT INTO principals (id, name, kind, operator, disabled, created_ms) VALUES ($1, $2, $3, $4, 0, $5)",
+    )
+    .bind(&id)
+    .bind(name)
+    .bind(kind)
+    .bind(flag(operator))
+    .bind(now_ms())
+    .execute(&mut **tx)
+    .await;
+    match r {
+        Ok(_) => Ok(id),
+        Err(e) if crate::db::is_unique_violation(&e) => Err(ApiError::conflict(
+            "ALREADY_EXISTS",
+            "a principal has this name",
+        )),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A token for `principal` with every scope it may hold, made outside the
+/// API (bootstrap, and a principal's first token from an operator).
+pub async fn root_token(
+    tx: &mut Tx<'_>,
+    principal: &str,
+    operator: bool,
+    description: &str,
+) -> ApiResult<IssuedToken> {
+    let scopes: BTreeSet<String> = SCOPES
+        .iter()
+        .filter(|s| operator || **s != "operator")
+        .map(|s| s.to_string())
+        .collect();
+    insert_token(
+        tx,
+        principal,
+        principal,
+        None,
+        &scopes,
+        None,
+        None,
+        description,
+    )
+    .await
+}
+
+/// The first operator and their token, written straight to the database.
+pub async fn bootstrap(db: &Db, name: &str) -> ApiResult<(String, IssuedToken)> {
+    let mut tx = db.begin().await?;
+    let id = create_principal(&mut tx, name, "human", true).await?;
+    let token = root_token(&mut tx, &id, true, "bootstrap").await?;
+    tx.commit().await?;
+    Ok((id, token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_parse() {
+        let id = new_id("tok");
+        let t = format!("towa_{id}_{}", new_secret());
+        let (pid, secret) = parse_token(&t).unwrap();
+        assert_eq!(pid, id);
+        assert_eq!(secret.len(), 43);
+        assert!(parse_token("towa_tok_short_x").is_none());
+        assert!(parse_token("bearer").is_none());
+    }
+}

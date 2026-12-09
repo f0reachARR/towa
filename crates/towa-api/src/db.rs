@@ -1,0 +1,256 @@
+//! The database: SQLite or PostgreSQL through sqlx's Any driver, with one
+//! set of queries (docs/design/api.md, "DB").
+//!
+//! What both accept, and therefore all that is used here:
+//!
+//! - types: BIGINT, TEXT (booleans are 0 and 1: Any cannot read SQLite's
+//!   BOOLEAN; times are UNIX milliseconds; structured values are JSON text);
+//! - `$1` placeholders;
+//! - conflicts decided by `UPDATE ... WHERE <the value read>`, never
+//!   `SELECT ... FOR UPDATE`.
+//!
+//! SQLite gets one connection: a read-then-write transaction on a second
+//! one fails with "database is locked" (tests/dialect.rs). So, inside a
+//! transaction, every query goes through it, never through the pool: the
+//! pool would wait for the connection the transaction holds.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use sqlx::any::{AnyPoolOptions, install_default_drivers};
+use sqlx::{AnyPool, Row};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Sqlite,
+    Postgres,
+}
+
+#[derive(Clone)]
+pub struct Db {
+    pub pool: AnyPool,
+    pub backend: Backend,
+    /// Woken after a transaction that wrote events commits.
+    pub events: Arc<tokio::sync::Notify>,
+}
+
+pub type Tx<'a> = sqlx::Transaction<'a, sqlx::Any>;
+
+/// The schema, version by version. Only types and syntax both databases
+/// take: one script serves both.
+const MIGRATIONS: &[&str] = &[r#"
+CREATE TABLE principals (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    operator BIGINT NOT NULL,
+    disabled BIGINT NOT NULL,
+    created_ms BIGINT NOT NULL
+);
+CREATE TABLE tokens (
+    id TEXT PRIMARY KEY,
+    secret_hash TEXT NOT NULL,
+    authority TEXT NOT NULL,
+    holder TEXT NOT NULL,
+    parent TEXT,
+    scopes TEXT NOT NULL,
+    projects TEXT,
+    expires_ms BIGINT,
+    revoked BIGINT NOT NULL,
+    description TEXT NOT NULL,
+    created_ms BIGINT NOT NULL
+);
+CREATE INDEX tokens_parent ON tokens (parent);
+CREATE TABLE projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    created_ms BIGINT NOT NULL
+);
+CREATE TABLE members (
+    project TEXT NOT NULL,
+    principal TEXT NOT NULL,
+    role TEXT NOT NULL,
+    PRIMARY KEY (project, principal)
+);
+CREATE TABLE nodes (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    endpoint TEXT NOT NULL,
+    node_id TEXT,
+    hello TEXT,
+    created_ms BIGINT NOT NULL
+);
+CREATE TABLE registries (
+    host TEXT PRIMARY KEY,
+    created_ms BIGINT NOT NULL
+);
+CREATE TABLE images (
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    name TEXT,
+    reference TEXT NOT NULL,
+    node TEXT NOT NULL,
+    state TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    size_bytes BIGINT NOT NULL,
+    user_name TEXT NOT NULL,
+    error TEXT,
+    import_op TEXT NOT NULL,
+    delete_op TEXT,
+    created_ms BIGINT NOT NULL,
+    UNIQUE (project, name)
+);
+CREATE TABLE templates (
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    name TEXT NOT NULL,
+    image TEXT NOT NULL,
+    runtime_class TEXT NOT NULL,
+    vcpus BIGINT NOT NULL,
+    memory_bytes BIGINT NOT NULL,
+    disk_bytes BIGINT NOT NULL,
+    created_ms BIGINT NOT NULL,
+    UNIQUE (project, name)
+);
+CREATE TABLE machines (
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    name TEXT,
+    template TEXT NOT NULL,
+    image TEXT NOT NULL,
+    runtime_class TEXT NOT NULL,
+    vcpus BIGINT NOT NULL,
+    memory_bytes BIGINT NOT NULL,
+    disk_bytes BIGINT NOT NULL,
+    node TEXT NOT NULL,
+    desired TEXT NOT NULL,
+    generation BIGINT NOT NULL,
+    egress_principal TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    observed_generation BIGINT NOT NULL,
+    error TEXT,
+    rejected_generation BIGINT NOT NULL,
+    forgotten BIGINT NOT NULL,
+    created_ms BIGINT NOT NULL,
+    updated_ms BIGINT NOT NULL,
+    UNIQUE (project, name)
+);
+CREATE INDEX machines_node ON machines (node, forgotten);
+CREATE TABLE operations (
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    args TEXT NOT NULL,
+    state TEXT NOT NULL,
+    error TEXT,
+    created_ms BIGINT NOT NULL,
+    finished_ms BIGINT
+);
+CREATE TABLE idempotency (
+    authority TEXT NOT NULL,
+    key TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    status BIGINT NOT NULL,
+    response TEXT NOT NULL,
+    created_ms BIGINT NOT NULL,
+    PRIMARY KEY (authority, key)
+);
+CREATE TABLE counters (
+    id TEXT PRIMARY KEY,
+    n BIGINT NOT NULL
+);
+INSERT INTO counters (id, n) VALUES ('events', 0);
+CREATE TABLE events (
+    seq BIGINT PRIMARY KEY,
+    time_ms BIGINT NOT NULL,
+    project TEXT,
+    kind TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    data TEXT NOT NULL,
+    authority TEXT,
+    holder TEXT,
+    token TEXT
+);
+CREATE INDEX events_project ON events (project, seq);
+"#];
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_millis() as i64
+}
+
+impl Db {
+    /// Connects and brings the schema up to date. `url` is `sqlite://PATH`
+    /// (add `?mode=rwc` to create the file) or `postgres://...`.
+    pub async fn connect(url: &str) -> anyhow::Result<Db> {
+        install_default_drivers();
+        let backend = if url.starts_with("sqlite:") {
+            Backend::Sqlite
+        } else if url.starts_with("postgres:") || url.starts_with("postgresql:") {
+            Backend::Postgres
+        } else {
+            anyhow::bail!("the database URL must start with sqlite: or postgres:");
+        };
+        let mut opts = AnyPoolOptions::new().acquire_timeout(Duration::from_secs(30));
+        opts = match backend {
+            Backend::Sqlite => opts.max_connections(1).after_connect(|conn, _| {
+                Box::pin(async move {
+                    // Another process (towa-api bootstrap) may hold the file.
+                    sqlx::query("PRAGMA busy_timeout = 10000")
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(())
+                })
+            }),
+            Backend::Postgres => opts.max_connections(16),
+        };
+        let pool = opts.connect(url).await?;
+        let db = Db {
+            pool,
+            backend,
+            events: Arc::new(tokio::sync::Notify::new()),
+        };
+        db.migrate().await?;
+        Ok(db)
+    }
+
+    async fn migrate(&self) -> anyhow::Result<()> {
+        sqlx::raw_sql("CREATE TABLE IF NOT EXISTS schema_version (version BIGINT NOT NULL)")
+            .execute(&self.pool)
+            .await?;
+        let mut tx = self.pool.begin().await?;
+        let current: i64 = sqlx::query("SELECT COUNT(*) FROM schema_version")
+            .fetch_one(&mut *tx)
+            .await?
+            .get(0);
+        for (i, script) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(*script))
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT INTO schema_version (version) VALUES ($1)")
+                .bind(i as i64 + 1)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn begin(&self) -> Result<Tx<'static>, sqlx::Error> {
+        self.pool.begin().await
+    }
+}
+
+/// Whether the error is a unique-constraint violation (both databases).
+pub fn is_unique_violation(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .is_some_and(|d| d.is_unique_violation())
+}
+
+/// Booleans are stored as integers.
+pub fn flag(b: bool) -> i64 {
+    b as i64
+}
