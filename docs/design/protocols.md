@@ -63,6 +63,7 @@ Checkpoint の作成、フォーク、Image の取り込み、commit は、ADR 3
 段階 1a の操作は、OCI イメージからの Image の取り込みと、Image の削除だけである。
 取り込み元を指定できる者は、ノードに任意の URL へ GET させられる（registry が返す `WWW-Authenticate` の realm とリダイレクトを含む）。towa-node は取り込み元を絞らないので、許す registry を絞るのは towa-api の責任とする。
 取り込みは、イメージの設定の `User` を `Image.user` に記録する。`Env` と `WorkingDir` はまだ使わない。
+`Env` は後で渡せるようにする（2026-12-09 に決定）。経路はゲストのプロトコルの `Configure` の `env` で、exec の `env` がそれに重なる。そのときに、Image の `Env` を取り込みで記録するか、towa-api の宣言から渡すかを決める。
 使っているマシンがある Image を消す操作は、Image を `DELETING` にして、マシンがなくなるまで待つ。
 
 ### マシンの中の操作はデータプレーンに分ける
