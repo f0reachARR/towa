@@ -1,0 +1,174 @@
+//! PID 1 duties, when towa-guest-agent starts as `/init` from the initramfs.
+//!
+//! The root moves from the initramfs onto the Image (`/dev/vda`) without
+//! running anything from the Image, so an Image needs neither an init nor a
+//! shell. PID 1 then only reaps orphans; the agent itself runs in a child.
+//! Reaping with `waitpid(-1)` in the agent's own process would take the exit
+//! statuses of the execs it waits for.
+
+use std::ffi::CString;
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+fn cstr(s: &str) -> CString {
+    CString::new(s).expect("no NUL in paths")
+}
+
+fn check(rc: libc::c_int, what: &str) -> io::Result<()> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        let e = io::Error::last_os_error();
+        Err(io::Error::new(e.kind(), format!("{what}: {e}")))
+    }
+}
+
+fn mount(src: &str, dst: &str, fstype: &str, flags: libc::c_ulong, data: &str) -> io::Result<()> {
+    let _ = std::fs::create_dir_all(dst);
+    let (s, d, t, o) = (cstr(src), cstr(dst), cstr(fstype), cstr(data));
+    let t = if fstype.is_empty() {
+        std::ptr::null()
+    } else {
+        t.as_ptr()
+    };
+    let o = if data.is_empty() {
+        std::ptr::null()
+    } else {
+        o.as_ptr().cast()
+    };
+    // SAFETY: every pointer is either null or a live NUL-terminated string.
+    check(
+        unsafe { libc::mount(s.as_ptr(), d.as_ptr(), t, flags, o) },
+        &format!("mount {src} on {dst}"),
+    )
+}
+
+/// Moves the root onto `/dev/vda` and mounts what processes expect.
+pub fn boot() -> io::Result<()> {
+    mount("devtmpfs", "/dev", "devtmpfs", 0, "")?;
+    mount("proc", "/proc", "proc", 0, "")?;
+    mount("sysfs", "/sys", "sysfs", 0, "")?;
+    for _ in 0..500 {
+        if Path::new("/dev/vda").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    mount("/dev/vda", "/newroot", "ext4", 0, "")?;
+    for d in ["dev", "proc", "sys"] {
+        mount(
+            &format!("/{d}"),
+            &format!("/newroot/{d}"),
+            "",
+            libc::MS_MOVE,
+            "",
+        )?;
+    }
+    // The initramfs (rootfs) cannot be pivot_root'ed: move the new root over
+    // it and chroot. This binary stays mapped from the initramfs.
+    std::env::set_current_dir("/newroot")?;
+    mount(".", "/", "", libc::MS_MOVE, "")?;
+    // SAFETY: a NUL-terminated path.
+    check(unsafe { libc::chroot(cstr(".").as_ptr()) }, "chroot")?;
+    std::env::set_current_dir("/")?;
+
+    let nosuid = libc::MS_NOSUID | libc::MS_NODEV;
+    mount("tmpfs", "/run", "tmpfs", nosuid, "mode=755")?;
+    mount(
+        "devpts",
+        "/dev/pts",
+        "devpts",
+        libc::MS_NOSUID | libc::MS_NOEXEC,
+        "gid=5,mode=620,ptmxmode=666",
+    )?;
+    mount("tmpfs", "/dev/shm", "tmpfs", nosuid, "mode=1777")?;
+    // Docker in the machine wants cgroup2; not fatal without it.
+    if let Err(e) = mount(
+        "cgroup2",
+        "/sys/fs/cgroup",
+        "cgroup2",
+        nosuid | libc::MS_NOEXEC,
+        "",
+    ) {
+        eprintln!("towa-guest-agent: {e}");
+    }
+    // SAFETY: setting the environment before any other thread exists.
+    unsafe {
+        std::env::set_var("HOME", "/root");
+    }
+    Ok(())
+}
+
+/// Forks the agent and reaps every process that ends up with PID 1, for
+/// ever. The agent is started again if it dies; its execs are then gone.
+/// Returns only in the child, which runs the agent.
+pub fn supervise() {
+    loop {
+        // SAFETY: still single-threaded: no runtime has been started.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            return;
+        }
+        if pid < 0 {
+            eprintln!("towa-guest-agent: fork: {}", io::Error::last_os_error());
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        loop {
+            let mut status = 0;
+            // SAFETY: a valid pointer to an int.
+            let r = unsafe { libc::waitpid(-1, &mut status, 0) };
+            if r == pid {
+                eprintln!("towa-guest-agent: the agent exited ({status}); starting it again");
+                break;
+            }
+            if r < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// Stops every other process, writes the filesystems out and resets the
+/// machine (Firecracker exits on the reset, with `reboot=k`).
+pub async fn power_off() {
+    // SAFETY: kill and sync take no pointers. -1: every process but PID 1
+    // and this one.
+    unsafe {
+        libc::kill(-1, libc::SIGTERM);
+    }
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if only_us_left() {
+            break;
+        }
+    }
+    unsafe {
+        libc::kill(-1, libc::SIGKILL);
+        libc::sync();
+    }
+    let _ = mount("", "/", "", libc::MS_REMOUNT | libc::MS_RDONLY, "");
+    // SAFETY: no pointers.
+    unsafe {
+        libc::sync();
+        libc::reboot(libc::RB_AUTOBOOT);
+    }
+}
+
+/// True when PID 1 and this process are all that run.
+fn only_us_left() -> bool {
+    let me = std::process::id().to_string();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    !dir.flatten().any(|e| {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        name.chars().all(|c| c.is_ascii_digit())
+            && name != "1"
+            && name != me
+            // Kernel threads have no command line.
+            && std::fs::read(e.path().join("cmdline")).is_ok_and(|c| !c.is_empty())
+    })
+}

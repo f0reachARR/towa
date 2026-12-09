@@ -1,0 +1,444 @@
+//! The Firecracker runtime on a real host: dm-thin, jailer, vsock, the
+//! guest agent in the initramfs. Needs root and KVM; runs only when
+//! TOWA_FC_TEST=1, with:
+//!
+//! - TOWA_FC_BIN: a directory with `firecracker` and `jailer`
+//! - TOWA_FC_KERNEL: the guest kernel (images/guest/kernel/build.sh)
+//! - TOWA_FC_INITRAMFS: images/guest/initramfs/build.sh's output
+//! - TOWA_FC_IMAGE: an ext4 image (a `docker export` of ubuntu:24.04)
+//!
+//! Each run makes its own small thin pool on loop devices and its own
+//! names (prefix `twt<pid>`), and removes all of it at the end, also when
+//! a check fails.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use common::exec::*;
+use common::*;
+use towa_node::runtime::firecracker::{self, Firecracker};
+use towa_node::runtime::thin::ThinPool;
+use towa_node::runtime::thin_images::{LocalFiles, ThinImages};
+use towa_node::runtime::{ImageBackend, Runtime};
+use towa_node_proto::v1::{CloseStdin, exec_exit, exec_request};
+
+const FC_CLASS: &str = "firecracker";
+
+fn env(name: &str) -> PathBuf {
+    std::env::var(name)
+        .unwrap_or_else(|_| panic!("{name} is not set"))
+        .into()
+}
+
+fn sh(cmd: &str) -> String {
+    let out = Command::new("sh").args(["-c", cmd]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{cmd}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Everything one run makes on the host, removed on drop.
+struct Host {
+    prefix: String,
+    dir: PathBuf,
+    loops: Vec<String>,
+}
+
+impl Host {
+    fn new() -> Self {
+        let prefix = format!("twt{}", std::process::id() % 100_000);
+        let dir = PathBuf::from(format!("/var/tmp/towa-fc-test-{prefix}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("jail")).unwrap();
+        std::fs::create_dir_all(dir.join("log")).unwrap();
+        let mut host = Host {
+            prefix,
+            dir,
+            loops: vec![],
+        };
+        let d = host.dir.display().to_string();
+        sh(&format!(
+            "truncate -s 64M {d}/meta.img && truncate -s 16G {d}/data.img"
+        ));
+        let meta = sh(&format!("losetup -f --show {d}/meta.img"));
+        host.loops.push(meta.clone());
+        let data = sh(&format!("losetup -f --show --direct-io=on {d}/data.img"));
+        host.loops.push(data.clone());
+        let sectors = 16u64 * 1024 * 1024 * 1024 / 512;
+        sh(&format!(
+            "dmsetup create {}-pool --table '0 {sectors} thin-pool {meta} {data} 128 0'",
+            host.prefix
+        ));
+        host
+    }
+
+    fn pool(&self) -> String {
+        format!("{}-pool", self.prefix)
+    }
+
+    fn fc_config(&self) -> firecracker::Config {
+        let bin = env("TOWA_FC_BIN");
+        firecracker::Config {
+            class: FC_CLASS.into(),
+            firecracker: bin.join("firecracker"),
+            jailer: bin.join("jailer"),
+            kernel: env("TOWA_FC_KERNEL"),
+            initramfs: env("TOWA_FC_INITRAMFS"),
+            chroot_base: self.dir.join("jail"),
+            log_dir: self.dir.join("log"),
+            prefix: self.prefix.clone(),
+            uid_base: 40_000,
+            max_machines: 16,
+            boot_timeout: Duration::from_secs(20),
+            stop_timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// The dm devices of this run, but the pool.
+    fn volumes(&self) -> Vec<String> {
+        sh("dmsetup ls")
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .filter(|n| n.starts_with(&format!("{}-t", self.prefix)))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn console(&self) -> String {
+        let mut out = String::new();
+        for e in std::fs::read_dir(self.dir.join("log")).unwrap().flatten() {
+            out += &format!("== {}\n", e.path().display());
+            out += &std::fs::read_to_string(e.path()).unwrap_or_default();
+        }
+        out
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let p = &self.prefix;
+        let run = |c: &str| {
+            let _ = Command::new("sh").args(["-c", c]).status();
+        };
+        run(&format!("pkill -9 -f -- '[-]-id {p}-m' ; sleep 0.5"));
+        run(&format!(
+            "for d in $(dmsetup ls | awk '{{print $1}}' | grep '^{p}-t'); do dmsetup remove --retry $d; done"
+        ));
+        run(&format!("dmsetup remove --retry {p}-pool"));
+        for l in &self.loops {
+            run(&format!("losetup -d {l}"));
+        }
+        run(&format!(
+            "for n in $(ip netns list | awk '{{print $1}}' | grep '^{p}-'); do ip netns del $n; done"
+        ));
+        run(&format!(
+            "for c in /sys/fs/cgroup/{p}/*/; do rmdir $c; done 2>/dev/null; rmdir /sys/fs/cgroup/{p} 2>/dev/null"
+        ));
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Fc {
+    host: Host,
+    db: PathBuf,
+    node: Node,
+    server: tokio::task::JoinHandle<()>,
+    client: NodeClient<Channel>,
+    data: DataClient<Channel>,
+}
+
+fn fc_node_config() -> Config {
+    Config {
+        resync: Duration::from_millis(500),
+        max_backoff: Duration::from_secs(2),
+        ..Config::default()
+    }
+}
+
+async fn serve_fc(
+    host: &Host,
+    db: &Path,
+) -> (
+    Node,
+    tokio::task::JoinHandle<()>,
+    NodeClient<Channel>,
+    DataClient<Channel>,
+) {
+    // Store first, so the node id exists before the pool is stamped.
+    Store::open(db).unwrap().node_id().unwrap();
+    let pool = Arc::new(
+        ThinPool::open(&host.pool(), &host.prefix, db)
+            .await
+            .unwrap(),
+    );
+    let rt: Arc<dyn Runtime> =
+        Arc::new(Firecracker::new(host.fc_config(), pool.clone(), db).unwrap());
+    let images: Arc<dyn ImageBackend> = Arc::new(ThinImages::new(
+        pool,
+        Arc::new(LocalFiles),
+        host.dir.join("work"),
+    ));
+    serve_any(db, vec![rt], images, fc_node_config()).await
+}
+
+impl Fc {
+    async fn new() -> Self {
+        let host = Host::new();
+        let db = host.dir.join("state.db");
+        let (node, server, client, data) = serve_fc(&host, &db).await;
+        Fc {
+            host,
+            db,
+            node,
+            server,
+            client,
+            data,
+        }
+    }
+
+    /// A towa-node restart: new runtime objects, nothing kept in memory.
+    async fn restart(&mut self) {
+        self.node.shutdown();
+        self.server.abort();
+        let (node, server, client, data) = serve_fc(&self.host, &self.db).await;
+        self.node = node;
+        self.server = server;
+        self.client = client;
+        self.data = data;
+    }
+
+    async fn wait_for(
+        &mut self,
+        what: &str,
+        secs: u64,
+        f: impl Fn(&NodeState) -> bool,
+    ) -> NodeState {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        loop {
+            let s = self
+                .client
+                .get_state(GetStateRequest {})
+                .await
+                .unwrap()
+                .into_inner();
+            if f(&s) {
+                return s;
+            }
+            if tokio::time::Instant::now() > deadline {
+                panic!(
+                    "timed out waiting for {what}: {s:#?}\n{}",
+                    self.host.console()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn wait_machine(&mut self, id: &str, what: &str, f: impl Fn(&MachineStatus) -> bool) {
+        self.wait_for(what, 60, |s| machine(s, id).is_some_and(&f))
+            .await;
+    }
+
+    async fn put(&mut self, spec: MachineSpec) {
+        self.client
+            .put_machine(PutMachineRequest { spec: Some(spec) })
+            .await
+            .unwrap();
+    }
+}
+
+fn fc_spec(id: &str, generation: u64, desired: DesiredState) -> MachineSpec {
+    MachineSpec {
+        runtime_class: FC_CLASS.into(),
+        resources: Some(Resources {
+            vcpus: 1,
+            memory_bytes: 512 * MIB,
+            disk_bytes: 4096 * MIB,
+        }),
+        ..spec(id, generation, desired)
+    }
+}
+
+#[tokio::test]
+async fn a_firecracker_machine_lives_its_whole_life() {
+    if std::env::var("TOWA_FC_TEST").as_deref() != Ok("1") {
+        eprintln!("skipped: TOWA_FC_TEST is not 1");
+        return;
+    }
+    let mut h = Fc::new().await;
+
+    // Import.
+    let image = env("TOWA_FC_IMAGE");
+    h.client
+        .start_operation(StartOperationRequest {
+            id: "import-img".into(),
+            spec: Some(import_op("img", &format!("file://{}", image.display()))),
+        })
+        .await
+        .unwrap();
+    h.wait_for("the import", 120, |s| {
+        s.images
+            .iter()
+            .any(|i| i.id == "img" && i.state() == ImageState::Ready)
+    })
+    .await;
+    assert!(
+        h.host.volumes().is_empty(),
+        "the image volume stays inactive"
+    );
+
+    // Create and start.
+    let t0 = std::time::Instant::now();
+    h.put(fc_spec("m", 1, DesiredState::Running)).await;
+    h.wait_machine("m", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    eprintln!("create and boot: {:?}", t0.elapsed());
+
+    // Exec in the Image.
+    let mut s = open(&mut h.data, start("m", &["cat", "/etc/os-release"]))
+        .await
+        .unwrap();
+    s.started().await;
+    let r = s.read_to_exit().await;
+    assert!(r.stdout_text().contains("Ubuntu"), "{r:?}");
+    assert_eq!(r.exit, Some(exec_exit::Status::Code(0)));
+
+    // The disk was grown to disk_bytes.
+    let mut s = open(
+        &mut h.data,
+        start("m", &["df", "-B1M", "--output=size", "/"]),
+    )
+    .await
+    .unwrap();
+    s.started().await;
+    let r = s.read_to_exit().await;
+    let size: u64 = r
+        .stdout_text()
+        .lines()
+        .nth(1)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(size > 3500, "the root filesystem is {size} MiB");
+
+    // An exec outlives a towa-node restart, and the machine is adopted.
+    let mut s = open(&mut h.data, start("m", &["cat"])).await.unwrap();
+    let id = s.started().await;
+    s.stdin("x\n").await;
+    s.read_until(|r| r.stdout_text() == "x\n").await;
+    drop(s);
+    h.restart().await;
+    h.wait_machine("m", "adopted", |m| m.phase() == Phase::Running)
+        .await;
+    let mut s = open(&mut h.data, attach("m", &id, 2, 0)).await.unwrap();
+    s.stdin("y\n").await;
+    s.read_until(|r| r.stdout_text() == "y\n").await;
+    s.send(exec_request::Msg::CloseStdin(CloseStdin {})).await;
+    assert_eq!(
+        s.read_to_exit().await.exit,
+        Some(exec_exit::Status::Code(0))
+    );
+
+    // Stopping ends open streams as the guest going away.
+    let mut s = open(&mut h.data, start("m", &["cat"])).await.unwrap();
+    s.started().await;
+    h.put(fc_spec("m", 2, DesiredState::Stopped)).await;
+    let e = s.next().await.err().unwrap();
+    assert_eq!(e.kind(), ErrorKind::GuestUnreachable);
+    h.wait_machine("m", "stopped", |m| reconciled(m, 2, Phase::Stopped))
+        .await;
+    assert!(
+        h.host.volumes().is_empty(),
+        "a stopped machine's disk is inactive"
+    );
+
+    // What was written survives a stop and a start.
+    h.put(fc_spec("m", 3, DesiredState::Running)).await;
+    h.wait_machine("m", "running again", |m| reconciled(m, 3, Phase::Running))
+        .await;
+    let mut s = open(
+        &mut h.data,
+        start("m", &["sh", "-c", "echo kept > /root/f && sync"]),
+    )
+    .await
+    .unwrap();
+    s.started().await;
+    assert_eq!(
+        s.read_to_exit().await.exit,
+        Some(exec_exit::Status::Code(0))
+    );
+    h.put(fc_spec("m", 4, DesiredState::Stopped)).await;
+    h.wait_machine("m", "stopped", |m| reconciled(m, 4, Phase::Stopped))
+        .await;
+    h.put(fc_spec("m", 5, DesiredState::Running)).await;
+    h.wait_machine("m", "running", |m| reconciled(m, 5, Phase::Running))
+        .await;
+    let mut s = open(&mut h.data, start("m", &["cat", "/root/f"]))
+        .await
+        .unwrap();
+    s.started().await;
+    assert_eq!(s.read_to_exit().await.stdout_text(), "kept\n");
+
+    // A VM killed behind towa-node's back is started again.
+    let pid = sh(&format!("pgrep -f -- '[-]-id {}-m'", h.host.prefix));
+    sh(&format!("kill -9 {pid}"));
+    h.wait_for("restarted after a crash", 60, |s| {
+        machine(s, "m").is_some_and(|m| m.phase() == Phase::Running)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut s = open(&mut h.data, start("m", &["true"])).await.unwrap();
+    s.started().await;
+    assert_eq!(
+        s.read_to_exit().await.exit,
+        Some(exec_exit::Status::Code(0))
+    );
+
+    // Delete, forget, delete the image: nothing of the run stays.
+    h.put(MachineSpec {
+        id: "m".into(),
+        generation: 6,
+        desired: DesiredState::Deleted as i32,
+        ..Default::default()
+    })
+    .await;
+    h.wait_machine("m", "deleted", |m| m.phase() == Phase::Deleted)
+        .await;
+    h.client
+        .forget_machine(ForgetMachineRequest { id: "m".into() })
+        .await
+        .unwrap();
+    h.client
+        .start_operation(StartOperationRequest {
+            id: "delete-img".into(),
+            spec: Some(delete_op("img")),
+        })
+        .await
+        .unwrap();
+    h.wait_for("the image deletion", 30, |s| s.images.is_empty())
+        .await;
+    assert!(h.host.volumes().is_empty());
+    let status = sh(&format!("dmsetup status {}", h.host.pool()));
+    let used: u64 = status
+        .split_whitespace()
+        .nth(5)
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(used, 0, "the pool still holds data: {status}");
+    let left = sh(&format!(
+        "ip netns list | grep '^{}-' || true",
+        h.host.prefix
+    ));
+    assert!(left.is_empty(), "netns left: {left}");
+}

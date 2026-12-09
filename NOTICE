@@ -1,0 +1,15 @@
+towa
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+This product includes code adapted from sandstorm
+(https://github.com/deeplethe/sandstorm, commit f9b5a4f), licensed under
+the Apache License, Version 2.0:
+
+  Copyright 2026 Deeplethe and sandstorm contributors
+
+  This product is initially developed and stewarded by Deeplethe
+  (https://deeplethe.com, info@deeplethe.com), and is licensed under
+  Apache License 2.0.
+
+Files with adapted code say so in their header, with the file they came
+from.

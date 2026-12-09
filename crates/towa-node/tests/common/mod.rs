@@ -2,6 +2,8 @@
 //! served over gRPC on localhost.
 #![allow(dead_code, unused_imports)]
 
+pub mod exec;
+
 pub use std::path::{Path, PathBuf};
 pub use std::sync::Arc;
 pub use std::time::Duration;
@@ -59,7 +61,22 @@ pub async fn serve(
     NodeClient<Channel>,
     DataClient<Channel>,
 ) {
-    let node = Node::start(Store::open(db).unwrap(), vec![runtime], images, config)
+    serve_any(db, vec![runtime], images, config).await
+}
+
+/// A node on any runtimes, served on localhost.
+pub async fn serve_any(
+    db: &Path,
+    runtimes: Vec<Arc<dyn towa_node::runtime::Runtime>>,
+    images: Arc<dyn towa_node::runtime::ImageBackend>,
+    config: Config,
+) -> (
+    Node,
+    JoinHandle<()>,
+    NodeClient<Channel>,
+    DataClient<Channel>,
+) {
+    let node = Node::start(Store::open(db).unwrap(), runtimes, images, config)
         .await
         .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

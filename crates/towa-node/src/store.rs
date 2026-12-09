@@ -48,6 +48,14 @@ CREATE TABLE IF NOT EXISTS operations (
   operation BLOB NOT NULL,
   finished  INTEGER NOT NULL DEFAULT 0
 );
+-- Thin volumes that are complete: an image fully written, a machine's disk
+-- created and grown. The thin id is allocated (kind 'thin') before the
+-- volume is made; a volume without a row here is half-made.
+CREATE TABLE IF NOT EXISTS volumes (
+  owner   TEXT PRIMARY KEY,
+  thin_id INTEGER NOT NULL,
+  sectors INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS allocations (
   kind  TEXT NOT NULL,
   value INTEGER NOT NULL,
@@ -90,6 +98,8 @@ impl Store {
     fn init(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
+        // A runtime may hold its own connection for allocations.
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.execute_batch(SCHEMA)?;
         let store = Store { conn };
         match store.meta("schema_version")? {
@@ -125,9 +135,12 @@ impl Store {
         if let Some(id) = self.meta("node_id")? {
             return Ok(id);
         }
-        let id = uuid::Uuid::new_v4().to_string();
-        self.set_meta("node_id", &id)?;
-        Ok(id)
+        // Another connection may be making it at the same time: the first wins.
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('node_id', ?1) ON CONFLICT(key) DO NOTHING",
+            [uuid::Uuid::new_v4().to_string()],
+        )?;
+        Ok(self.meta("node_id")?.expect("just written"))
     }
 
     pub fn revision(&self) -> Result<u64> {
@@ -141,7 +154,9 @@ impl Store {
     /// stored with the changes.
     pub fn write<T>(&mut self, f: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
         let start = self.revision()?;
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut w = Tx {
             tx,
             revision: start,
@@ -249,6 +264,31 @@ impl Store {
         Ok(out)
     }
 
+    /// A complete volume: (thin id, sectors).
+    pub fn volume(&self, owner: &str) -> Result<Option<(u64, u64)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT thin_id, sectors FROM volumes WHERE owner = ?1",
+                [owner],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()?)
+    }
+
+    /// The value of `kind` owned by `owner`, if any.
+    pub fn allocation_of(&self, kind: &str, owner: &str) -> Result<Option<u64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM allocations WHERE kind = ?1 AND owner = ?2",
+                [kind, owner],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|v| v as u64))
+    }
+
     /// The values of `kind` already allocated, with their owners.
     pub fn allocations(&self, kind: &str) -> Result<Vec<(u64, String)>> {
         let mut stmt = self
@@ -346,6 +386,22 @@ impl Tx<'_> {
             params![kind, candidate as i64, owner],
         )?;
         Ok(Some(candidate))
+    }
+
+    pub fn put_volume(&mut self, owner: &str, thin_id: u64, sectors: u64) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO volumes (owner, thin_id, sectors) VALUES (?1, ?2, ?3)
+             ON CONFLICT(owner) DO UPDATE SET thin_id = excluded.thin_id,
+               sectors = excluded.sectors",
+            params![owner, thin_id as i64, sectors as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_volume(&mut self, owner: &str) -> Result<()> {
+        self.tx
+            .execute("DELETE FROM volumes WHERE owner = ?1", [owner])?;
+        Ok(())
     }
 
     /// Frees a value. Call only after what it named is confirmed gone.

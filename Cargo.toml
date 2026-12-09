@@ -13,3 +13,6 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 dbg_macro = "warn"
+
+[profile.release]
+strip = true

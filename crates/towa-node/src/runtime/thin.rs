@@ -1,0 +1,334 @@
+//! Disks on a dm-thin pool (ADR 1).
+//!
+//! An image is a thin volume, written once and never activated again except
+//! to be read through snapshots. A machine's disk is a thin snapshot of its
+//! image. The pool is made outside towa-node (it is the node's storage); this
+//! module only sends it messages and activates volumes.
+//!
+//! Rules from the PoC (item 5):
+//! - Pool messages run one at a time.
+//! - A thin id is recorded (allocations, kind "thin") before the volume is
+//!   made, and released only once the volume is confirmed gone.
+//! - A snapshot is taken only of an inactive origin.
+//!
+//! One pool belongs to one towa-node state store: thin ids are unique in the
+//! pool, so a fresh store pointed at a used pool would hand out ids that are
+//! taken. The pool's transaction id is stamped with the node's and checked
+//! at open.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use tokio::process::Command;
+use towa_node_proto::v1::ErrorKind;
+
+use super::{Failure, Result};
+use crate::store::Store;
+
+/// 64 KiB blocks, as in the PoC.
+pub const BLOCK_SECTORS: u64 = 128;
+const MAX_THIN_ID: u64 = (1 << 24) - 1;
+
+fn internal(what: impl std::fmt::Display) -> Failure {
+    Failure::retry(ErrorKind::Internal, what.to_string())
+}
+
+fn store_failure(e: crate::store::StoreError) -> Failure {
+    internal(format!("state store: {e}"))
+}
+
+/// What a volume is for, as recorded in the store.
+pub fn image_owner(image_id: &str) -> String {
+    format!("image:{image_id}")
+}
+
+pub fn machine_owner(machine_id: &str) -> String {
+    format!("machine:{machine_id}")
+}
+
+pub struct ThinPool {
+    /// The pool's device-mapper name.
+    pool: String,
+    /// Names of the volumes this node activates start with this.
+    prefix: String,
+    store: Mutex<Store>,
+    ops: tokio::sync::Mutex<()>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PoolStatus {
+    pub transaction_id: u64,
+    pub used_data_blocks: u64,
+    pub total_data_blocks: u64,
+    /// "rw", or "ro" / "out_of_data_space" / "Fail" when the pool cannot
+    /// take new work.
+    pub mode: String,
+}
+
+async fn run(cmd: &str, args: &[&str]) -> Result<String> {
+    let out = Command::new(cmd)
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| internal(format!("{cmd}: {e}")))?;
+    if !out.status.success() {
+        return Err(internal(format!(
+            "{cmd} {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn parse_status(line: &str) -> Option<PoolStatus> {
+    // <start> <len> thin-pool <transaction id> <meta used>/<total>
+    //   <data used>/<total> <held root> <mode> ...
+    let f: Vec<&str> = line.split_whitespace().collect();
+    if f.get(2) != Some(&"thin-pool") {
+        return None;
+    }
+    if f.get(3) == Some(&"Fail") {
+        return Some(PoolStatus {
+            transaction_id: 0,
+            used_data_blocks: 0,
+            total_data_blocks: 0,
+            mode: "Fail".into(),
+        });
+    }
+    let (used, total) = f.get(5)?.split_once('/')?;
+    Some(PoolStatus {
+        transaction_id: f.get(3)?.parse().ok()?,
+        used_data_blocks: used.parse().ok()?,
+        total_data_blocks: total.parse().ok()?,
+        mode: f.get(7)?.to_string(),
+    })
+}
+
+/// A transaction id derived from the node id, never 0.
+fn stamp(node_id: &str) -> u64 {
+    // FNV-1a: stable across builds, unlike the std hasher.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in node_id.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    (h >> 1).max(1)
+}
+
+impl ThinPool {
+    /// Opens the pool for the node whose store is at `db`. Refuses a pool
+    /// that another store has used.
+    pub async fn open(pool: &str, prefix: &str, db: &Path) -> Result<Self> {
+        let store = Store::open(db).map_err(store_failure)?;
+        let node_id = store.node_id().map_err(store_failure)?;
+        let p = ThinPool {
+            pool: pool.into(),
+            prefix: prefix.into(),
+            store: Mutex::new(store),
+            ops: tokio::sync::Mutex::new(()),
+        };
+        let status = p.status().await?;
+        let want = stamp(&node_id);
+        if status.transaction_id == 0 {
+            if status.used_data_blocks != 0 {
+                return Err(Failure::permanent(
+                    ErrorKind::NodeUnhealthy,
+                    format!("thin pool {pool} holds data but was never stamped by a towa-node"),
+                ));
+            }
+            p.message(&format!("set_transaction_id 0 {want}")).await?;
+        } else if status.transaction_id != want {
+            return Err(Failure::permanent(
+                ErrorKind::NodeUnhealthy,
+                format!("thin pool {pool} belongs to another towa-node state store"),
+            ));
+        }
+        Ok(p)
+    }
+
+    pub fn pool_device(&self) -> PathBuf {
+        PathBuf::from("/dev/mapper").join(&self.pool)
+    }
+
+    pub async fn status(&self) -> Result<PoolStatus> {
+        let out = run("dmsetup", &["status", &self.pool]).await?;
+        parse_status(out.trim())
+            .ok_or_else(|| internal(format!("cannot read the status of {}", self.pool)))
+    }
+
+    /// Fails with NODE_UNHEALTHY when the pool cannot take new work.
+    pub async fn check_health(&self) -> Result<()> {
+        let s = self.status().await?;
+        if s.mode != "rw" {
+            return Err(Failure::retry(
+                ErrorKind::NodeUnhealthy,
+                format!("thin pool {} is {}", self.pool, s.mode),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn message(&self, msg: &str) -> Result<()> {
+        run("dmsetup", &["message", &self.pool, "0", msg])
+            .await
+            .map(|_| ())
+    }
+
+    fn device_name(&self, thin_id: u64) -> String {
+        format!("{}-t{thin_id}", self.prefix)
+    }
+
+    /// The complete volume of `owner`: (thin id, sectors).
+    pub fn volume(&self, owner: &str) -> Result<Option<(u64, u64)>> {
+        self.store
+            .lock()
+            .unwrap()
+            .volume(owner)
+            .map_err(store_failure)
+    }
+
+    /// The thin id recorded for `owner`, complete or not.
+    fn allocated(&self, owner: &str) -> Result<Option<u64>> {
+        self.store
+            .lock()
+            .unwrap()
+            .allocation_of("thin", owner)
+            .map_err(store_failure)
+    }
+
+    fn allocate(&self, owner: &str) -> Result<u64> {
+        if let Some(id) = self.allocated(owner)? {
+            return Ok(id);
+        }
+        self.store
+            .lock()
+            .unwrap()
+            .write(|tx| tx.allocate("thin", owner, 1, MAX_THIN_ID))
+            .map_err(store_failure)?
+            .ok_or_else(|| Failure::retry(ErrorKind::NoCapacity, "no free thin id"))
+    }
+
+    /// Makes `owner`'s volume, empty or as a snapshot of `origin`, replacing
+    /// a half-made one. Not yet complete: call [`ThinPool::complete`] once
+    /// it holds what it should.
+    pub async fn make(&self, owner: &str, origin: Option<u64>) -> Result<u64> {
+        let id = self.allocate(owner)?;
+        let _g = self.ops.lock().await;
+        // A half-made volume from an earlier try.
+        let _ = run("dmsetup", &["remove", &self.device_name(id)]).await;
+        let _ = self.message(&format!("delete {id}")).await;
+        match origin {
+            None => self.message(&format!("create_thin {id}")).await?,
+            Some(o) => self.message(&format!("create_snap {id} {o}")).await?,
+        }
+        Ok(id)
+    }
+
+    pub fn complete(&self, owner: &str, thin_id: u64, sectors: u64) -> Result<()> {
+        self.store
+            .lock()
+            .unwrap()
+            .write(|tx| tx.put_volume(owner, thin_id, sectors))
+            .map_err(store_failure)
+    }
+
+    /// Activates a volume; idempotent. Returns its device.
+    pub async fn activate(&self, thin_id: u64, sectors: u64) -> Result<PathBuf> {
+        let name = self.device_name(thin_id);
+        let dev = PathBuf::from("/dev/mapper").join(&name);
+        let _g = self.ops.lock().await;
+        if run("dmsetup", &["info", &name]).await.is_err() {
+            let pool = self.pool_device();
+            let table = format!("0 {sectors} thin {} {thin_id}", pool.display());
+            run("dmsetup", &["create", &name, "--table", &table]).await?;
+        }
+        Ok(dev)
+    }
+
+    pub async fn deactivate(&self, thin_id: u64) -> Result<()> {
+        let name = self.device_name(thin_id);
+        let _g = self.ops.lock().await;
+        if run("dmsetup", &["info", &name]).await.is_ok() {
+            run("dmsetup", &["remove", "--retry", &name]).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn is_active(&self, thin_id: u64) -> bool {
+        run("dmsetup", &["info", &self.device_name(thin_id)])
+            .await
+            .is_ok()
+    }
+
+    /// Removes `owner`'s volume, complete or not; idempotent. Its snapshots
+    /// stay usable.
+    pub async fn remove(&self, owner: &str) -> Result<()> {
+        let Some(id) = self.allocated(owner)? else {
+            return Ok(());
+        };
+        self.deactivate(id).await?;
+        {
+            let _g = self.ops.lock().await;
+            if let Err(e) = self.message(&format!("delete {id}")).await {
+                // Gone already is fine; anything else is not.
+                if !e.detail.message.contains("No data available")
+                    && !e.detail.message.contains("ENODATA")
+                {
+                    return Err(e);
+                }
+            }
+        }
+        self.store
+            .lock()
+            .unwrap()
+            .write(|tx| {
+                tx.remove_volume(owner)?;
+                tx.release("thin", id)
+            })
+            .map_err(store_failure)
+    }
+}
+
+/// Sectors for `bytes`, rounded up to whole pool blocks.
+pub fn sectors_for(bytes: u64) -> u64 {
+    bytes.div_ceil(512).div_ceil(BLOCK_SECTORS) * BLOCK_SECTORS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_status_lines_are_read() {
+        let s = parse_status("0 2097152 thin-pool 7 120/4096 33/16384 - rw discard_passdown queue_if_no_space - 1024").unwrap();
+        assert_eq!(
+            s,
+            PoolStatus {
+                transaction_id: 7,
+                used_data_blocks: 33,
+                total_data_blocks: 16384,
+                mode: "rw".into()
+            }
+        );
+        assert_eq!(
+            parse_status("0 2097152 thin-pool Fail").unwrap().mode,
+            "Fail"
+        );
+        assert!(parse_status("0 100 linear 8:0 0").is_none());
+    }
+
+    #[test]
+    fn sizes_round_up_to_blocks() {
+        assert_eq!(sectors_for(1), 128);
+        assert_eq!(sectors_for(64 * 1024), 128);
+        assert_eq!(sectors_for(64 * 1024 + 1), 256);
+    }
+
+    #[test]
+    fn stamps_are_stable_and_never_zero() {
+        assert_eq!(stamp("a"), stamp("a"));
+        assert_ne!(stamp("a"), stamp("b"));
+        assert_ne!(stamp(""), 0);
+    }
+}

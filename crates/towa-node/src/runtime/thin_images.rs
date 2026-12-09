@@ -1,0 +1,162 @@
+//! Images as thin volumes (ADR 4): an ext4 file, however it was made, is
+//! written once into a new thin volume, which machines' disks snapshot.
+//!
+//! Making the ext4 file is a [`Fetch`]: from an OCI image (to come), or a
+//! local file for tests ([`LocalFiles`]).
+
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use towa_node_proto::v1::{ErrorKind, Image, OciSource};
+
+use super::thin::{self, ThinPool};
+use super::{Failure, ImageBackend, Imported, Result};
+
+#[async_trait]
+pub trait Fetch: Send + Sync + 'static {
+    /// Makes the image as an ext4 file, in `work` if it needs room. Returns
+    /// the file and the image's digest.
+    async fn fetch(
+        &self,
+        source: &OciSource,
+        work: &Path,
+        progress: &(dyn Fn(u64, u64) + Send + Sync),
+    ) -> Result<(PathBuf, String)>;
+}
+
+/// For tests and development: a reference `file:///path/to/image.ext4`
+/// names an ext4 file on the node, used as it is.
+pub struct LocalFiles;
+
+#[async_trait]
+impl Fetch for LocalFiles {
+    async fn fetch(
+        &self,
+        source: &OciSource,
+        _work: &Path,
+        _progress: &(dyn Fn(u64, u64) + Send + Sync),
+    ) -> Result<(PathBuf, String)> {
+        let Some(path) = source.reference.strip_prefix("file://") else {
+            return Err(Failure::permanent(
+                ErrorKind::SourceUnavailable,
+                format!("{} is not a file:// reference", source.reference),
+            ));
+        };
+        if !Path::new(path).is_file() {
+            return Err(Failure::permanent(
+                ErrorKind::SourceUnavailable,
+                format!("{path} does not exist"),
+            ));
+        }
+        Ok((path.into(), format!("file:{path}")))
+    }
+}
+
+pub struct ThinImages {
+    pool: Arc<ThinPool>,
+    fetch: Arc<dyn Fetch>,
+    work: PathBuf,
+}
+
+impl ThinImages {
+    pub fn new(pool: Arc<ThinPool>, fetch: Arc<dyn Fetch>, work: PathBuf) -> Self {
+        ThinImages { pool, fetch, work }
+    }
+}
+
+const COPY_CHUNK: usize = 1024 * 1024;
+
+/// Copies `src` onto the device, skipping all-zero chunks: a new thin
+/// volume reads as zeros, and unwritten blocks take no room in the pool.
+fn copy_sparse(
+    src: &Path,
+    dev: &Path,
+    progress: &(dyn Fn(u64, u64) + Send + Sync),
+) -> std::io::Result<()> {
+    let mut from = std::fs::File::open(src)?;
+    let total = from.metadata()?.len();
+    let mut to = std::fs::OpenOptions::new().write(true).open(dev)?;
+    let mut buf = vec![0u8; COPY_CHUNK];
+    let mut done = 0u64;
+    let mut last_report = 0u64;
+    loop {
+        let mut n = 0;
+        while n < buf.len() {
+            let r = from.read(&mut buf[n..])?;
+            if r == 0 {
+                break;
+            }
+            n += r;
+        }
+        if n == 0 {
+            break;
+        }
+        if buf[..n].iter().any(|&b| b != 0) {
+            to.seek(SeekFrom::Start(done))?;
+            to.write_all(&buf[..n])?;
+        }
+        done += n as u64;
+        // Progress is reported at most every 64 MiB.
+        if done - last_report >= 64 * COPY_CHUNK as u64 {
+            last_report = done;
+            progress(done, total);
+        }
+    }
+    to.sync_all()?;
+    progress(total, total);
+    Ok(())
+}
+
+#[async_trait]
+impl ImageBackend for ThinImages {
+    async fn import(
+        &self,
+        image_id: &str,
+        source: &OciSource,
+        progress: &(dyn Fn(u64, u64) + Send + Sync),
+    ) -> Result<Imported> {
+        let owner = thin::image_owner(image_id);
+        // An image is ready only once its operation finishes, so nothing
+        // uses a volume left by an earlier try: start again.
+        self.pool.remove(&owner).await?;
+        self.pool.check_health().await?;
+        std::fs::create_dir_all(&self.work)
+            .map_err(|e| Failure::retry(ErrorKind::Internal, format!("work dir: {e}")))?;
+        let (file, digest) = self.fetch.fetch(source, &self.work, progress).await?;
+        let size = std::fs::metadata(&file)
+            .map_err(|e| Failure::retry(ErrorKind::Internal, format!("{}: {e}", file.display())))?
+            .len();
+        let sectors = thin::sectors_for(size);
+        let thin_id = self.pool.make(&owner, None).await?;
+        let dev = self.pool.activate(thin_id, sectors).await?;
+        let copied = {
+            let (file, dev) = (file.clone(), dev.clone());
+            // The progress callback is borrowed: report from here instead.
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let task = tokio::task::spawn_blocking(move || {
+                copy_sparse(&file, &dev, &move |d, t| {
+                    let _ = tx.send((d, t));
+                })
+            });
+            while let Some((d, t)) = rx.recv().await {
+                progress(d, t);
+            }
+            task.await
+                .map_err(|e| Failure::retry(ErrorKind::Internal, e.to_string()))?
+        };
+        self.pool.deactivate(thin_id).await?;
+        copied
+            .map_err(|e| Failure::retry(ErrorKind::Internal, format!("writing the image: {e}")))?;
+        self.pool.complete(&owner, thin_id, sectors)?;
+        Ok(Imported {
+            digest,
+            size_bytes: size,
+        })
+    }
+
+    async fn delete(&self, image: &Image) -> Result<()> {
+        self.pool.remove(&thin::image_owner(&image.id)).await
+    }
+}

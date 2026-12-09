@@ -6,6 +6,9 @@
 
 #[cfg(feature = "fake")]
 pub mod fake;
+pub mod firecracker;
+pub mod thin;
+pub mod thin_images;
 
 use async_trait::async_trait;
 use towa_node_proto::v1::{ErrorDetail, ErrorKind, Image, MachineSpec, OciSource, RuntimeClass};

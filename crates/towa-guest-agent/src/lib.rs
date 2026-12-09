@@ -5,4 +5,5 @@
 //! exec survives both a dropped connection and a towa-node restart.
 
 pub mod exec;
+pub mod init;
 pub mod service;

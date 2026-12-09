@@ -2,7 +2,7 @@
 
 use std::pin::Pin;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
@@ -18,11 +18,25 @@ use crate::exec::{self, Event, Execs, Exit};
 
 pub struct GuestService {
     execs: Execs,
+    /// PID 1 duties are ours: Shutdown powers the machine off.
+    init: bool,
+    /// Set by Shutdown: open exec streams end before processes are stopped.
+    closing: watch::Sender<bool>,
 }
 
 impl GuestService {
     pub fn new(execs: Execs) -> Self {
-        GuestService { execs }
+        GuestService {
+            execs,
+            init: false,
+            closing: watch::Sender::new(false),
+        }
+    }
+
+    /// For the agent that runs as the machine's init.
+    pub fn as_init(mut self) -> Self {
+        self.init = true;
+        self
     }
 
     pub fn into_server(self) -> GuestServer<Self> {
@@ -166,6 +180,7 @@ impl guest_server::Guest for GuestService {
                 }
             }
         });
+        let mut closing = self.closing.subscribe();
         tokio::spawn(async move {
             let _done = done_tx;
             let mut reader = reader;
@@ -175,6 +190,12 @@ impl guest_server::Guest for GuestService {
                 let ev = tokio::select! {
                     ev = reader.next() => ev,
                     _ = tx.closed() => return,
+                    _ = async { closing.wait_for(|c| *c).await.map(|_| ()) } => {
+                        // Not a guest error: towa-node reports it as the
+                        // guest going away.
+                        tx.send(Err(Status::unavailable("the machine is shutting down"))).await.ok();
+                        return;
+                    }
                 };
                 let Some(ev) = ev else { return };
                 if tx.send(Ok(response(ev))).await.is_err() {
@@ -189,6 +210,17 @@ impl guest_server::Guest for GuestService {
         &self,
         _req: Request<ShutdownRequest>,
     ) -> Result<Response<ShutdownResponse>, Status> {
-        Err(Status::unimplemented("shutdown is not implemented yet"))
+        if !self.init {
+            return Err(Status::failed_precondition(
+                "this agent is not the machine's init",
+            ));
+        }
+        self.closing.send_replace(true);
+        // Answer first; the connection goes with the machine.
+        tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            crate::init::power_off().await;
+        });
+        Ok(Response::new(ShutdownResponse {}))
     }
 }
