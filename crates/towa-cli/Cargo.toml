@@ -1,0 +1,19 @@
+[package]
+name = "towa-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "towa"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive", "env"] }
+getrandom = "0.4.4"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "blocking"] }
+serde_json = "1.0.157"
+
+[lints]
+workspace = true
