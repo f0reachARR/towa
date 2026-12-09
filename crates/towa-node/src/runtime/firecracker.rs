@@ -327,6 +327,25 @@ impl Firecracker {
         Ok(())
     }
 
+    /// The VM runs in its own empty netns, not the host's: checked on the
+    /// process itself at every start, not only on the netns.
+    fn check_isolated(&self, jail: &str) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let unhealthy = |m: String| Failure::retry(ErrorKind::NodeUnhealthy, m);
+        let pid = find_process(jail).ok_or_else(|| internal(format!("{jail} is gone")))?;
+        let ns = |p: &Path| std::fs::metadata(p).map(|m| (m.dev(), m.ino()));
+        let vm = ns(Path::new(&format!("/proc/{pid}/ns/net")))
+            .map_err(|e| internal(format!("the netns of {jail}: {e}")))?;
+        let want = ns(&Path::new("/var/run/netns").join(jail))
+            .map_err(|e| internal(format!("netns {jail}: {e}")))?;
+        let host = ns(Path::new("/proc/1/ns/net"))
+            .map_err(|e| internal(format!("the host's netns: {e}")))?;
+        if vm != want || vm == host {
+            return Err(unhealthy(format!("{jail} does not run in its own netns")));
+        }
+        Ok(())
+    }
+
     fn ensure_parent_cgroup(&self) -> Result<()> {
         let parent = Path::new("/sys/fs/cgroup").join(&self.cfg.prefix);
         std::fs::create_dir_all(&parent).map_err(|e| internal(format!("cgroup: {e}")))?;
@@ -659,6 +678,7 @@ impl Runtime for Firecracker {
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+            self.check_isolated(&jail)?;
             self.configure_and_boot(&sock, spec).await?;
             self.wait_for_agent(&jail, &spec.id).await
         };

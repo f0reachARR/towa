@@ -144,15 +144,57 @@ pub async fn power_off() {
             break;
         }
     }
+    // SAFETY: as above.
     unsafe {
         libc::kill(-1, libc::SIGKILL);
+    }
+    // A killed process holds its files until it is gone.
+    for _ in 0..50 {
+        if only_us_left() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // SAFETY: no pointers.
+    unsafe {
         libc::sync();
     }
-    let _ = mount("", "/", "", libc::MS_REMOUNT | libc::MS_RDONLY, "");
+    unmount_all_but_essentials();
+    let mut remounted = mount("", "/", "", libc::MS_REMOUNT | libc::MS_RDONLY, "");
+    if remounted.is_err() {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        remounted = mount("", "/", "", libc::MS_REMOUNT | libc::MS_RDONLY, "");
+    }
+    if let Err(e) = remounted {
+        eprintln!("towa-guest-agent: the root stays writable at power-off: {e}");
+    }
     // SAFETY: no pointers.
     unsafe {
         libc::sync();
         libc::reboot(libc::RB_AUTOBOOT);
+    }
+}
+
+/// Unmounts what processes mounted (Docker's overlays and the like),
+/// deepest first, so the root can go read-only.
+fn unmount_all_but_essentials() {
+    let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") else {
+        return;
+    };
+    let keep = ["/", "/proc", "/sys", "/dev"];
+    let targets: Vec<String> = mounts
+        .lines()
+        .filter_map(|l| l.split(' ').nth(1))
+        // Octal escapes (\040 for a space) as the kernel writes them.
+        .map(|t| t.replace("\\040", " "))
+        .filter(|t| !keep.contains(&t.as_str()))
+        .collect();
+    for t in targets.iter().rev() {
+        let path = cstr(t);
+        // SAFETY: a NUL-terminated path.
+        unsafe {
+            libc::umount2(path.as_ptr(), 0);
+        }
     }
 }
 

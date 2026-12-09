@@ -78,14 +78,43 @@ pub struct ThinImages {
 }
 
 impl ThinImages {
-    /// `work` is emptied: what is there is left by imports that died.
+    /// `work` is emptied: what is there is left by imports that died,
+    /// including a filesystem mounted to be filled (its loop device goes
+    /// with the mount).
     pub fn new(pool: Arc<ThinPool>, fetch: Arc<dyn Fetch>, work: PathBuf) -> Self {
-        let _ = std::fs::remove_dir_all(&work);
+        for target in mounts_under(&work).iter().rev() {
+            match std::process::Command::new("umount").arg(target).output() {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    tracing::warn!(target, error = %String::from_utf8_lossy(&o.stderr).trim(), "unmounting a left import")
+                }
+                Err(e) => tracing::warn!(target, error = %e, "unmounting a left import"),
+            }
+        }
+        if let Err(e) = std::fs::remove_dir_all(&work)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(work = %work.display(), error = %e, "emptying the import work area");
+        }
         ThinImages { pool, fetch, work }
     }
 }
 
 const COPY_CHUNK: usize = 1024 * 1024;
+
+/// Mount points at or under `dir`, in mount order.
+fn mounts_under(dir: &Path) -> Vec<String> {
+    let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") else {
+        return vec![];
+    };
+    let dir = dir.to_string_lossy().into_owned();
+    mounts
+        .lines()
+        .filter_map(|l| l.split(' ').nth(1))
+        .filter(|t| *t == dir || t.starts_with(&format!("{dir}/")))
+        .map(str::to_owned)
+        .collect()
+}
 
 /// Copies `src` onto the device, skipping all-zero chunks: a new thin
 /// volume reads as zeros, and unwritten blocks take no room in the pool.

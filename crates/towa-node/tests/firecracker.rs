@@ -133,6 +133,9 @@ fn cleanup(p: &str) {
     let dir = format!("/var/tmp/towa-fc-test-{p}");
     run(&format!("pkill -9 -f -- '[-]-id {p}-m' ; sleep 0.5"));
     run(&format!(
+        "awk '{{print $2}}' /proc/mounts | grep '^{dir}/' | sort -r | xargs -r -n1 umount"
+    ));
+    run(&format!(
         "for d in $(dmsetup ls | awk '{{print $1}}' | grep '^{p}-t'); do dmsetup remove --retry $d; done"
     ));
     run(&format!("dmsetup remove --retry {p}-pool 2>/dev/null"));
@@ -378,6 +381,24 @@ async fn a_firecracker_machine_lives_its_whole_life() {
             .any(|l| l == fc_pid),
         "Firecracker {fc_pid} is not in {cg}"
     );
+
+    // The VM runs in its own netns, not the host's.
+    let ns = |p: String| std::fs::read_link(p).unwrap();
+    let vm_ns = ns(format!("/proc/{fc_pid}/ns/net"));
+    assert_ne!(
+        vm_ns,
+        ns("/proc/1/ns/net".into()),
+        "the VM is in the host's netns"
+    );
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ino = |p: String| std::fs::metadata(p).unwrap().ino();
+        assert_eq!(
+            ino(format!("/proc/{fc_pid}/ns/net")),
+            ino(format!("/var/run/netns/{}-m1", h.host.prefix)),
+            "the VM is not in its jail's netns"
+        );
+    }
 
     // The exec contract, in the VM.
     cases::all(&mut h.data, "m").await;
@@ -882,6 +903,13 @@ uid_base = 40000
         })
         .await
         .unwrap();
+    // Killed in the middle of the import: the next towa-node resumes it and
+    // clears what the dead one left (a mounted filesystem among it).
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    let mut daemon = spawn();
+    let (mut client, _) = connect().await;
     wait(
         &mut client,
         "the import",
@@ -892,6 +920,17 @@ uid_base = 40000
         }),
     )
     .await;
+    let work = host.dir.join("state/work").display().to_string();
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap();
+    assert!(
+        !mounts.contains(&work),
+        "an import's mount stayed: {mounts}"
+    );
+    let loops = sh("losetup -a");
+    assert!(
+        !loops.contains(&work),
+        "an import's loop device stayed: {loops}"
+    );
     client
         .put_machine(PutMachineRequest {
             spec: Some(fc_spec("m", 1, DesiredState::Running)),
@@ -1089,6 +1128,72 @@ async fn docker_runs_inside_a_machine() {
         "docker build: {r:?}"
     );
     assert_eq!(r.stdout_text().trim(), "built");
+
+    // Stopped with a container running whose PID 1 ignores SIGTERM: the
+    // filesystem still goes down clean, and what Docker kept is there.
+    exec_out(
+        &mut h,
+        &[
+            "docker",
+            "run",
+            "-d",
+            "local/busybox",
+            "/bin/busybox",
+            "sleep",
+            "1000",
+        ],
+    )
+    .await;
+    let docker_spec = |generation, desired| MachineSpec {
+        image_id: "docker".into(),
+        resources: Some(Resources {
+            vcpus: 2,
+            memory_bytes: 2048 * MIB,
+            disk_bytes: 8192 * MIB,
+        }),
+        ..fc_spec("m", generation, desired)
+    };
+    h.put(docker_spec(2, DesiredState::Stopped)).await;
+    h.wait_machine("m", "stopped", |m| reconciled(m, 2, Phase::Stopped))
+        .await;
+    h.put(docker_spec(3, DesiredState::Running)).await;
+    h.wait_machine("m", "running again", |m| reconciled(m, 3, Phase::Running))
+        .await;
+    let recovered = exec_out(
+        &mut h,
+        &["sh", "-c", "dmesg | grep -c 'recovery complete' || true"],
+    )
+    .await;
+    assert_eq!(
+        recovered.trim(),
+        "0",
+        "the filesystem was not unmounted cleanly"
+    );
+    exec_out(
+        &mut h,
+        &["sh", "-c", "dockerd >/var/log/dockerd.log 2>&1 &"],
+    )
+    .await;
+    let mut images = String::new();
+    for _ in 0..60 {
+        let mut s = open(
+            &mut h.data,
+            start("m", &["docker", "images", "--format", "{{.Repository}}"]),
+        )
+        .await
+        .unwrap();
+        s.started().await;
+        let r = s.read_to_exit().await;
+        if r.exit == Some(exec_exit::Status::Code(0)) {
+            images = r.stdout_text();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        images.contains("local/built"),
+        "Docker's images are gone: {images:?}"
+    );
 }
 
 /// An older towa-guest-agent with this towa-node: a machine restored from a
