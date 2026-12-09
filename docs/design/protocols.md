@@ -171,4 +171,4 @@ exec のメッセージはノードの `Data.Exec` と同じ形にするが、�
 - tombstone は towa-api の `ForgetMachine` で捨てる。
 - Image の ID は towa-api が決める。digest から決めると、同じ中身の取り込みが一つにまとまる代わりに、タグや commit の系譜（ADR 4）を ID で区別できなくなる。
 
-KVM が要る試験は、当面は手元から sagit で回す。CI の場所は後で決める。
+KVM が要る試験は、当面は手元から sagit で回す。CI は GitHub Actions にする予定で、作るのは後にする（2026-12-09）。
