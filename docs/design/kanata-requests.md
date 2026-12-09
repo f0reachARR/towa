@@ -11,3 +11,17 @@ towa の段階が下の「要る段階」に達するまでに、kanata 側で�
 | fake-ip の書き出しと取り込み | fake-ip のアドレスはクライアントごとに独立していて、移す API がない | フォークでは、親のクライアントの fake-ip を子に移す。ノードの移動では、移す先の kanata に移す | フォークは 3、移動は 4 |
 | inject rule と rewrite rule の重なりの警告 | 同じ宛先の同じヘッダーに書く inject rule や、範囲の重なる rewrite rule が一つのクライアントに効くと、ruleset の並び順で結果が変わる。towa はこの状態を作らないと決めた（[egress の設定がマシンにどう効くか](egress-config.md)） | towa はこの警告を誤りとして扱い、変更を拒否する | 1e |
 | 同じ secret を別のヘッダーに書く変更の報告 | `reach_growth` はホストとポートの単位で、同じホストの別のヘッダーに同じ secret を書く変更を報告しない（PoC の[項目 9](poc/09-kanata-secret-change.md)） | `reach_growth` と同じく、確認を求める | 1e |
+
+## 実装の状況
+
+2026-12-09 に、kanata の `ed2b531`（origin の最新）で確かめた。
+1e で要る四つは、まだどれも入っていない。
+
+| 要望 | 確かめたこと |
+| --- | --- |
+| カーソルつきで永続化した拒否のイベント | 拒否を読めるのは `GET /v1/logs?follow=true` だけで、カーソルはない（OTLP の送り出しにもない） |
+| 自分のアドレスの範囲の宣言 | 設定にない。`docs/deployment.md` に、起動のあとに増えたアドレスの制限が残っている |
+| inject rule と rewrite rule の重なりの警告 | rewrite には `rewrite-shadowed` がある。同じヘッダーに書く inject rule の重なりの警告はない |
+| 同じ secret を別のヘッダーに書く変更の報告 | `reach_growth` の宛先（`Destination`）にヘッダーの欄がない |
+
+同じ日に、towa は回避策を作らず、kanata 側で実装されるのを待ってから 1e に入ると決めた。
