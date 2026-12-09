@@ -19,6 +19,7 @@ machines = 64
 # A dm-thin pool made by the operator, 64 KiB blocks.
 pool = "towa-pool"
 
+# The runtime classes: either or both.
 [firecracker]
 firecracker = "/opt/towa/bin/firecracker"
 jailer = "/opt/towa/bin/jailer"
@@ -28,3 +29,11 @@ initramfs = "/opt/towa/guest/initramfs.cpio.gz"
 chroot_base = "/srv/towa/jail"
 log_dir = "/var/log/towa-node/machines"
 uid_base = 100000
+
+[gvisor]
+runsc = "/opt/towa/bin/runsc"
+# A static towa-guest-agent: the one built for the initramfs.
+agent = "/opt/towa/guest/towa-guest-agent"
+# Root only (made 0700): runsc's state, the mounted disks, the sockets.
+base_dir = "/srv/towa/gvisor"
+log_dir = "/var/log/towa-node/machines"

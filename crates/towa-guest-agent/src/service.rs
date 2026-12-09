@@ -19,7 +19,7 @@ use crate::exec::{self, Event, Execs, Exit};
 pub struct GuestService {
     execs: Execs,
     /// PID 1 duties are ours: Shutdown powers the machine off.
-    init: bool,
+    init: Option<crate::init::Machine>,
     /// Set by Shutdown: open exec streams end before processes are stopped.
     closing: watch::Sender<bool>,
 }
@@ -28,14 +28,14 @@ impl GuestService {
     pub fn new(execs: Execs) -> Self {
         GuestService {
             execs,
-            init: false,
+            init: None,
             closing: watch::Sender::new(false),
         }
     }
 
     /// For the agent that runs as the machine's init.
-    pub fn as_init(mut self) -> Self {
-        self.init = true;
+    pub fn as_init(mut self, machine: crate::init::Machine) -> Self {
+        self.init = Some(machine);
         self
     }
 
@@ -210,16 +210,16 @@ impl guest_server::Guest for GuestService {
         &self,
         _req: Request<ShutdownRequest>,
     ) -> Result<Response<ShutdownResponse>, Status> {
-        if !self.init {
+        let Some(machine) = self.init else {
             return Err(Status::failed_precondition(
                 "this agent is not the machine's init",
             ));
-        }
+        };
         self.closing.send_replace(true);
         // Answer first; the connection goes with the machine.
-        tokio::spawn(async {
+        tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            crate::init::power_off().await;
+            crate::init::power_off(machine).await;
         });
         Ok(Response::new(ShutdownResponse {}))
     }

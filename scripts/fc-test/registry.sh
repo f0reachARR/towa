@@ -14,6 +14,7 @@ FROM ubuntu:24.04
 RUN apt-get update -qq && apt-get install -y -qq libcap2-bin >/dev/null \
  && cp /bin/sleep /usr/local/bin/capsleep \
  && setcap cap_net_raw+ep /usr/local/bin/capsleep \
+ && cp /usr/bin/id /usr/local/bin/suid-id && chmod 4755 /usr/local/bin/suid-id \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir /many && cd /many && seq 1 100000 | xargs touch
 USER nobody:nogroup

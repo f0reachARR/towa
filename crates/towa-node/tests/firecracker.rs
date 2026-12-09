@@ -7,6 +7,11 @@
 //! - TOWA_FC_INITRAMFS: images/guest/initramfs/build.sh's output
 //! - TOWA_FC_IMAGE: an ext4 image (a `docker export` of ubuntu:24.04)
 //!
+//! and for the gVisor runtime as well (its tests are skipped without):
+//!
+//! - TOWA_GV_RUNSC: runsc
+//! - TOWA_GV_AGENT: a static towa-guest-agent
+//!
 //! Each run makes its own small thin pool on loop devices and its own
 //! names (prefix `twt<pid>`), and removes all of it at the end, also when
 //! a check fails.
@@ -21,6 +26,7 @@ use common::exec::*;
 use common::exec_cases as cases;
 use common::*;
 use towa_node::runtime::firecracker::{self, Firecracker};
+use towa_node::runtime::gvisor::{self, Gvisor};
 use towa_node::runtime::oci::Oci;
 use towa_node::runtime::thin::ThinPool;
 use towa_node::runtime::thin_images::{Fetch, Fetched, LocalFiles, ThinImages};
@@ -28,6 +34,15 @@ use towa_node::runtime::{ImageBackend, Runtime};
 use towa_node_proto::v1::{CloseStdin, ExecStart, OciSource, exec_exit, exec_request};
 
 const FC_CLASS: &str = "firecracker";
+const GV_CLASS: &str = "gvisor";
+
+fn gvisor_enabled() -> bool {
+    let on = std::env::var("TOWA_GV_RUNSC").is_ok() && std::env::var("TOWA_GV_AGENT").is_ok();
+    if !on {
+        eprintln!("skipped: TOWA_GV_RUNSC and TOWA_GV_AGENT are not set");
+    }
+    on
+}
 
 fn env(name: &str) -> PathBuf {
     std::env::var(name)
@@ -105,6 +120,52 @@ impl Host {
         }
     }
 
+    fn gv_config(&self) -> gvisor::Config {
+        gvisor::Config {
+            class: GV_CLASS.into(),
+            runsc: env("TOWA_GV_RUNSC"),
+            agent: env("TOWA_GV_AGENT"),
+            base_dir: self.dir.join("gvisor"),
+            log_dir: self.dir.join("log"),
+            prefix: self.prefix.clone(),
+            max_machines: 16,
+            boot_timeout: Duration::from_secs(20),
+            stop_timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// The pid of the class's machine process in slot 1: Firecracker, or
+    /// gVisor's Sentry. Empty if none runs.
+    fn machine_pid(&self, class: &str) -> String {
+        let p = &self.prefix;
+        if class == FC_CLASS {
+            sh(&format!("pgrep -f -- '[-]-id {p}-m' || true"))
+        } else {
+            let d = self.dir.display();
+            sh(&format!(
+                "pgrep -f -- '[r]unsc-sandbox.*{d}/gvisor/' || true"
+            ))
+        }
+    }
+
+    /// The machine's cgroup in slot 1.
+    fn machine_cgroup(&self, class: &str) -> String {
+        let letter = if class == FC_CLASS { 'm' } else { 'g' };
+        format!("/sys/fs/cgroup/{p}/{p}-{letter}1", p = self.prefix)
+    }
+
+    /// What a stopped machine must not leave: netns, mounted disks.
+    fn assert_no_leftovers(&self, what: &str) {
+        let left = sh(&format!("ip netns list | grep '^{}-' || true", self.prefix));
+        assert!(left.is_empty(), "{what}: netns stayed: {left}");
+        let mounts = std::fs::read_to_string("/proc/mounts").unwrap();
+        let m = format!("{}/gvisor/m/", self.dir.display());
+        assert!(
+            !mounts.contains(&m),
+            "{what}: a disk stayed mounted: {mounts}"
+        );
+    }
+
     /// The dm devices of this run, but the pool.
     fn volumes(&self) -> Vec<String> {
         sh("dmsetup ls")
@@ -132,6 +193,9 @@ fn cleanup(p: &str) {
     };
     let dir = format!("/var/tmp/towa-fc-test-{p}");
     run(&format!("pkill -9 -f -- '[-]-id {p}-m' ; sleep 0.5"));
+    run(&format!(
+        "for c in /sys/fs/cgroup/{p}/{p}-g*/; do echo 1 > $c/cgroup.kill; done 2>/dev/null; sleep 0.5"
+    ));
     run(&format!(
         "awk '{{print $2}}' /proc/mounts | grep '^{dir}/' | sort -r | xargs -r -n1 umount"
     ));
@@ -231,14 +295,20 @@ async fn serve_fc(
             .await
             .unwrap(),
     );
-    let rt: Arc<dyn Runtime> =
-        Arc::new(Firecracker::new(host.fc_config(), pool.clone(), db).unwrap());
+    let mut runtimes: Vec<Arc<dyn Runtime>> = vec![Arc::new(
+        Firecracker::new(host.fc_config(), pool.clone(), db).unwrap(),
+    )];
+    if std::env::var("TOWA_GV_RUNSC").is_ok() && std::env::var("TOWA_GV_AGENT").is_ok() {
+        runtimes.push(Arc::new(
+            Gvisor::new(host.gv_config(), pool.clone(), db).unwrap(),
+        ));
+    }
     let images: Arc<dyn ImageBackend> = Arc::new(ThinImages::new(
         pool,
         Arc::new(TestFetch),
         host.dir.join("work"),
     ));
-    serve_any(db, vec![rt], images, fc_node_config()).await
+    serve_any(db, runtimes, images, fc_node_config()).await
 }
 
 impl Fc {
@@ -311,8 +381,12 @@ impl Fc {
 }
 
 fn fc_spec(id: &str, generation: u64, desired: DesiredState) -> MachineSpec {
+    class_spec(FC_CLASS, id, generation, desired)
+}
+
+fn class_spec(class: &str, id: &str, generation: u64, desired: DesiredState) -> MachineSpec {
     MachineSpec {
-        runtime_class: FC_CLASS.into(),
+        runtime_class: class.into(),
         resources: Some(Resources {
             vcpus: 1,
             memory_bytes: 512 * MIB,
@@ -327,7 +401,22 @@ async fn a_firecracker_machine_lives_its_whole_life() {
     if !enabled() {
         return;
     }
+    lives_its_whole_life(FC_CLASS).await;
+}
+
+#[tokio::test]
+async fn a_gvisor_machine_lives_its_whole_life() {
+    if !enabled() || !gvisor_enabled() {
+        return;
+    }
+    lives_its_whole_life(GV_CLASS).await;
+}
+
+/// One machine of `class`, from import to deletion, with what goes wrong on
+/// the way: a towa-node restart, a crash, a hang.
+async fn lives_its_whole_life(class: &'static str) {
     let mut h = Fc::new().await;
+    let spec = |generation, desired| class_spec(class, "m", generation, desired);
 
     // Import.
     let image = env("TOWA_FC_IMAGE");
@@ -351,7 +440,7 @@ async fn a_firecracker_machine_lives_its_whole_life() {
 
     // Create and start.
     let t0 = std::time::Instant::now();
-    h.put(fc_spec("m", 1, DesiredState::Running)).await;
+    h.put(spec(1, DesiredState::Running)).await;
     h.wait_machine("m", "running", |m| reconciled(m, 1, Phase::Running))
         .await;
     eprintln!("create and boot: {:?}", t0.elapsed());
@@ -365,9 +454,11 @@ async fn a_firecracker_machine_lives_its_whole_life() {
     assert!(r.stdout_text().contains("Ubuntu"), "{r:?}");
     assert_eq!(r.exit, Some(exec_exit::Status::Code(0)));
 
-    // The VM runs in its cgroup with the memory ceiling.
-    let fc_pid = sh(&format!("pgrep -f -- '[-]-id {}-m'", h.host.prefix));
-    let cg = format!("/sys/fs/cgroup/{p}/{p}-m1", p = h.host.prefix);
+    // The machine runs in its cgroup with the memory ceiling, out of the
+    // host's netns.
+    let pid = h.host.machine_pid(class);
+    assert!(!pid.is_empty(), "no machine process");
+    let cg = h.host.machine_cgroup(class);
     assert_eq!(
         std::fs::read_to_string(format!("{cg}/memory.max"))
             .unwrap()
@@ -378,23 +469,20 @@ async fn a_firecracker_machine_lives_its_whole_life() {
         std::fs::read_to_string(format!("{cg}/cgroup.procs"))
             .unwrap()
             .lines()
-            .any(|l| l == fc_pid),
-        "Firecracker {fc_pid} is not in {cg}"
+            .any(|l| l == pid),
+        "{pid} is not in {cg}"
     );
-
-    // The VM runs in its own netns, not the host's.
     let ns = |p: String| std::fs::read_link(p).unwrap();
-    let vm_ns = ns(format!("/proc/{fc_pid}/ns/net"));
     assert_ne!(
-        vm_ns,
+        ns(format!("/proc/{pid}/ns/net")),
         ns("/proc/1/ns/net".into()),
-        "the VM is in the host's netns"
+        "the machine is in the host's netns"
     );
-    {
+    if class == FC_CLASS {
         use std::os::unix::fs::MetadataExt;
         let ino = |p: String| std::fs::metadata(p).unwrap().ino();
         assert_eq!(
-            ino(format!("/proc/{fc_pid}/ns/net")),
+            ino(format!("/proc/{pid}/ns/net")),
             ino(format!("/var/run/netns/{}-m1", h.host.prefix)),
             "the VM is not in its jail's netns"
         );
@@ -494,7 +582,7 @@ async fn a_firecracker_machine_lives_its_whole_life() {
     // Stopping ends open streams as the guest going away.
     let mut s = open(&mut h.data, start("m", &["cat"])).await.unwrap();
     s.started().await;
-    h.put(fc_spec("m", 2, DesiredState::Stopped)).await;
+    h.put(spec(2, DesiredState::Stopped)).await;
     let e = s.next().await.err().unwrap();
     assert_eq!(e.kind(), ErrorKind::GuestUnreachable);
     h.wait_machine("m", "stopped", |m| reconciled(m, 2, Phase::Stopped))
@@ -506,7 +594,7 @@ async fn a_firecracker_machine_lives_its_whole_life() {
 
     // What was written survives a stop and a start: Shutdown writes the
     // filesystem out (no sync here on purpose).
-    h.put(fc_spec("m", 3, DesiredState::Running)).await;
+    h.put(spec(3, DesiredState::Running)).await;
     h.wait_machine("m", "running again", |m| reconciled(m, 3, Phase::Running))
         .await;
     let mut s = open(
@@ -520,28 +608,31 @@ async fn a_firecracker_machine_lives_its_whole_life() {
         s.read_to_exit().await.exit,
         Some(exec_exit::Status::Code(0))
     );
-    h.put(fc_spec("m", 4, DesiredState::Stopped)).await;
+    h.put(spec(4, DesiredState::Stopped)).await;
     h.wait_machine("m", "stopped", |m| reconciled(m, 4, Phase::Stopped))
         .await;
-    h.put(fc_spec("m", 5, DesiredState::Running)).await;
+    h.put(spec(5, DesiredState::Running)).await;
     h.wait_machine("m", "running", |m| reconciled(m, 5, Phase::Running))
         .await;
-    // The clean stop left the filesystem clean: no journal recovery.
-    let mut s = open(
-        &mut h.data,
-        start(
-            "m",
-            &["sh", "-c", "dmesg | grep -c 'recovery complete' || true"],
-        ),
-    )
-    .await
-    .unwrap();
-    s.started().await;
-    assert_eq!(
-        s.read_to_exit().await.stdout_text().trim(),
-        "0",
-        "the filesystem was not unmounted cleanly"
-    );
+    // The clean stop left the filesystem clean: no journal recovery (the
+    // guest kernel's log; gVisor has none).
+    if class == FC_CLASS {
+        let mut s = open(
+            &mut h.data,
+            start(
+                "m",
+                &["sh", "-c", "dmesg | grep -c 'recovery complete' || true"],
+            ),
+        )
+        .await
+        .unwrap();
+        s.started().await;
+        assert_eq!(
+            s.read_to_exit().await.stdout_text().trim(),
+            "0",
+            "the filesystem was not unmounted cleanly"
+        );
+    }
     let mut s = open(&mut h.data, start("m", &["cat", "/root/f"]))
         .await
         .unwrap();
@@ -549,12 +640,11 @@ async fn a_firecracker_machine_lives_its_whole_life() {
     assert_eq!(s.read_to_exit().await.stdout_text(), "kept\n");
 
     // A VM killed behind towa-node's back is started again.
-    let find = format!("pgrep -f -- '[-]-id {}-m' || true", h.host.prefix);
-    let old = sh(&find);
+    let old = h.host.machine_pid(class);
     sh(&format!("kill -9 {old}"));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
-        let now = sh(&find);
+        let now = h.host.machine_pid(class);
         if !now.is_empty() && now != old {
             break;
         }
@@ -577,8 +667,8 @@ async fn a_firecracker_machine_lives_its_whole_life() {
     );
 
     // A VM that died, declared stopped at once: what it left goes too.
-    sh(&format!("kill -9 {}", sh(&find)));
-    h.put(fc_spec("m", 6, DesiredState::Stopped)).await;
+    sh(&format!("kill -9 {}", h.host.machine_pid(class)));
+    h.put(spec(6, DesiredState::Stopped)).await;
     h.wait_machine("m", "a dead VM stopped", |m| {
         reconciled(m, 6, Phase::Stopped)
     })
@@ -587,20 +677,15 @@ async fn a_firecracker_machine_lives_its_whole_life() {
         h.host.volumes().is_empty(),
         "a dead VM's disk stayed active"
     );
-    let left = sh(&format!(
-        "ip netns list | grep '^{}-' || true",
-        h.host.prefix
-    ));
-    assert!(left.is_empty(), "a dead VM's netns stayed: {left}");
-    h.put(fc_spec("m", 7, DesiredState::Running)).await;
+    h.host.assert_no_leftovers("a dead machine");
+    h.put(spec(7, DesiredState::Running)).await;
     h.wait_machine("m", "running", |m| reconciled(m, 7, Phase::Running))
         .await;
 
     // A VM that hangs is still stopped, within the stop deadline.
-    let pid = sh(&find);
-    sh(&format!("kill -STOP {pid}"));
+    sh(&format!("kill -STOP {}", h.host.machine_pid(class)));
     let t0 = std::time::Instant::now();
-    h.put(fc_spec("m", 8, DesiredState::Stopped)).await;
+    h.put(spec(8, DesiredState::Stopped)).await;
     h.wait_machine("m", "a hung VM stopped", |m| {
         reconciled(m, 8, Phase::Stopped)
     })
@@ -643,11 +728,7 @@ async fn a_firecracker_machine_lives_its_whole_life() {
         .parse()
         .unwrap();
     assert_eq!(used, 0, "the pool still holds data: {status}");
-    let left = sh(&format!(
-        "ip netns list | grep '^{}-' || true",
-        h.host.prefix
-    ));
-    assert!(left.is_empty(), "netns left: {left}");
+    h.host.assert_no_leftovers("after deletion");
 }
 
 fn enabled() -> bool {
@@ -659,7 +740,11 @@ fn enabled() -> bool {
 }
 
 async fn exec_out(h: &mut Fc, argv: &[&str]) -> String {
-    let mut s = open(&mut h.data, start("m", argv)).await.unwrap();
+    exec_on(h, "m", argv).await
+}
+
+async fn exec_on(h: &mut Fc, id: &str, argv: &[&str]) -> String {
+    let mut s = open(&mut h.data, start(id, argv)).await.unwrap();
     s.started().await;
     let r = s.read_to_exit().await;
     assert_eq!(r.exit, Some(exec_exit::Status::Code(0)), "{argv:?}: {r:?}");
@@ -710,39 +795,48 @@ async fn images_from_registries_boot_with_their_attributes() {
     let img = import(&mut h, "caps", &reference).await;
     assert_eq!(img.user, "nobody:nogroup");
     assert!(img.digest.starts_with("sha256:"), "{img:?}");
-    h.put(MachineSpec {
-        image_id: "caps".into(),
-        ..fc_spec("c", 1, DesiredState::Running)
-    })
-    .await;
-    h.wait_machine("c", "running", |m| reconciled(m, 1, Phase::Running))
+    let mut classes = vec![(FC_CLASS, "c")];
+    if gvisor_enabled() {
+        classes.push((GV_CLASS, "cg"));
+    }
+    for (class, id) in classes {
+        h.put(MachineSpec {
+            image_id: "caps".into(),
+            ..class_spec(class, id, 1, DesiredState::Running)
+        })
         .await;
-    // The image's default user and group, unless the exec names one.
-    let mut s = open(
-        &mut h.data,
-        start("c", &["sh", "-c", "echo $(id -u) $(id -g)"]),
-    )
-    .await
-    .unwrap();
-    s.started().await;
-    assert_eq!(s.read_to_exit().await.stdout_text(), "65534 65534\n");
-    let mut s = open(
-        &mut h.data,
-        exec_request::Msg::Start(ExecStart {
-            machine_id: "c".into(),
-            argv: vec!["getcap".into(), "/usr/local/bin/capsleep".into()],
-            user: "root".into(),
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
-    s.started().await;
-    let caps = s.read_to_exit().await.stdout_text();
-    assert!(
-        caps.contains("cap_net_raw"),
-        "the file capability was lost: {caps:?}"
-    );
+        h.wait_machine(id, "running", |m| reconciled(m, 1, Phase::Running))
+            .await;
+        // The image's default user and group, unless the exec names one.
+        assert_eq!(
+            exec_on(&mut h, id, &["sh", "-c", "echo $(id -u) $(id -g)"]).await,
+            "65534 65534\n",
+            "{class}"
+        );
+        // setuid binaries raise the user (sudo works).
+        assert_eq!(
+            exec_on(&mut h, id, &["/usr/local/bin/suid-id", "-u"]).await,
+            "0\n",
+            "{class}: setuid did not work"
+        );
+        let mut s = open(
+            &mut h.data,
+            exec_request::Msg::Start(ExecStart {
+                machine_id: id.into(),
+                argv: vec!["getcap".into(), "/usr/local/bin/capsleep".into()],
+                user: "root".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        s.started().await;
+        let caps = s.read_to_exit().await.stdout_text();
+        assert!(
+            caps.contains("cap_net_raw"),
+            "{class}: the file capability was lost: {caps:?}"
+        );
+    }
     // 100 000 small files fit.
     let mut s = open(&mut h.data, start("c", &["sh", "-c", "ls /many | wc -l"]))
         .await
@@ -1220,4 +1314,68 @@ async fn an_older_guest_agent_still_works() {
     h.put(fc_spec("m", 2, DesiredState::Stopped)).await;
     h.wait_machine("m", "stopped", |m| reconciled(m, 2, Phase::Stopped))
         .await;
+}
+
+/// Firecracker and gVisor machines from one Image on one node: their disks
+/// are their own, stopping one leaves the other, and a towa-node restart
+/// adopts what runs without starting it again.
+#[tokio::test]
+async fn both_classes_share_a_node_and_an_image() {
+    if !enabled() || !gvisor_enabled() {
+        return;
+    }
+    let mut h = Fc::new().await;
+    let image = env("TOWA_FC_IMAGE");
+    import(&mut h, "img", &format!("file://{}", image.display())).await;
+    h.put(class_spec(FC_CLASS, "f", 1, DesiredState::Running))
+        .await;
+    h.put(class_spec(GV_CLASS, "g", 1, DesiredState::Running))
+        .await;
+    for id in ["f", "g"] {
+        h.wait_machine(id, "running", |m| reconciled(m, 1, Phase::Running))
+            .await;
+        exec_on(&mut h, id, &["sh", "-c", &format!("echo {id} > /root/who")]).await;
+    }
+    // Each runs in its own class.
+    let dmesg = exec_on(&mut h, "g", &["dmesg"]).await;
+    assert!(dmesg.contains("gVisor"), "g is not in gVisor: {dmesg}");
+    let dmesg = exec_on(&mut h, "f", &["dmesg"]).await;
+    assert!(!dmesg.contains("gVisor"), "f is in gVisor");
+
+    h.put(class_spec(FC_CLASS, "f", 2, DesiredState::Stopped))
+        .await;
+    h.wait_machine("f", "stopped", |m| reconciled(m, 2, Phase::Stopped))
+        .await;
+    assert_eq!(exec_on(&mut h, "g", &["cat", "/root/who"]).await, "g\n");
+
+    let sentry = h.host.machine_pid(GV_CLASS);
+    h.restart().await;
+    h.wait_machine("g", "adopted", |m| m.phase() == Phase::Running)
+        .await;
+    h.wait_machine("f", "still stopped", |m| m.phase() == Phase::Stopped)
+        .await;
+    assert_eq!(h.host.machine_pid(GV_CLASS), sentry, "g was started again");
+
+    h.put(class_spec(FC_CLASS, "f", 3, DesiredState::Running))
+        .await;
+    h.wait_machine("f", "running", |m| reconciled(m, 3, Phase::Running))
+        .await;
+    assert_eq!(exec_on(&mut h, "f", &["cat", "/root/who"]).await, "f\n");
+    assert_eq!(exec_on(&mut h, "g", &["cat", "/root/who"]).await, "g\n");
+
+    for id in ["f", "g"] {
+        h.put(MachineSpec {
+            id: id.into(),
+            generation: 9,
+            desired: DesiredState::Deleted as i32,
+            ..Default::default()
+        })
+        .await;
+    }
+    for id in ["f", "g"] {
+        h.wait_machine(id, "deleted", |m| m.phase() == Phase::Deleted)
+            .await;
+    }
+    assert!(h.host.volumes().is_empty());
+    h.host.assert_no_leftovers("after deleting both");
 }

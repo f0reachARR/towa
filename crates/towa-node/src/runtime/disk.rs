@@ -1,0 +1,108 @@
+//! What the runtime classes share on the host: a machine's disk made from an
+//! Image, and running host tools.
+
+use std::time::Duration;
+
+use tokio::process::Command;
+use towa_node_proto::v1::{ErrorKind, MachineSpec};
+
+use super::thin::{self, ThinPool};
+use super::{Failure, Result};
+
+pub(crate) fn internal(what: impl std::fmt::Display) -> Failure {
+    Failure::retry(ErrorKind::Internal, what.to_string())
+}
+
+pub(crate) fn store_failure(e: crate::store::StoreError) -> Failure {
+    internal(format!("state store: {e}"))
+}
+
+/// Runs a host tool to completion; a failure carries its stderr.
+pub(crate) async fn run(cmd: &str, args: &[&str]) -> Result<String> {
+    run_within(cmd, args, Duration::from_secs(600)).await
+}
+
+/// As [`run`], killed at the deadline: for tools that can hang on a
+/// machine that hangs (runsc on a stopped sandbox).
+pub(crate) async fn run_within(cmd: &str, args: &[&str], within: Duration) -> Result<String> {
+    let out = Command::new(cmd).args(args).kill_on_drop(true).output();
+    let out = tokio::time::timeout(within, out)
+        .await
+        .map_err(|_| {
+            internal(format!(
+                "{cmd} {}: no answer within {within:?}",
+                args.join(" ")
+            ))
+        })?
+        .map_err(|e| internal(format!("{cmd}: {e}")))?;
+    if !out.status.success() {
+        return Err(internal(format!(
+            "{cmd} {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Makes the machine's disk: a snapshot of its Image, grown to `disk_bytes`
+/// (filesystem included) before the tenant has written anything. Idempotent.
+pub async fn create_machine_disk(pool: &ThinPool, spec: &MachineSpec) -> Result<()> {
+    let owner = thin::machine_owner(&spec.id);
+    if pool.volume(&owner)?.is_some() {
+        return Ok(());
+    }
+    pool.check_health().await?;
+    let Some((image, image_sectors)) = pool.volume(&thin::image_owner(&spec.image_id))? else {
+        return Err(Failure::retry(
+            ErrorKind::ImageNotFound,
+            format!("image {} is not on this node", spec.image_id),
+        ));
+    };
+    let disk = spec.resources.as_ref().map_or(0, |r| r.disk_bytes);
+    let sectors = thin::sectors_for(disk).max(image_sectors);
+    if disk < image_sectors * 512 {
+        return Err(Failure::permanent(
+            ErrorKind::InvalidSpec,
+            format!(
+                "disk_bytes {disk} is smaller than the image ({} bytes)",
+                image_sectors * 512
+            ),
+        ));
+    }
+    let thin_id = pool.make(&owner, Some(image)).await?;
+    if sectors > image_sectors {
+        let dev = pool.activate(thin_id, sectors).await?;
+        let dev_s = dev.to_string_lossy().into_owned();
+        let fsck = Command::new("e2fsck")
+            .args(["-f", "-p", &dev_s])
+            .output()
+            .await
+            .map_err(|e| internal(format!("e2fsck: {e}")))?;
+        // 0: clean, 1: fixed.
+        if fsck.status.code().is_none_or(|c| c > 1) {
+            pool.deactivate(thin_id).await?;
+            return Err(internal(format!(
+                "e2fsck of the new disk: {}",
+                String::from_utf8_lossy(&fsck.stdout).trim()
+            )));
+        }
+        let grown = run("resize2fs", &[&dev_s]).await;
+        pool.deactivate(thin_id).await?;
+        grown?;
+    }
+    pool.complete(&owner, thin_id, sectors)
+}
+
+/// Lets the cgroup controllers through the root and `prefix`, the parent of
+/// every machine's cgroup.
+pub(crate) fn ensure_parent_cgroup(prefix: &str) -> Result<()> {
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    let parent = root.join(prefix);
+    std::fs::create_dir_all(&parent).map_err(|e| internal(format!("cgroup: {e}")))?;
+    for (dir, what) in [(root, "root"), (parent.as_path(), "parent")] {
+        std::fs::write(dir.join("cgroup.subtree_control"), "+memory +cpu +pids")
+            .map_err(|e| internal(format!("enabling controllers in the {what} cgroup: {e}")))?;
+    }
+    Ok(())
+}

@@ -25,12 +25,12 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::process::Command;
 use tonic::transport::{Channel, Endpoint, Uri};
 use towa_guest_proto::v1::guest_client::GuestClient;
 use towa_guest_proto::v1::{HelloRequest, ShutdownRequest};
 use towa_node_proto::v1::{ErrorKind, MachineSpec, RuntimeClass};
 
+use super::disk::{self, internal, run, store_failure};
 use super::thin::{self, ThinPool};
 use super::{Failure, Observed, Result, Runtime};
 use crate::store::Store;
@@ -68,30 +68,6 @@ pub struct Firecracker {
     cfg: Config,
     pool: Arc<ThinPool>,
     store: Mutex<Store>,
-}
-
-fn internal(what: impl std::fmt::Display) -> Failure {
-    Failure::retry(ErrorKind::Internal, what.to_string())
-}
-
-fn store_failure(e: crate::store::StoreError) -> Failure {
-    internal(format!("state store: {e}"))
-}
-
-async fn run(cmd: &str, args: &[&str]) -> Result<String> {
-    let out = Command::new(cmd)
-        .args(args)
-        .output()
-        .await
-        .map_err(|e| internal(format!("{cmd}: {e}")))?;
-    if !out.status.success() {
-        return Err(internal(format!(
-            "{cmd} {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// One call to Firecracker's API over its Unix socket. Any status outside
@@ -346,19 +322,6 @@ impl Firecracker {
         Ok(())
     }
 
-    fn ensure_parent_cgroup(&self) -> Result<()> {
-        let parent = Path::new("/sys/fs/cgroup").join(&self.cfg.prefix);
-        std::fs::create_dir_all(&parent).map_err(|e| internal(format!("cgroup: {e}")))?;
-        for (dir, what) in [
-            (Path::new("/sys/fs/cgroup"), "root"),
-            (parent.as_path(), "parent"),
-        ] {
-            std::fs::write(dir.join("cgroup.subtree_control"), "+memory +cpu")
-                .map_err(|e| internal(format!("enabling controllers in the {what} cgroup: {e}")))?;
-        }
-        Ok(())
-    }
-
     /// Puts what the VM opens inside its chroot.
     fn fill_jail(&self, root: &Path, disk: &Path, uid: u32) -> Result<()> {
         use std::os::unix::fs::{MetadataExt, chown};
@@ -600,52 +563,7 @@ impl Runtime for Firecracker {
     }
 
     async fn create(&self, spec: &MachineSpec) -> Result<()> {
-        let owner = thin::machine_owner(&spec.id);
-        if self.pool.volume(&owner)?.is_some() {
-            return Ok(());
-        }
-        self.pool.check_health().await?;
-        let Some((image, image_sectors)) = self.pool.volume(&thin::image_owner(&spec.image_id))?
-        else {
-            return Err(Failure::retry(
-                ErrorKind::ImageNotFound,
-                format!("image {} is not on this node", spec.image_id),
-            ));
-        };
-        let disk = spec.resources.as_ref().map_or(0, |r| r.disk_bytes);
-        let sectors = thin::sectors_for(disk).max(image_sectors);
-        if disk < image_sectors * 512 {
-            return Err(Failure::permanent(
-                ErrorKind::InvalidSpec,
-                format!(
-                    "disk_bytes {disk} is smaller than the image ({} bytes)",
-                    image_sectors * 512
-                ),
-            ));
-        }
-        let thin_id = self.pool.make(&owner, Some(image)).await?;
-        if sectors > image_sectors {
-            // Grown once, here, before the tenant has written anything.
-            let dev = self.pool.activate(thin_id, sectors).await?;
-            let dev_s = dev.to_string_lossy().into_owned();
-            let fsck = Command::new("e2fsck")
-                .args(["-f", "-p", &dev_s])
-                .output()
-                .await
-                .map_err(|e| internal(format!("e2fsck: {e}")))?;
-            // 0: clean, 1: fixed.
-            if fsck.status.code().is_none_or(|c| c > 1) {
-                self.pool.deactivate(thin_id).await?;
-                return Err(internal(format!(
-                    "e2fsck of the new disk: {}",
-                    String::from_utf8_lossy(&fsck.stdout).trim()
-                )));
-            }
-            let grown = run("resize2fs", &[&dev_s]).await;
-            self.pool.deactivate(thin_id).await?;
-            grown?;
-        }
-        self.pool.complete(&owner, thin_id, sectors)
+        disk::create_machine_disk(&self.pool, spec).await
     }
 
     async fn start(&self, spec: &MachineSpec) -> Result<()> {
@@ -665,7 +583,7 @@ impl Runtime for Firecracker {
 
         let boot = async {
             self.ensure_netns(&jail).await?;
-            self.ensure_parent_cgroup()?;
+            disk::ensure_parent_cgroup(&self.cfg.prefix)?;
             let disk = self.pool.activate(thin_id, sectors).await?;
             let root = self.jail_root(&jail);
             self.fill_jail(&root, &disk, uid)?;

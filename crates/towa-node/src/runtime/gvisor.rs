@@ -1,0 +1,638 @@
+//! gVisor (runsc), with disks on dm-thin mounted on the host and
+//! towa-guest-agent as the sandbox's PID 1, reached over a Unix socket
+//! (PoC item 3, ADR 1 and ADR 4).
+//!
+//! As with Firecracker, what runs is found from the host, never from
+//! towa-node's memory: a sandbox runs while its cgroup holds processes. runsc
+//! itself is never asked whether a sandbox runs: it hangs on a stopped one.
+//!
+//! Layout under `base_dir` (root only, 0700; the mounted disks and the
+//! sockets are in it, out of reach of other host users):
+//!
+//! - `agents/<sha256>/towa-guest-agent`: the agent, one immutable path per
+//!   version, bind-mounted read-only as `/run/towa/agent`.
+//! - `runsc/`: runsc's state (`--root`).
+//! - `m/<sandbox>/`: `config.json`, `rootfs/` (the disk, mounted `nosuid,nodev`)
+//!   and `io/` (bind-mounted as `/run/towa/io`, where the agent makes its
+//!   socket).
+//!
+//! The sandbox can write in `io/`; the socket is opened without following
+//! links and checked to be a socket before towa-node connects to it.
+//!
+//! Stage 1b sandboxes have no network (`--network=none`: only `lo`).
+
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::net::UnixStream;
+use tonic::transport::{Channel, Endpoint, Uri};
+use towa_guest_proto::v1::guest_client::GuestClient;
+use towa_guest_proto::v1::{HelloRequest, ShutdownRequest};
+use towa_node_proto::v1::{ErrorKind, MachineSpec, RuntimeClass};
+
+use super::disk::{self, internal, run, run_within, store_failure};
+use super::thin::{self, ThinPool};
+use super::{Failure, Observed, Result, Runtime};
+use crate::store::Store;
+
+/// Memory for the Sentry and the gofer on top of the guest's, in the
+/// cgroup's ceiling.
+const SENTRY_OVERHEAD_MIB: u64 = 64;
+const MIB: u64 = 1024 * 1024;
+/// runsc calls that can meet a hung sandbox.
+const RUNSC_DEADLINE: Duration = Duration::from_secs(10);
+const SLOT_KIND: &str = "gvisor-slot";
+
+/// Every capability, for the sandbox's root: in gVisor they act on the
+/// Sentry's kernel, not the host's (and gVisor leaves out what it lacks,
+/// such as CAP_NET_RAW without `--net-raw`).
+const CAPABILITIES: &[&str] = &[
+    "CAP_CHOWN",
+    "CAP_DAC_OVERRIDE",
+    "CAP_DAC_READ_SEARCH",
+    "CAP_FOWNER",
+    "CAP_FSETID",
+    "CAP_KILL",
+    "CAP_SETGID",
+    "CAP_SETUID",
+    "CAP_SETPCAP",
+    "CAP_LINUX_IMMUTABLE",
+    "CAP_NET_BIND_SERVICE",
+    "CAP_NET_BROADCAST",
+    "CAP_NET_ADMIN",
+    "CAP_NET_RAW",
+    "CAP_IPC_LOCK",
+    "CAP_IPC_OWNER",
+    "CAP_SYS_MODULE",
+    "CAP_SYS_RAWIO",
+    "CAP_SYS_CHROOT",
+    "CAP_SYS_PTRACE",
+    "CAP_SYS_PACCT",
+    "CAP_SYS_ADMIN",
+    "CAP_SYS_BOOT",
+    "CAP_SYS_NICE",
+    "CAP_SYS_RESOURCE",
+    "CAP_SYS_TIME",
+    "CAP_SYS_TTY_CONFIG",
+    "CAP_MKNOD",
+    "CAP_LEASE",
+    "CAP_AUDIT_WRITE",
+    "CAP_AUDIT_CONTROL",
+    "CAP_SETFCAP",
+    "CAP_MAC_OVERRIDE",
+    "CAP_MAC_ADMIN",
+    "CAP_SYSLOG",
+    "CAP_WAKE_ALARM",
+    "CAP_BLOCK_SUSPEND",
+    "CAP_AUDIT_READ",
+    "CAP_PERFMON",
+    "CAP_BPF",
+    "CAP_CHECKPOINT_RESTORE",
+];
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// The runtime class name this runtime reports.
+    pub class: String,
+    pub runsc: PathBuf,
+    /// A static towa-guest-agent; installed under `base_dir` by its hash.
+    pub agent: PathBuf,
+    /// Root only; see the module's documentation.
+    pub base_dir: PathBuf,
+    /// Consoles of the sandboxes (the agent's log).
+    pub log_dir: PathBuf,
+    /// Host-wide names start with this; also the parent cgroup.
+    pub prefix: String,
+    pub max_machines: u64,
+    pub boot_timeout: Duration,
+    pub stop_timeout: Duration,
+}
+
+pub struct Gvisor {
+    cfg: Config,
+    pool: Arc<ThinPool>,
+    store: Mutex<Store>,
+    /// The installed agent, and its hash.
+    agent: PathBuf,
+    agent_hash: String,
+}
+
+/// Opens the socket without following a link the sandbox may have put in its
+/// place, and connects to that very inode.
+async fn dial_socket(path: &Path) -> std::io::Result<UnixStream> {
+    use std::os::unix::fs::FileTypeExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_socket() {
+        return Err(std::io::Error::other(format!(
+            "{} is not a socket",
+            path.display()
+        )));
+    }
+    let via = format!("/proc/self/fd/{}", file.as_raw_fd());
+    // A hung sandbox must not hang its stop.
+    let s = tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(via))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"))??;
+    drop(file);
+    Ok(s)
+}
+
+/// Whether `path` is a mount point, from the kernel's table.
+fn is_mounted(path: &Path) -> bool {
+    let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") else {
+        return false;
+    };
+    let p = path.to_string_lossy();
+    mounts
+        .lines()
+        .filter_map(|l| l.split(' ').nth(1))
+        .any(|t| t == p)
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    Ok(hex::encode(Sha256::digest(std::fs::read(path)?)))
+}
+
+impl Gvisor {
+    pub fn new(cfg: Config, pool: Arc<ThinPool>, db: &Path) -> Result<Self> {
+        let store = Store::open(db).map_err(store_failure)?;
+        let io = |what: &str, e: std::io::Error| internal(format!("{what}: {e}"));
+        for d in [&cfg.base_dir, &cfg.log_dir] {
+            std::fs::create_dir_all(d).map_err(|e| io(&d.display().to_string(), e))?;
+        }
+        std::fs::set_permissions(&cfg.base_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| io("base_dir", e))?;
+        for d in ["agents", "runsc", "m"] {
+            std::fs::create_dir_all(cfg.base_dir.join(d)).map_err(|e| io(d, e))?;
+        }
+        let agent_hash = sha256_file(&cfg.agent).map_err(|e| io("the guest agent", e))?;
+        let dir = cfg.base_dir.join("agents").join(&agent_hash);
+        let agent = dir.join("towa-guest-agent");
+        if !agent.exists() {
+            std::fs::create_dir_all(&dir).map_err(|e| io("agents", e))?;
+            let tmp = dir.join(".towa-guest-agent.new");
+            std::fs::copy(&cfg.agent, &tmp).map_err(|e| io("installing the guest agent", e))?;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o555))
+                .map_err(|e| io("installing the guest agent", e))?;
+            std::fs::rename(&tmp, &agent).map_err(|e| io("installing the guest agent", e))?;
+        }
+        Ok(Gvisor {
+            cfg,
+            pool,
+            store: Mutex::new(store),
+            agent,
+            agent_hash,
+        })
+    }
+
+    fn sandbox_id(&self, slot: u64) -> String {
+        format!("{}-g{slot}", self.cfg.prefix)
+    }
+
+    fn dir(&self, sandbox: &str) -> PathBuf {
+        self.cfg.base_dir.join("m").join(sandbox)
+    }
+
+    fn cgroup(&self, sandbox: &str) -> PathBuf {
+        Path::new("/sys/fs/cgroup")
+            .join(&self.cfg.prefix)
+            .join(sandbox)
+    }
+
+    fn socket(&self, sandbox: &str) -> PathBuf {
+        self.dir(sandbox).join("io/agent.sock")
+    }
+
+    fn slot(&self, id: &str) -> Result<Option<u64>> {
+        self.store
+            .lock()
+            .unwrap()
+            .allocation_of(SLOT_KIND, id)
+            .map_err(store_failure)
+    }
+
+    fn take_slot(&self, id: &str) -> Result<u64> {
+        if let Some(s) = self.slot(id)? {
+            return Ok(s);
+        }
+        self.store
+            .lock()
+            .unwrap()
+            .write(|tx| tx.allocate(SLOT_KIND, id, 1, self.cfg.max_machines))
+            .map_err(store_failure)?
+            .ok_or_else(|| Failure::retry(ErrorKind::NoCapacity, "no free machine slot"))
+    }
+
+    /// The processes in the sandbox's cgroup: the Sentry and the gofer.
+    fn processes(&self, sandbox: &str) -> Vec<i32> {
+        std::fs::read_to_string(self.cgroup(sandbox).join("cgroup.procs"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
+    }
+
+    fn runsc_args<'a>(&'a self, root: &'a str, rest: &[&'a str]) -> Vec<&'a str> {
+        let mut a = vec![
+            "--root",
+            root,
+            "--overlay2=none",
+            "--network=none",
+            // The agent's socket, made inside, reached from the host. Not
+            // "open" or "all": those let the sandbox reach host sockets.
+            "--host-uds=create",
+            // setuid binaries (sudo) work as on a Linux machine.
+            "--allow-suid",
+        ];
+        a.extend_from_slice(rest);
+        a
+    }
+
+    async fn runsc(&self, rest: &[&str]) -> Result<String> {
+        self.runsc_within(rest, RUNSC_DEADLINE).await
+    }
+
+    async fn runsc_within(&self, rest: &[&str], within: Duration) -> Result<String> {
+        let root = self.cfg.base_dir.join("runsc");
+        let root = root.to_string_lossy();
+        let runsc = self.cfg.runsc.to_string_lossy();
+        run_within(&runsc, &self.runsc_args(&root, rest), within).await
+    }
+
+    /// The sandbox of a machine that runs: its cgroup holds processes and
+    /// runsc does not call it merely created. One whose runsc does not
+    /// answer runs, so that stopping it kills it.
+    async fn running_sandbox(&self, id: &str) -> Result<Option<String>> {
+        let Some(slot) = self.slot(id)? else {
+            return Ok(None);
+        };
+        let sandbox = self.sandbox_id(slot);
+        if self.processes(&sandbox).is_empty() {
+            return Ok(None);
+        }
+        let state = self
+            .runsc_within(&["state", &sandbox], Duration::from_secs(2))
+            .await
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        if state.is_some_and(|s| s["status"] == "created") {
+            return Ok(None);
+        }
+        Ok(Some(sandbox))
+    }
+
+    /// Every process of the sandbox is out of the host's netns: checked at
+    /// every start.
+    fn check_isolated(&self, sandbox: &str) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let ns = |p: &str| std::fs::metadata(p).map(|m| (m.dev(), m.ino()));
+        let host = ns("/proc/1/ns/net").map_err(|e| internal(format!("the host's netns: {e}")))?;
+        let pids = self.processes(sandbox);
+        if pids.is_empty() {
+            return Err(internal(format!("{sandbox} is gone")));
+        }
+        for pid in pids {
+            // A process that is gone has no netns to check.
+            if let Ok(n) = ns(&format!("/proc/{pid}/ns/net"))
+                && n == host
+            {
+                return Err(Failure::retry(
+                    ErrorKind::NodeUnhealthy,
+                    format!("{sandbox}: process {pid} is in the host's netns"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn bundle(&self, sandbox: &str, spec: &MachineSpec) -> Value {
+        let res = spec.resources.unwrap_or_default();
+        let dir = self.dir(sandbox);
+        let caps = CAPABILITIES;
+        let nosuid = ["nosuid", "noexec", "nodev"];
+        json!({
+            "ociVersion": "1.0.0",
+            "process": {
+                "terminal": false,
+                "user": {"uid": 0, "gid": 0},
+                "args": ["/run/towa/agent", "--sandbox-init", "--unix", "/run/towa/io/agent.sock"],
+                "env": ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
+                "cwd": "/",
+                "capabilities": {"bounding": caps, "effective": caps, "permitted": caps},
+                "noNewPrivileges": false,
+                "rlimits": [{"type": "RLIMIT_NOFILE", "hard": 1048576, "soft": 1048576}],
+            },
+            "root": {"path": dir.join("rootfs"), "readonly": false},
+            "hostname": spec.id,
+            "mounts": [
+                {"destination": "/proc", "type": "proc", "source": "proc"},
+                {"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
+                 "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]},
+                {"destination": "/dev/pts", "type": "devpts", "source": "devpts",
+                 "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"]},
+                {"destination": "/dev/shm", "type": "tmpfs", "source": "shm",
+                 "options": ["nosuid", "noexec", "nodev", "mode=1777"]},
+                {"destination": "/dev/mqueue", "type": "mqueue", "source": "mqueue", "options": nosuid},
+                {"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": nosuid},
+                {"destination": "/run", "type": "tmpfs", "source": "tmpfs",
+                 "options": ["nosuid", "nodev", "mode=755"]},
+                {"destination": "/run/towa/agent", "type": "bind", "source": self.agent,
+                 "options": ["rbind", "ro"]},
+                {"destination": "/run/towa/io", "type": "bind", "source": dir.join("io"),
+                 "options": ["rbind", "rw"]},
+            ],
+            "linux": {
+                "namespaces": [
+                    {"type": "pid"}, {"type": "network"}, {"type": "ipc"},
+                    {"type": "uts"}, {"type": "mount"},
+                ],
+                "cgroupsPath": format!("/{}/{sandbox}", self.cfg.prefix),
+                "resources": {
+                    "memory": {"limit": res.memory_bytes + SENTRY_OVERHEAD_MIB * MIB},
+                    "cpu": {"quota": res.vcpus.max(1) * 100_000, "period": 100_000},
+                    "pids": {"limit": 32768},
+                },
+            },
+        })
+    }
+
+    /// Mounts the disk and writes the bundle.
+    async fn prepare(&self, sandbox: &str, disk: &Path, spec: &MachineSpec) -> Result<()> {
+        let io = |what: &str, e: std::io::Error| internal(format!("{what}: {e}"));
+        let dir = self.dir(sandbox);
+        for d in [dir.clone(), dir.join("rootfs"), dir.join("io")] {
+            std::fs::create_dir_all(&d).map_err(|e| io("making the bundle", e))?;
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| io("making the bundle", e))?;
+        }
+        let rootfs = dir.join("rootfs");
+        if !is_mounted(&rootfs) {
+            run(
+                "mount",
+                &[
+                    "-t",
+                    "ext4",
+                    "-o",
+                    "nosuid,nodev,discard",
+                    &disk.to_string_lossy(),
+                    &rootfs.to_string_lossy(),
+                ],
+            )
+            .await?;
+        }
+        let config = serde_json::to_vec_pretty(&self.bundle(sandbox, spec)).expect("JSON");
+        std::fs::write(dir.join("config.json"), config).map_err(|e| io("config.json", e))
+    }
+
+    async fn spawn(&self, sandbox: &str) -> Result<()> {
+        use std::os::unix::process::CommandExt;
+        let console = std::fs::File::create(self.cfg.log_dir.join(format!("{sandbox}.console")))
+            .map_err(|e| internal(format!("console log: {e}")))?;
+        let err = console
+            .try_clone()
+            .map_err(|e| internal(format!("console log: {e}")))?;
+        let root = self.cfg.base_dir.join("runsc");
+        let root = root.to_string_lossy();
+        let bundle = self.dir(sandbox);
+        let bundle = bundle.to_string_lossy();
+        let args = self.runsc_args(&root, &["run", "--detach", "--bundle", &bundle, sandbox]);
+        let mut cmd = std::process::Command::new(&self.cfg.runsc);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            // The sandbox keeps these: the agent's log.
+            .stdout(console)
+            .stderr(err)
+            // Its own process group: signals to towa-node do not reach it.
+            .process_group(0);
+        let mut child = tokio::process::Command::from(cmd)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| internal(format!("starting runsc: {e}")))?;
+        let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+            .await
+            .map_err(|_| internal("runsc run did not return"))?
+            .map_err(|e| internal(format!("runsc run: {e}")))?;
+        if !status.success() {
+            return Err(internal(format!(
+                "runsc run: {status} (see {sandbox}.console)"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn wait_for_agent(&self, sandbox: &str, machine_id: &str) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + self.cfg.boot_timeout;
+        let mut last = String::new();
+        while tokio::time::Instant::now() < deadline {
+            match self.channel(sandbox).await {
+                Ok(ch) => {
+                    let mut client = GuestClient::new(ch);
+                    let hello = client.hello(HelloRequest {
+                        machine_id: machine_id.into(),
+                    });
+                    match tokio::time::timeout(Duration::from_secs(2), hello).await {
+                        Ok(Ok(_)) => return Ok(()),
+                        Ok(Err(e)) => last = e.to_string(),
+                        Err(_) => last = "hello timed out".into(),
+                    }
+                }
+                Err(e) => last = e.detail.message,
+            }
+            if self.processes(sandbox).is_empty() {
+                return Err(Failure::retry(
+                    ErrorKind::GuestUnreachable,
+                    format!("the sandbox ended while starting (see {sandbox}.console)"),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Err(Failure::retry(
+            ErrorKind::GuestUnreachable,
+            format!("the guest agent did not answer: {last}"),
+        ))
+    }
+
+    async fn channel(&self, sandbox: &str) -> Result<Channel> {
+        let sock = self.socket(sandbox);
+        Endpoint::from_static("http://guest")
+            .connect_with_connector(tower::service_fn(move |_: Uri| {
+                let sock = sock.clone();
+                async move { dial_socket(&sock).await.map(TokioIo::new) }
+            }))
+            .await
+            .map_err(|e| Failure::retry(ErrorKind::GuestUnreachable, format!("{e:?}")))
+    }
+
+    async fn wait_empty(&self, sandbox: &str, within: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        while tokio::time::Instant::now() < deadline {
+            if self.processes(sandbox).is_empty() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.processes(sandbox).is_empty()
+    }
+
+    /// Kills whatever the sandbox has left and removes the rest: runsc's
+    /// state, the mount, the bundle, the active disk, the slot. Idempotent.
+    async fn kill_and_teardown(&self, id: &str, slot: u64) -> Result<()> {
+        let sandbox = self.sandbox_id(slot);
+        let cg = self.cgroup(&sandbox);
+        if !self.processes(&sandbox).is_empty() {
+            // Works on a stopped (SIGSTOP) sandbox too, where runsc hangs.
+            std::fs::write(cg.join("cgroup.kill"), "1")
+                .map_err(|e| internal(format!("killing {sandbox}: {e}")))?;
+            if !self.wait_empty(&sandbox, Duration::from_secs(5)).await {
+                return Err(internal(format!("{sandbox} survived cgroup.kill")));
+            }
+        }
+        // Idempotent: runsc answers 0 for a sandbox it does not know.
+        self.runsc(&["delete", "--force", &sandbox]).await?;
+        let dir = self.dir(&sandbox);
+        let rootfs = dir.join("rootfs");
+        // Not lazily: the disk must be inactive when this returns.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while is_mounted(&rootfs) {
+            match run("umount", &[&rootfs.to_string_lossy()]).await {
+                Ok(_) => {}
+                Err(e) if tokio::time::Instant::now() > deadline => return Err(e),
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)
+                .map_err(|e| internal(format!("removing {}: {e}", dir.display())))?;
+        }
+        if cg.exists() {
+            std::fs::remove_dir(&cg)
+                .map_err(|e| internal(format!("removing {}: {e}", cg.display())))?;
+        }
+        if let Some((thin_id, _)) = self.pool.volume(&thin::machine_owner(id))? {
+            self.pool.deactivate(thin_id).await?;
+        }
+        self.store
+            .lock()
+            .unwrap()
+            .write(|tx| tx.release(SLOT_KIND, slot))
+            .map_err(store_failure)
+    }
+}
+
+#[async_trait]
+impl Runtime for Gvisor {
+    fn class(&self) -> RuntimeClass {
+        RuntimeClass {
+            name: self.cfg.class.clone(),
+            capabilities: vec![],
+            fingerprint: format!(
+                "gvisor:{}:agent-{}",
+                self.cfg.runsc.display(),
+                &self.agent_hash[..12]
+            ),
+        }
+    }
+
+    async fn observe(&self, id: &str) -> Result<Observed> {
+        if self.running_sandbox(id).await?.is_some() {
+            return Ok(Observed::Running);
+        }
+        // What a sandbox that ended or never started leaves goes before the
+        // machine is called stopped: a stopped machine holds only its disk.
+        if let Some(slot) = self.slot(id)? {
+            self.kill_and_teardown(id, slot).await?;
+        }
+        if self.pool.volume(&thin::machine_owner(id))?.is_some() {
+            return Ok(Observed::Stopped);
+        }
+        Ok(Observed::Absent)
+    }
+
+    async fn create(&self, spec: &MachineSpec) -> Result<()> {
+        disk::create_machine_disk(&self.pool, spec).await
+    }
+
+    async fn start(&self, spec: &MachineSpec) -> Result<()> {
+        if self.running_sandbox(&spec.id).await?.is_some() {
+            return Ok(());
+        }
+        self.pool.check_health().await?;
+        let Some((thin_id, sectors)) = self.pool.volume(&thin::machine_owner(&spec.id))? else {
+            return Err(internal("start before create"));
+        };
+        let slot = self.take_slot(&spec.id)?;
+        // Leftovers of a sandbox that ended, or that never finished starting.
+        self.kill_and_teardown(&spec.id, slot).await?;
+        let slot = self.take_slot(&spec.id)?;
+        let sandbox = self.sandbox_id(slot);
+
+        let boot = async {
+            disk::ensure_parent_cgroup(&self.cfg.prefix)?;
+            let disk = self.pool.activate(thin_id, sectors).await?;
+            self.prepare(&sandbox, &disk, spec).await?;
+            self.spawn(&sandbox).await?;
+            self.check_isolated(&sandbox)?;
+            self.wait_for_agent(&sandbox, &spec.id).await
+        };
+        match boot.await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Err(t) = self.kill_and_teardown(&spec.id, slot).await {
+                    tracing::warn!(machine = %spec.id, error = %t.detail.message, "cleaning up a failed start");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn stop(&self, id: &str) -> Result<()> {
+        let Some(slot) = self.slot(id)? else {
+            return Ok(());
+        };
+        let sandbox = self.sandbox_id(slot);
+        if !self.processes(&sandbox).is_empty() {
+            // The agent cuts its exec streams before stopping processes.
+            if let Ok(ch) = self.channel(&sandbox).await {
+                let mut client = GuestClient::new(ch);
+                let shutdown = client.shutdown(ShutdownRequest {});
+                let _ = tokio::time::timeout(Duration::from_secs(2), shutdown).await;
+            }
+            if !self.wait_empty(&sandbox, self.cfg.stop_timeout).await {
+                tracing::warn!(machine = %id, "the sandbox did not end; killing it");
+            }
+        }
+        self.kill_and_teardown(id, slot).await
+    }
+
+    async fn delete(&self, id: &str) -> Result<()> {
+        if self.running_sandbox(id).await?.is_some() {
+            return Err(internal("delete while running"));
+        }
+        if let Some(slot) = self.slot(id)? {
+            self.kill_and_teardown(id, slot).await?;
+        }
+        self.pool.remove(&thin::machine_owner(id)).await
+    }
+
+    async fn guest(&self, id: &str) -> Result<Channel> {
+        let Some(sandbox) = self.running_sandbox(id).await? else {
+            return Err(Failure::retry(
+                ErrorKind::GuestUnreachable,
+                "the machine is not running",
+            ));
+        };
+        self.channel(&sandbox).await
+    }
+}

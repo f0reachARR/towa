@@ -16,6 +16,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use towa_node::data::DataService;
 use towa_node::node::{self, MIB, Node};
 use towa_node::runtime::firecracker::{self, Firecracker};
+use towa_node::runtime::gvisor::{self, Gvisor};
 use towa_node::runtime::oci::Oci;
 use towa_node::runtime::thin::ThinPool;
 use towa_node::runtime::thin_images::ThinImages;
@@ -40,7 +41,9 @@ struct Config {
     prefix: String,
     capacity: CapacityConfig,
     thin: ThinConfig,
-    firecracker: FirecrackerConfig,
+    /// The runtime classes: at least one.
+    firecracker: Option<FirecrackerConfig>,
+    gvisor: Option<GvisorConfig>,
 }
 
 #[derive(Deserialize)]
@@ -69,6 +72,21 @@ struct FirecrackerConfig {
     chroot_base: PathBuf,
     log_dir: PathBuf,
     uid_base: u32,
+    #[serde(default = "default_boot_timeout")]
+    boot_timeout_secs: u64,
+    #[serde(default = "default_stop_timeout")]
+    stop_timeout_secs: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GvisorConfig {
+    runsc: PathBuf,
+    /// A static towa-guest-agent (the one in the initramfs will do).
+    agent: PathBuf,
+    /// Root only: runsc's state, the mounted disks, the agents' sockets.
+    base_dir: PathBuf,
+    log_dir: PathBuf,
     #[serde(default = "default_boot_timeout")]
     boot_timeout_secs: u64,
     #[serde(default = "default_stop_timeout")]
@@ -111,13 +129,11 @@ async fn main() {
         fail("the data token must be at least 16 characters");
     }
 
-    for d in [
-        &cfg.state_dir,
-        &cfg.firecracker.chroot_base,
-        &cfg.firecracker.log_dir,
-    ] {
-        std::fs::create_dir_all(d).unwrap_or_else(|e| fail(format!("{}: {e}", d.display())));
+    if cfg.firecracker.is_none() && cfg.gvisor.is_none() {
+        fail("no runtime class: configure [firecracker], [gvisor] or both");
     }
+    std::fs::create_dir_all(&cfg.state_dir)
+        .unwrap_or_else(|e| fail(format!("{}: {e}", cfg.state_dir.display())));
     let db = cfg.state_dir.join("state.db");
     let store = Store::open(&db).unwrap_or_else(|e| fail(format!("{}: {e}", db.display())));
     let node_id = store.node_id().unwrap_or_else(|e| fail(e));
@@ -126,28 +142,53 @@ async fn main() {
             .await
             .unwrap_or_else(|f| fail(f.detail.message)),
     );
-    let fc = &cfg.firecracker;
-    let runtime: Arc<dyn Runtime> = Arc::new(
-        Firecracker::new(
-            firecracker::Config {
-                class: "firecracker".into(),
-                firecracker: fc.firecracker.clone(),
-                jailer: fc.jailer.clone(),
-                kernel: fc.kernel.clone(),
-                initramfs: fc.initramfs.clone(),
-                chroot_base: fc.chroot_base.clone(),
-                log_dir: fc.log_dir.clone(),
-                prefix: cfg.prefix.clone(),
-                uid_base: fc.uid_base,
-                max_machines: cfg.capacity.machines as u64,
-                boot_timeout: Duration::from_secs(fc.boot_timeout_secs),
-                stop_timeout: Duration::from_secs(fc.stop_timeout_secs),
-            },
-            pool.clone(),
-            &db,
-        )
-        .unwrap_or_else(|f| fail(f.detail.message)),
-    );
+    let mut runtimes: Vec<Arc<dyn Runtime>> = vec![];
+    if let Some(fc) = &cfg.firecracker {
+        for d in [&fc.chroot_base, &fc.log_dir] {
+            std::fs::create_dir_all(d).unwrap_or_else(|e| fail(format!("{}: {e}", d.display())));
+        }
+        runtimes.push(Arc::new(
+            Firecracker::new(
+                firecracker::Config {
+                    class: "firecracker".into(),
+                    firecracker: fc.firecracker.clone(),
+                    jailer: fc.jailer.clone(),
+                    kernel: fc.kernel.clone(),
+                    initramfs: fc.initramfs.clone(),
+                    chroot_base: fc.chroot_base.clone(),
+                    log_dir: fc.log_dir.clone(),
+                    prefix: cfg.prefix.clone(),
+                    uid_base: fc.uid_base,
+                    max_machines: cfg.capacity.machines as u64,
+                    boot_timeout: Duration::from_secs(fc.boot_timeout_secs),
+                    stop_timeout: Duration::from_secs(fc.stop_timeout_secs),
+                },
+                pool.clone(),
+                &db,
+            )
+            .unwrap_or_else(|f| fail(f.detail.message)),
+        ));
+    }
+    if let Some(gv) = &cfg.gvisor {
+        runtimes.push(Arc::new(
+            Gvisor::new(
+                gvisor::Config {
+                    class: "gvisor".into(),
+                    runsc: gv.runsc.clone(),
+                    agent: gv.agent.clone(),
+                    base_dir: gv.base_dir.clone(),
+                    log_dir: gv.log_dir.clone(),
+                    prefix: cfg.prefix.clone(),
+                    max_machines: cfg.capacity.machines as u64,
+                    boot_timeout: Duration::from_secs(gv.boot_timeout_secs),
+                    stop_timeout: Duration::from_secs(gv.stop_timeout_secs),
+                },
+                pool.clone(),
+                &db,
+            )
+            .unwrap_or_else(|f| fail(f.detail.message)),
+        ));
+    }
     let images: Arc<dyn ImageBackend> = Arc::new(ThinImages::new(
         pool,
         Arc::new(Oci),
@@ -162,7 +203,7 @@ async fn main() {
         },
         ..node::Config::default()
     };
-    let node = Node::start(store, vec![runtime], images, node_cfg)
+    let node = Node::start(store, runtimes, images, node_cfg)
         .await
         .unwrap_or_else(|e| fail(format!("{e:?}")));
     tracing::info!(%node_id, listen = %cfg.listen, data = %cfg.data_listen, "towa-node started");
