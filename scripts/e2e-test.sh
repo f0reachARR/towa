@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Builds towa-api, towa-node and the CLI here and runs stage 1c's end-to-end
+# test (scripts/e2e/1c.sh) on a KVM host (sagit) as root.
+# Usage: scripts/e2e-test.sh [postgres]   (postgres: towa-api on PostgreSQL
+#        in a container on the host instead of SQLite)
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+HOST=${TOWA_TEST_HOST:-sagit}
+"$root/images/guest/initramfs/build.sh" "$root/target/initramfs.cpio.gz" >/dev/null
+cargo build -q --release -p towa-node -p towa-api -p towa-cli --manifest-path "$root/Cargo.toml"
+ssh "$HOST" mkdir -p towa-test
+rsync -a "$root/target/release/towa-node" "$root/target/release/towa-api" "$root/target/release/towa" \
+  "$root/target/initramfs.cpio.gz" "$root/target/x86_64-unknown-linux-musl/release/towa-guest-agent" \
+  "$root/scripts/e2e/1c.sh" "$root/scripts/fc-test/registry.sh" "$root/scripts/pg.sh" "$HOST:towa-test/"
+ref=$(ssh "$HOST" bash towa-test/registry.sh up)
+cleanup() { ssh "$HOST" bash towa-test/registry.sh down; [ "${1:-}" = postgres ] && ssh "$HOST" bash towa-test/pg.sh down; }
+trap 'cleanup ${1:-}' EXIT
+db=""
+if [ "${1:-}" = postgres ]; then
+  url=$(ssh "$HOST" bash towa-test/pg.sh up)
+  db="DB=$url"
+fi
+ssh "$HOST" "cd towa-test && sudo env BIN=\$HOME/towa-test FC_BIN=\$HOME/towa-poc/bin KERNEL=\$HOME/towa-spike/vmlinux REF=$ref $db bash 1c.sh"

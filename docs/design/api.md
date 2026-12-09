@@ -157,3 +157,8 @@ DB にないマシンがノードにいても、消さずにイベントにす�
 - 資源は `/v1/` の下に置く。Project に属する資源は `/v1/projects/{project}/machines` のように Project の下に置き、ID での取得は `/v1/machines/{id}` のように短い形も持つ。
 - 誤りは `{"error": {"kind": "...", "message": "...", ...}}` の形にし、`kind` はノードのプロトコルの誤りの種類に合わせた機械が読める名前にする。
 - 一覧はカーソルでページを分ける。
+
+## 試験
+
+- `crates/towa-api/tests`：SQLite と PostgreSQL（`scripts/pg.sh up` で立てる使い捨てのコンテナ）の両方で、同じ試験を回す。相手の towa-node は、本物のライブラリと偽のランタイムで、同じプロセスの中に立てる。towa-api と towa-node は、それぞれ自分の tokio のランタイムで動かし、落とすときはランタイムごと捨てる（プロセスが死んだときと同じく、接続も消える）。
+- `scripts/e2e-test.sh [postgres]`：段階 1c の完了条件。sagit で本物の towa-api、towa-node、CLI を動かし、Firecracker と gVisor のマシンが、towa-api と towa-node をそれぞれ（と両方を同時に）SIGKILL しても同じ pid のまま動き続け、宣言した状態に収束することを確かめる。
