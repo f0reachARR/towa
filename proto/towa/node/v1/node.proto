@@ -99,7 +99,8 @@ message MachineSpec {
   // 以下は作るときに決まり、変えられない（変えた宣言は INVALID_SPEC）。
   string runtime_class = 4;          // Hello で申告されたもの。
   string image_id = 5;               // ノードが持つ Image。
-  // 以下は STOPPED のあいだだけ変えられる。
+  // 以下は、受け付け済みの宣言が STOPPED で、マシンが動いていないあいだだけ変えられる
+  // （ほかのときは INVALID_SPEC）。変えた値は次の起動で効く。
   Resources resources = 6;
   NetworkSpec network = 7;
 
@@ -269,6 +270,7 @@ message Event {
     Image image = 4;
     string image_removed = 5;        // 消し終えた Image の id。
     Operation operation = 6;
+    string machine_removed = 7;      // ForgetMachine で tombstone を捨てたマシンの id。
   }
 }
 

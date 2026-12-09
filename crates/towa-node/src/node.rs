@@ -76,7 +76,17 @@ struct State {
     statuses: HashMap<String, MachineStatus>,
     /// Images being imported by an unfinished operation.
     importing: HashSet<String>,
+    /// Room taken by a create or start in progress.
+    reserved: HashMap<String, Reservation>,
 }
+
+enum Reservation {
+    Create(u64),
+    Start(towa_node_proto::v1::Resources),
+}
+
+/// The most actions one pass takes before backing off.
+const MAX_ACTIONS: usize = 4;
 
 fn err(kind: ErrorKind, message: impl Into<String>) -> ErrorDetail {
     ErrorDetail::new(kind, message)
@@ -161,6 +171,7 @@ impl Node {
                     log,
                     statuses,
                     importing,
+                    reserved: HashMap::new(),
                 }),
                 wakers: Mutex::new(HashMap::new()),
                 machines_changed: Notify::new(),
@@ -323,7 +334,10 @@ impl Node {
                     .with("accepted_generation", r.generation().to_string()));
                 }
                 if spec.generation == r.generation() {
-                    if r.spec == spec || (r.deleted && spec.desired() == DesiredState::Deleted) {
+                    if r.spec == spec
+                        || (r.spec.desired() == DesiredState::Deleted
+                            && spec.desired() == DesiredState::Deleted)
+                    {
                         return Ok(r.generation());
                     }
                     return Err(err(
@@ -348,6 +362,28 @@ impl Node {
                         if !same {
                             return Err(err(ErrorKind::InvalidSpec, "this field cannot change")
                                 .with("field", field));
+                        }
+                    }
+                    // Resources and network change only while the machine is
+                    // declared stopped and is not running, so a running
+                    // machine never reports a generation it does not run with.
+                    let phase = st
+                        .statuses
+                        .get(&spec.id)
+                        .map(|s| s.phase())
+                        .unwrap_or(Phase::Absent);
+                    let stopped =
+                        r.spec.desired() == DesiredState::Stopped && phase != Phase::Running;
+                    for (field, same) in [
+                        ("resources", r.spec.resources == spec.resources),
+                        ("network", r.spec.network == spec.network),
+                    ] {
+                        if !same && !stopped {
+                            return Err(err(
+                                ErrorKind::InvalidSpec,
+                                "stop the machine before changing this field",
+                            )
+                            .with("field", field));
                         }
                     }
                 }
@@ -412,13 +448,19 @@ impl Node {
                 "the machine has not been deleted",
             ));
         }
-        st.store
+        let revision = st
+            .store
             .write(|tx| {
                 tx.remove_machine(id)?;
-                Ok(())
+                Ok(tx.bump())
             })
             .map_err(internal)?;
         st.statuses.remove(id);
+        Self::emit(
+            &mut st,
+            revision,
+            event::Object::MachineRemoved(id.to_owned()),
+        );
         Ok(())
     }
 
@@ -520,12 +562,17 @@ impl Node {
         let id = id.to_owned();
         self.spawn(async move {
             node.reconcile_loop(&id, &notify).await;
-            node.inner.wakers.lock().unwrap().remove(&id);
+            let mut wakers = node.inner.wakers.lock().unwrap();
+            if wakers.get(&id).is_some_and(|n| Arc::ptr_eq(n, &notify)) {
+                wakers.remove(&id);
+            }
         });
     }
 
     async fn reconcile_loop(&self, id: &str, notify: &Notify) {
         let mut backoff = Duration::from_millis(200);
+        // The generation given up on, with why. Not retried until it changes.
+        let mut given_up: Option<(u64, ErrorDetail)> = None;
         loop {
             let record = match self.state().store.machine(id) {
                 Ok(Some(r)) if !r.deleted => r,
@@ -536,7 +583,21 @@ impl Node {
                 }
             };
             let generation = record.generation();
-            let wait = match self.reconcile_once(&record).await {
+            let outcome = match &given_up {
+                Some((g, detail)) if *g == generation => {
+                    // Keep the phase true without acting.
+                    self.refresh_phase(&record).await;
+                    Err(Failure {
+                        detail: detail.clone(),
+                        permanent: true,
+                    })
+                }
+                _ => {
+                    given_up = None;
+                    self.reconcile_once(&record).await
+                }
+            };
+            let wait = match outcome {
                 Ok(Step::Done) => {
                     backoff = Duration::from_millis(200);
                     if record.spec.desired() == DesiredState::Deleted {
@@ -562,6 +623,7 @@ impl Node {
                     self.inner.config.resync
                 }
                 Err(f) if f.permanent => {
+                    given_up = Some((generation, f.detail.clone()));
                     self.update_status(id, |s| {
                         s.observed_generation = s.observed_generation.max(generation);
                         s.error = Some(f.detail.clone());
@@ -593,26 +655,10 @@ impl Node {
                 "the node has no such runtime class",
             ));
         };
-        // A permanent failure for this generation stays until the declaration changes.
-        let given_up = self
-            .state()
-            .statuses
-            .get(id)
-            .filter(|s| s.observed_generation == record.generation())
-            .and_then(|s| s.error.clone());
-        if let Some(detail) = given_up {
-            let observed = rt.observe(id).await?;
-            self.update_status(id, |s| s.phase = phase_of(observed) as i32);
-            return Err(Failure {
-                detail,
-                permanent: true,
-            });
-        }
-
         let mut observed = rt.observe(id).await?;
         self.update_status(id, |s| s.phase = phase_of(observed) as i32);
         let desired = record.spec.desired();
-        loop {
+        for _ in 0..MAX_ACTIONS {
             let action = match (desired, observed) {
                 (DesiredState::Running, Observed::Running)
                 | (DesiredState::Stopped, Observed::Stopped)
@@ -628,28 +674,47 @@ impl Node {
                     ));
                 }
             };
-            match action {
+            let result = match action {
                 Action::Create => {
-                    if let Some(waiting) = self.check_create(&record.spec)? {
+                    if let Some(waiting) = self.reserve_create(&record.spec)? {
                         return Ok(waiting);
                     }
-                    rt.create(&record.spec).await?;
+                    rt.create(&record.spec).await
                 }
                 Action::Start => {
-                    self.check_start(&record.spec)?;
-                    rt.start(&record.spec).await?;
+                    self.reserve_start(&record.spec)?;
+                    rt.start(&record.spec).await
                 }
-                Action::Stop => rt.stop(id).await?,
-                Action::Delete => rt.delete(id).await?,
+                Action::Stop => rt.stop(id).await,
+                Action::Delete => rt.delete(id).await,
+            };
+            let seen = rt.observe(id).await;
+            if let Ok(o) = seen {
+                observed = o;
+                self.update_status(id, |s| s.phase = phase_of(observed) as i32);
             }
-            observed = rt.observe(id).await?;
-            self.update_status(id, |s| s.phase = phase_of(observed) as i32);
+            // The reservation ends once the phase shows what it was for.
+            self.state().reserved.remove(id);
+            result?;
+            seen?;
+        }
+        Err(Failure::retry(
+            ErrorKind::Internal,
+            "the machine did not settle in the desired state",
+        ))
+    }
+
+    async fn refresh_phase(&self, record: &MachineRecord) {
+        if let Some(rt) = self.inner.runtimes.get(&record.spec.runtime_class)
+            && let Ok(o) = rt.observe(record.id()).await
+        {
+            self.update_status(record.id(), |s| s.phase = phase_of(o) as i32);
         }
     }
 
-    /// Whether the machine's disk can be made now.
-    fn check_create(&self, spec: &MachineSpec) -> Result<Option<Step>, Failure> {
-        let st = self.state();
+    /// Reserves room for the machine's disk, if it can be made now.
+    fn reserve_create(&self, spec: &MachineSpec) -> Result<Option<Step>, Failure> {
+        let mut st = self.state();
         let image = st.store.image(&spec.image_id).map_err(|e| Failure {
             detail: internal(e),
             permanent: false,
@@ -680,23 +745,23 @@ impl Node {
                 ));
             }
         }
-        let existing = st
-            .statuses
-            .values()
-            .filter(|s| s.phase() != Phase::Absent && s.phase() != Phase::Deleted)
-            .count() as u32;
-        if existing >= self.inner.config.capacity.machines {
+        let used = allocated(&st);
+        let cap = &self.inner.config.capacity;
+        let disk = spec.resources.map(|r| r.disk_bytes).unwrap_or(0);
+        if used.machines >= cap.machines || used.disk_bytes + disk > cap.disk_bytes {
             return Err(Failure::retry(
                 ErrorKind::NoCapacity,
-                "the node holds as many machines as it can",
+                "not enough disk or machine slots on the node",
             ));
         }
+        st.reserved
+            .insert(spec.id.clone(), Reservation::Create(disk));
         Ok(None)
     }
 
-    /// Whether the node has room to run the machine.
-    fn check_start(&self, spec: &MachineSpec) -> Result<(), Failure> {
-        let st = self.state();
+    /// Reserves room to run the machine.
+    fn reserve_start(&self, spec: &MachineSpec) -> Result<(), Failure> {
+        let mut st = self.state();
         let used = allocated(&st);
         let cap = &self.inner.config.capacity;
         let res = spec.resources.unwrap_or_default();
@@ -708,6 +773,7 @@ impl Node {
                 "not enough vcpus or memory on the node",
             ));
         }
+        st.reserved.insert(spec.id.clone(), Reservation::Start(res));
         Ok(())
     }
 
@@ -1004,27 +1070,37 @@ fn check_image(st: &State, spec: &MachineSpec) -> Result<(), ErrorDetail> {
     }
 }
 
+/// What machines hold and what creates and starts in progress reserve.
 fn allocated(st: &State) -> Capacity {
     let mut used = Capacity::default();
     let Ok(records) = st.store.machines() else {
         return used;
     };
     for r in records {
-        let running = st
+        let phase = st
             .statuses
             .get(r.id())
-            .is_some_and(|s| s.phase() == Phase::Running);
-        if running && let Some(res) = r.spec.resources {
+            .map(|s| s.phase())
+            .unwrap_or(Phase::Absent);
+        let res = r.spec.resources.unwrap_or_default();
+        if phase == Phase::Running {
             used.vcpus += res.vcpus;
             used.memory_bytes += res.memory_bytes;
+        }
+        if phase != Phase::Absent && phase != Phase::Deleted {
+            used.machines += 1;
             used.disk_bytes += res.disk_bytes;
         }
-        if st
-            .statuses
-            .get(r.id())
-            .is_some_and(|s| s.phase() != Phase::Absent && s.phase() != Phase::Deleted)
-        {
-            used.machines += 1;
+        match st.reserved.get(r.id()) {
+            Some(Reservation::Create(disk)) if phase == Phase::Absent => {
+                used.machines += 1;
+                used.disk_bytes += disk;
+            }
+            Some(Reservation::Start(res)) if phase != Phase::Running => {
+                used.vcpus += res.vcpus;
+                used.memory_bytes += res.memory_bytes;
+            }
+            _ => {}
         }
     }
     used

@@ -42,15 +42,16 @@ service Node {
 ```
 
 - `PutMachine` は、同じ `id` と `generation` で何度送っても同じ結果になる。古い `generation` の宣言は、種類つきの誤り（`STALE_GENERATION`）で断る。
-- `runtime_class` と `image_id` は作るときに決まり、変えた宣言は `INVALID_SPEC` で断る。`resources` と `network` は停止しているあいだだけ変えられる。
+- `runtime_class` と `image_id` は作るときに決まり、変えた宣言は `INVALID_SPEC` で断る。`resources` と `network` は、受け付け済みの宣言が `STOPPED` で、マシンが動いていないあいだだけ変えられ、変えた値は次の起動で効く。動いているあいだも受け付けると、マシンが古い資源のまま新しい世代を寄せ終えたと報告することになり、towa-api から区別できないためである。
 - 宣言を受け付けたことと、寄せ終えたことは別である。`PutMachine` はすぐに返り、寄せ終えたかは `MachineStatus` の `observed_generation` で分かる。
 - `PutMachine` がその場で断るのは、宣言とノードの記録だけで決まる誤りである：`STALE_GENERATION`、`ALREADY_EXISTS`、`INVALID_SPEC`、`UNSUPPORTED`、`IMAGE_NOT_FOUND`（記録にない Image、`DELETING` の Image）。取り込み中の Image を指す宣言は受け付け、取り込みが終わるまで寄せを待つ。ノードの実体に依る誤り（`NO_CAPACITY`、`GUEST_UNREACHABLE`、`NODE_UNHEALTHY` など）は、受け付けてから `MachineStatus.error` で報告する。
 - 寄せの状態は次の三つで読む。
-  - 寄せている：`observed_generation` が `generation` より小さい。途中で失敗していれば `error` を持ち、間隔を空けてやり直す。
-  - 寄せ終えた：`observed_generation` が `generation` と等しく、`error` がない。
-  - 諦めた：`observed_generation` が `generation` と等しく、`error` がある。宣言が変わるまでやり直さない。towa-node が諦めるのは、宣言を変えない限り直らない誤り（寄せてから分かった `INVALID_SPEC` など）のときだけである。
+  - 寄せている：condition の `Reconciling` が真。途中で失敗していれば `error` を持ち、間隔を空けてやり直す。一度寄せ終えたマシンが落ちて起動し直すときもこれにあたるので、`observed_generation` が `generation` と等しいまま `Reconciling` が真になることがある。
+  - 寄せ終えた：`observed_generation` が `generation` と等しく、`Reconciling` が偽で、`error` がない。
+  - 諦めた：`observed_generation` が `generation` と等しく、`Reconciling` が偽で、`error` がある。宣言が変わるまでやり直さない。towa-node が諦めるのは、宣言を変えない限り直らない誤り（寄せてから分かった `INVALID_SPEC` など）のときだけである。
+- towa-node を再起動すると、`observed_generation` は 0 から数え直し、すべてのマシンを寄せ直す。諦めた誤りも覚えていないので、もう一度試してから諦め直す。何を諦めたかを永続的な状態に持たないのは、再起動の原因になった不具合が直っていれば、試し直すほうが望ましいためである。
 - towa-node は宣言を自分の永続的な状態に書いてから返す。towa-node を再起動しても、宣言を失わない。
-- 消したマシンは、`id` と世代だけを tombstone として残す。消したあとに古い宣言が届いても、マシンを作り直さない。tombstone は、towa-api が `ForgetMachine` を呼んだときに捨てる。時間で捨てると、長く切れていた towa-api が古い宣言を送り直したときにマシンが作り直されるためである。捨てたあとに古い宣言が届いたときも同じことが起きるので、そのマシンへの送り途中の宣言がもうないと分かってから `ForgetMachine` を呼ぶのは towa-api の責任とする。
+- 消したマシンは、`id` と世代だけを tombstone として残す。消したあとに古い宣言が届いても、マシンを作り直さない。tombstone は、towa-api が `ForgetMachine` を呼んだときに捨て、`machine_removed` のイベントで報告する。時間で捨てると、長く切れていた towa-api が古い宣言を送り直したときにマシンが作り直されるためである。捨てたあとに古い宣言が届いたときも同じことが起きるので、そのマシンへの送り途中の宣言がもうないと分かってから `ForgetMachine` を呼ぶのは towa-api の責任とする。
 - マシン、Image、操作、ノードの状態の変化は、ノードの中で一つの連番（`revision`）を持つ。towa-api は接続のたびに `GetState` で全体とその時点の `revision` を取り、`Watch` でその後の変化を受ける。マシンと操作で流れを分けると、二つの流れのあいだの前後が分からなくなるので、一つにした。`revision` が古すぎれば `REVISION_EXPIRED` で断り、towa-api は `GetState` からやり直す。
 
 ### 状態でない行為は操作にする

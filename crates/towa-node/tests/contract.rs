@@ -26,6 +26,7 @@ use towa_node_proto::v1::{
 const CLASS: &str = "fake";
 
 struct Harness {
+    config: Config,
     dir: tempfile::TempDir,
     runtime: Arc<FakeRuntime>,
     images: Arc<FakeImages>,
@@ -46,8 +47,9 @@ async fn serve(
     db: &Path,
     runtime: Arc<FakeRuntime>,
     images: Arc<FakeImages>,
+    config: Config,
 ) -> (Node, JoinHandle<()>, NodeClient<Channel>) {
-    let node = Node::start(Store::open(db).unwrap(), vec![runtime], images, config())
+    let node = Node::start(Store::open(db).unwrap(), vec![runtime], images, config)
         .await
         .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -66,11 +68,22 @@ async fn serve(
 
 impl Harness {
     async fn new() -> Self {
+        Self::with_config(config()).await
+    }
+
+    async fn with_config(config: Config) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let runtime = Arc::new(FakeRuntime::new(CLASS));
         let images = Arc::new(FakeImages::new());
-        let (node, server, client) = serve(&db(dir.path()), runtime.clone(), images.clone()).await;
+        let (node, server, client) = serve(
+            &db(dir.path()),
+            runtime.clone(),
+            images.clone(),
+            config.clone(),
+        )
+        .await;
         Harness {
+            config,
             dir,
             runtime,
             images,
@@ -88,6 +101,7 @@ impl Harness {
             &db(self.dir.path()),
             self.runtime.clone(),
             self.images.clone(),
+            self.config.clone(),
         )
         .await;
         self.node = node;
@@ -331,14 +345,18 @@ async fn put_machine_rejects_what_the_records_decide() {
     assert_eq!(e.kind(), ErrorKind::InvalidSpec);
     assert_eq!(e.metadata["field"], "image_id");
 
-    // Resources can change; they apply at the next start.
+    // Resources change only while the machine is declared stopped and has
+    // stopped; they apply at the next start.
     let mut s = spec("m1", 2, DesiredState::Stopped);
     s.resources.as_mut().unwrap().vcpus = 2;
-    h.put(s.clone()).await.unwrap();
+    let e = h.put(s).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidSpec);
+    assert_eq!(e.metadata["field"], "resources");
+    h.put(spec("m1", 2, DesiredState::Stopped)).await.unwrap();
     h.wait_machine("m1", "stopped", |m| reconciled(m, 2, Phase::Stopped))
         .await;
-    s.generation = 3;
-    s.desired = DesiredState::Running as i32;
+    let mut s = spec("m1", 3, DesiredState::Running);
+    s.resources.as_mut().unwrap().vcpus = 2;
     h.put(s).await.unwrap();
     h.wait_machine("m1", "running", |m| reconciled(m, 3, Phase::Running))
         .await;
@@ -689,6 +707,124 @@ async fn an_unfinished_operation_resumes_after_a_restart() {
     drop(gate);
     h.wait_for("the import", |s| {
         op(s, "imp").is_some_and(|o| o.state() == OperationState::Succeeded)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_passing_failure_after_reconciling_is_retried_not_given_up() {
+    let mut h = Harness::new().await;
+    h.import("img").await;
+    h.put(spec("m1", 1, DesiredState::Running)).await.unwrap();
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+
+    h.runtime
+        .fail_next_start(Failure::retry(ErrorKind::GuestUnreachable, "no answer"));
+    h.runtime.crash("m1");
+    // Retrying: observed equals the generation, the error shows, and
+    // Reconciling is true. Only a false Reconciling with an error is giving up.
+    h.wait_machine("m1", "retrying", |m| {
+        m.error.is_some()
+            && m.conditions
+                .iter()
+                .any(|c| c.r#type == "Reconciling" && c.status && c.reason == "Retrying")
+    })
+    .await;
+    h.wait_machine("m1", "running again", |m| reconciled(m, 1, Phase::Running))
+        .await;
+}
+
+#[tokio::test]
+async fn a_repeated_deletion_is_accepted_before_and_after_it_finishes() {
+    let mut h = Harness::new().await;
+    h.import("img").await;
+    h.put(spec("m1", 1, DesiredState::Running)).await.unwrap();
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+
+    // A deletion carries only the id, the generation and the desired state.
+    let deletion = MachineSpec {
+        id: "m1".into(),
+        generation: 2,
+        desired: DesiredState::Deleted as i32,
+        ..Default::default()
+    };
+    // Twice in a row, before the reconciler can finish.
+    assert_eq!(h.node.put_machine(deletion.clone()).unwrap(), 2);
+    assert_eq!(h.node.put_machine(deletion.clone()).unwrap(), 2);
+    h.wait_machine("m1", "deleted", |m| reconciled(m, 2, Phase::Deleted))
+        .await;
+    assert_eq!(h.put(deletion).await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn forgetting_a_machine_is_reported() {
+    let mut h = Harness::new().await;
+    h.import("img").await;
+    h.put(spec("m1", 1, DesiredState::Deleted)).await.unwrap();
+    let start = h.state().await.revision;
+    let mut stream = h
+        .client
+        .watch(WatchRequest {
+            from_revision: start,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    h.client
+        .forget_machine(ForgetMachineRequest { id: "m1".into() })
+        .await
+        .unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(ev.revision > start);
+    assert_eq!(ev.object, Some(event::Object::MachineRemoved("m1".into())));
+}
+
+#[tokio::test]
+async fn starts_beyond_the_capacity_wait_for_room() {
+    let mut cfg = config();
+    cfg.capacity.vcpus = 2;
+    let mut h = Harness::with_config(cfg).await;
+    h.import("img").await;
+    let mut a = spec("a", 1, DesiredState::Running);
+    a.resources.as_mut().unwrap().vcpus = 2;
+    let mut b = spec("b", 1, DesiredState::Running);
+    b.resources.as_mut().unwrap().vcpus = 2;
+    h.put(a).await.unwrap();
+    h.put(b).await.unwrap();
+    let s = h
+        .wait_for("one running, one waiting", |s| {
+            let running = s
+                .machines
+                .iter()
+                .filter(|m| m.phase() == Phase::Running)
+                .count();
+            let waiting = s.machines.iter().any(|m| {
+                m.error
+                    .as_ref()
+                    .is_some_and(|e| e.kind() == ErrorKind::NoCapacity)
+            });
+            running == 1 && waiting
+        })
+        .await;
+    let running = s
+        .machines
+        .iter()
+        .find(|m| m.phase() == Phase::Running)
+        .unwrap()
+        .id
+        .clone();
+    let other = if running == "a" { "b" } else { "a" };
+    let mut stop = spec(&running, 2, DesiredState::Stopped);
+    stop.resources.as_mut().unwrap().vcpus = 2;
+    h.put(stop).await.unwrap();
+    h.wait_machine(other, "running once there is room", |m| {
+        reconciled(m, 1, Phase::Running)
     })
     .await;
 }
