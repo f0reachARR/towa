@@ -42,6 +42,10 @@ const MAX_LINKS: u32 = 40;
 /// Free room in the image's filesystem beyond its files. Machines' disks are
 /// grown to their size anyway.
 const EXT4_ROOM: u64 = 256 << 20;
+/// What all layers together may unpack to: bytes and entries. Compressed
+/// sizes say little (a layer of zeros compresses to almost nothing).
+const MAX_UNPACKED_BYTES: u64 = 64 << 30;
+const MAX_ENTRIES: u64 = 5_000_000;
 /// Progress is reported at most this often.
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
@@ -175,6 +179,10 @@ struct Blob {
 struct ConfigFile {
     #[serde(default)]
     config: Config,
+    #[serde(default)]
+    architecture: String,
+    #[serde(default)]
+    os: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -419,6 +427,26 @@ fn io_err(what: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(what.to_string())
 }
 
+/// A layer that cannot be laid out: the image's fault, not the node's.
+fn bad(what: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_string())
+}
+
+/// What is left of the limits, across the layers of one image.
+pub struct Budget {
+    bytes: u64,
+    entries: u64,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Budget {
+            bytes: MAX_UNPACKED_BYTES,
+            entries: MAX_ENTRIES,
+        }
+    }
+}
+
 /// `path` in `root`, as a process chrooted into `root` would find it: `..`
 /// stops at the root, and a link, absolute or not, is followed inside it.
 /// The last component is left alone when `follow_last` is false, which is how
@@ -500,14 +528,18 @@ fn xattrs<R: Read>(entry: &mut tar::Entry<'_, R>) -> IoResult<Vec<(String, Vec<u
 /// What a layer deletes it deletes from the layers under it, in no particular
 /// order among its own entries, so deletions wait for the end of the layer
 /// and skip what the layer itself wrote.
-fn apply_layer<R: Read>(archive: R, root: &Path) -> IoResult<()> {
+fn apply_layer<R: Read>(archive: R, root: &Path, budget: &mut Budget) -> IoResult<()> {
     let mut archive = tar::Archive::new(archive);
     let mut written: HashSet<PathBuf> = HashSet::new();
     let mut gone: Vec<PathBuf> = Vec::new();
     let mut emptied: Vec<PathBuf> = Vec::new();
     for entry in archive.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?.into_owned();
+        let mut entry = entry.map_err(bad)?;
+        budget.entries = budget
+            .entries
+            .checked_sub(1)
+            .ok_or_else(|| bad(format!("the image has more than {MAX_ENTRIES} entries")))?;
+        let path = entry.path().map_err(bad)?.into_owned();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
         let parent = path.parent().unwrap_or(Path::new(""));
         match name.as_deref() {
@@ -516,7 +548,11 @@ fn apply_layer<R: Read>(archive: R, root: &Path) -> IoResult<()> {
                 continue;
             }
             Some(n) if n.starts_with(WHITEOUT) => {
-                let target = inside(root, parent, true)?.join(&n[WHITEOUT.len()..]);
+                let victim = &n[WHITEOUT.len()..];
+                if victim.is_empty() || victim == "." || victim == ".." {
+                    return Err(bad(format!("a whiteout of {victim:?}")));
+                }
+                let target = inside(root, parent, true)?.join(victim);
                 gone.push(target);
                 continue;
             }
@@ -574,7 +610,15 @@ fn apply_layer<R: Read>(archive: R, root: &Path) -> IoResult<()> {
                     .write(true)
                     .create_new(true)
                     .open(&dest)?;
-                std::io::copy(&mut entry, &mut f)?;
+                // At most what is left, plus one byte to tell it went over.
+                let n = std::io::copy(&mut (&mut entry).take(budget.bytes + 1), &mut f)?;
+                if n > budget.bytes {
+                    return Err(bad(format!(
+                        "the image unpacks to more than {} GiB",
+                        MAX_UNPACKED_BYTES >> 30
+                    )));
+                }
+                budget.bytes -= n;
                 std::os::unix::fs::chown(&dest, Some(uid), Some(gid)).ok();
                 // After the chown, which clears setuid and capabilities.
                 std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode))?;
@@ -604,7 +648,7 @@ fn apply_layer<R: Read>(archive: R, root: &Path) -> IoResult<()> {
 
 /// Decompress with what a node has already, `gzip` and `zstd`: the same
 /// work, outside this process.
-fn unpack(blob: &Path, media_type: &str, root: &Path) -> IoResult<()> {
+fn unpack(blob: &Path, media_type: &str, root: &Path, budget: &mut Budget) -> IoResult<()> {
     let mut magic = [0u8; 4];
     let got = std::fs::File::open(blob)?.read(&mut magic)?;
     let tool = match (&magic[..got], media_type) {
@@ -614,7 +658,7 @@ fn unpack(blob: &Path, media_type: &str, root: &Path) -> IoResult<()> {
         _ => None,
     };
     let Some(tool) = tool else {
-        return apply_layer(std::fs::File::open(blob)?, root);
+        return apply_layer(std::fs::File::open(blob)?, root, budget);
     };
     let mut child = Exec::new(tool)
         .args(["-dc"])
@@ -624,7 +668,7 @@ fn unpack(blob: &Path, media_type: &str, root: &Path) -> IoResult<()> {
         .spawn()
         .map_err(|e| io_err(format!("running {tool}: {e}")))?;
     let out = child.stdout.take().expect("piped");
-    let applied = apply_layer(out, root);
+    let applied = apply_layer(out, root, budget);
     let status = child.wait_with_output()?;
     applied?;
     if !status.status.success() {
@@ -636,40 +680,92 @@ fn unpack(blob: &Path, media_type: &str, root: &Path) -> IoResult<()> {
     Ok(())
 }
 
-fn tree_bytes(dir: &Path) -> u64 {
-    let mut total = 0;
+/// Bytes the tree takes (with a block per entry for its inode and name),
+/// and the number of entries.
+fn tree_size(dir: &Path) -> (u64, u64) {
+    let (mut bytes, mut entries) = (0, 0);
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let Ok(m) = e.path().symlink_metadata() else {
             continue;
         };
-        total += m.blocks() * 512 + 4096;
+        bytes += m.blocks() * 512 + 4096;
+        entries += 1;
         if m.is_dir() {
-            total += tree_bytes(&e.path());
+            let (b, n) = tree_size(&e.path());
+            bytes += b;
+            entries += n;
         }
     }
-    total
+    (bytes, entries)
 }
 
+fn run_tool(cmd: &str, args: &[&std::ffi::OsStr]) -> IoResult<()> {
+    let out = Exec::new(cmd)
+        .args(args)
+        .output()
+        .map_err(|e| io_err(format!("running {cmd}: {e}")))?;
+    if !out.status.success() {
+        return Err(io_err(format!(
+            "{cmd}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Makes an empty ext4 file and copies the tree in through the kernel.
+/// `mkfs.ext4 -d` would do it in one step, but takes minutes for a
+/// directory of 100 000 files (5 minutes measured); the copy takes seconds.
+/// The filesystem is one this function just made, so mounting it is safe.
 fn make_ext4(rootfs: &Path, to: &Path) -> IoResult<()> {
     // The guest agent mounts over these.
     for d in ["proc", "dev", "sys", "tmp", "run"] {
         std::fs::create_dir_all(inside(rootfs, Path::new(d), true)?)?;
     }
-    let size = (tree_bytes(rootfs) / 4 * 5 + EXT4_ROOM).div_ceil(1 << 20) << 20;
+    let (bytes, entries) = tree_size(rootfs);
+    let size = (bytes / 4 * 5 + EXT4_ROOM).div_ceil(1 << 20) << 20;
+    // mke2fs gives one inode per 16 KiB; an image of many small files
+    // (node_modules) needs more.
+    let inodes = (size / 16384).max(entries / 4 * 5 + 16384);
     std::fs::File::create(to)?.set_len(size)?;
-    let out = Exec::new("mkfs.ext4")
-        .args(["-q", "-F", "-d"])
-        .arg(rootfs)
-        .arg(to)
-        .output()
-        .map_err(|e| io_err(format!("running mkfs.ext4: {e}")))?;
-    if !out.status.success() {
-        return Err(io_err(format!(
-            "mkfs.ext4: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(())
+    let os = |s: &str| std::ffi::OsString::from(s);
+    run_tool(
+        "mkfs.ext4",
+        &[
+            &os("-q"),
+            &os("-F"),
+            &os("-N"),
+            &os(&inodes.to_string()),
+            to.as_os_str(),
+        ],
+    )?;
+    let mnt = to.with_extension("mnt");
+    std::fs::create_dir_all(&mnt)?;
+    run_tool(
+        "mount",
+        &[
+            &os("-o"),
+            &os("loop,nosuid,nodev,noexec"),
+            to.as_os_str(),
+            mnt.as_os_str(),
+        ],
+    )?;
+    let mut src = rootfs.as_os_str().to_owned();
+    src.push("/.");
+    let copied = run_tool(
+        "cp",
+        &[
+            &os("-dR"),
+            &os("--preserve=mode,ownership,timestamps,links,xattr"),
+            &src,
+            mnt.as_os_str(),
+        ],
+    );
+    // Whatever happened, the mount goes.
+    let unmounted = run_tool("umount", &[mnt.as_os_str()]);
+    let _ = std::fs::remove_dir(&mnt);
+    copied?;
+    unmounted
 }
 
 fn host_platform() -> String {
@@ -736,10 +832,25 @@ impl Fetch for Oci {
             let file: ConfigFile =
                 serde_json::from_slice(&std::fs::read(&at).map_err(internal)?)
                     .map_err(|e| unavailable(true, format!("reading the image's config: {e}")))?;
+            // A plain manifest (not an index) says its platform only here.
+            let mut want = platform.split('/');
+            let (os, arch) = (want.next().unwrap_or(""), want.next().unwrap_or(""));
+            if (!file.os.is_empty() && file.os != os)
+                || (!file.architecture.is_empty() && file.architecture != arch)
+            {
+                return Err(unavailable(
+                    true,
+                    format!(
+                        "the image is for {}/{}, not {platform}",
+                        file.os, file.architecture
+                    ),
+                ));
+            }
             let user = file.config.user.unwrap_or_default();
 
             let mut done = 0u64;
             let mut last = Instant::now();
+            let mut budget = Budget::default();
             progress(0, total);
             for layer in &manifest.layers {
                 let at = dir.join("layer");
@@ -752,10 +863,21 @@ impl Fetch for Oci {
                 })
                 .await?;
                 let (blob, kind, root) = (at.clone(), layer.media_type.clone(), rootfs.clone());
-                tokio::task::spawn_blocking(move || unpack(&blob, &kind, &root))
-                    .await
-                    .map_err(internal)?
-                    .map_err(|e| internal(format!("unpacking {}: {e}", layer.digest)))?;
+                let (r, b) = tokio::task::spawn_blocking(move || {
+                    let r = unpack(&blob, &kind, &root, &mut budget);
+                    (r, budget)
+                })
+                .await
+                .map_err(internal)?;
+                budget = b;
+                r.map_err(|e| {
+                    let what = format!("unpacking {}: {e}", layer.digest);
+                    if e.kind() == std::io::ErrorKind::InvalidData {
+                        unavailable(true, what)
+                    } else {
+                        internal(what)
+                    }
+                })?;
                 let _ = std::fs::remove_file(&at);
             }
             progress(total, total);
@@ -849,13 +971,13 @@ mod tests {
             symlink(b, "x", outside.to_str().unwrap());
             symlink(b, "y", "../outside");
         });
-        apply_layer(&l1[..], &root).unwrap();
+        apply_layer(&l1[..], &root, &mut Budget::default()).unwrap();
         // Layer 2 writes through them.
         let l2 = layer(|b| {
             file(b, "x/passwd", b"owned");
             file(b, "y/shadow", b"owned");
         });
-        apply_layer(&l2[..], &root).unwrap();
+        apply_layer(&l2[..], &root, &mut Budget::default()).unwrap();
         assert_eq!(
             std::fs::read_dir(&outside).unwrap().count(),
             0,
@@ -880,6 +1002,7 @@ mod tests {
                 file(b, "b", b"b");
             })[..],
             root,
+            &mut Budget::default(),
         )
         .unwrap();
         apply_layer(
@@ -889,11 +1012,56 @@ mod tests {
                 file(b, "a/3", b"3");
             })[..],
             root,
+            &mut Budget::default(),
         )
         .unwrap();
         assert!(!root.join("b").exists());
         assert!(!root.join("a/1").exists());
         assert!(root.join("a/3").exists());
+    }
+
+    #[test]
+    fn layers_that_unpack_too_far_are_refused() {
+        let host = tempfile::tempdir().unwrap();
+        let mut budget = Budget {
+            bytes: 10,
+            entries: 100,
+        };
+        apply_layer(
+            &layer(|b| file(b, "a", b"12345"))[..],
+            host.path(),
+            &mut budget,
+        )
+        .unwrap();
+        // The budget spans layers: 5 bytes are left.
+        let e = apply_layer(
+            &layer(|b| file(b, "b", b"123456"))[..],
+            host.path(),
+            &mut budget,
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        let mut budget = Budget {
+            bytes: 100,
+            entries: 1,
+        };
+        let e = apply_layer(
+            &layer(|b| {
+                file(b, "a", b"");
+                file(b, "b", b"");
+            })[..],
+            host.path(),
+            &mut budget,
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        let e = apply_layer(
+            &layer(|b| file(b, "x/.wh...", b""))[..],
+            host.path(),
+            &mut Budget::default(),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -905,7 +1073,7 @@ mod tests {
                 .unwrap();
             file(b, "f", b"x");
         });
-        apply_layer(&l[..], root).unwrap();
+        apply_layer(&l[..], root, &mut Budget::default()).unwrap();
         match xattr::get(root.join("f"), "user.towa") {
             Ok(v) => assert_eq!(v.as_deref(), Some(&b"yes"[..])),
             // Some filesystems under a tempdir refuse user xattrs.

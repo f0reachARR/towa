@@ -568,6 +568,12 @@ impl Runtime for Firecracker {
         if self.running_jail(id).await?.is_some() {
             return Ok(Observed::Running);
         }
+        // What a VM that died or never started leaves (jail, netns, cgroup,
+        // active disk, a "Not started" Firecracker, the slot) goes before the
+        // machine is called stopped: a stopped machine holds only its disk.
+        if let Some(slot) = self.slot(id)? {
+            self.kill_and_teardown(id, slot).await?;
+        }
         if self.pool.volume(&thin::machine_owner(id))?.is_some() {
             return Ok(Observed::Stopped);
         }

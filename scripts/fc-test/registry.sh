@@ -14,8 +14,9 @@ FROM ubuntu:24.04
 RUN apt-get update -qq && apt-get install -y -qq libcap2-bin >/dev/null \
  && cp /bin/sleep /usr/local/bin/capsleep \
  && setcap cap_net_raw+ep /usr/local/bin/capsleep \
- && rm -rf /var/lib/apt/lists/*
-USER nobody
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir /many && cd /many && seq 1 100000 | xargs touch
+USER nobody:nogroup
 DOCKERFILE
   docker build -q -t 127.0.0.1:5077/towa/caps:test "$dir" >/dev/null
   for _ in $(seq 1 50); do curl -sf http://127.0.0.1:5077/v2/ >/dev/null && break; sleep 0.2; done

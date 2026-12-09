@@ -455,9 +455,20 @@ struct User {
     home: String,
 }
 
+fn lookup_group(group: &std::path::Path, name: &str) -> Result<u32, ErrorDetail> {
+    let text = std::fs::read_to_string(group).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            (f.len() >= 3 && f[0] == name).then(|| f[2].parse().ok())?
+        })
+        .next()
+        .ok_or_else(|| error(ErrorKind::SpawnFailed, format!("no group {name}")))
+}
+
 /// A user as images name them: `name`, `uid`, `name:group` or `uid:gid`.
-/// A numeric uid need not be in passwd; a name must. A group, if given,
-/// must be numeric (group names are not looked up yet).
+/// A numeric uid need not be in passwd; a name must, and so must a group
+/// name in `group` beside it.
 fn lookup_user(passwd: &std::path::Path, spec: &str) -> Result<User, ErrorDetail> {
     let (who, group) = match spec.split_once(':') {
         Some((u, g)) => (u, Some(g)),
@@ -465,12 +476,10 @@ fn lookup_user(passwd: &std::path::Path, spec: &str) -> Result<User, ErrorDetail
     };
     let gid_override = match group {
         None => None,
-        Some(g) => Some(g.parse::<u32>().map_err(|_| {
-            error(
-                ErrorKind::SpawnFailed,
-                format!("group {g}: only numeric groups are supported"),
-            )
-        })?),
+        Some(g) => Some(match g.parse::<u32>() {
+            Ok(gid) => gid,
+            Err(_) => lookup_group(&passwd.with_file_name("group"), g)?,
+        }),
     };
     let text = std::fs::read_to_string(passwd).unwrap_or_default();
     let numeric = who.parse::<u32>().ok();
@@ -554,7 +563,9 @@ mod tests {
 
     #[test]
     fn users_come_from_passwd() {
-        let dir = std::env::temp_dir().join(format!("towa-passwd-{}", std::process::id()));
+        let etc = std::env::temp_dir().join(format!("towa-etc-{}", std::process::id()));
+        std::fs::create_dir_all(&etc).unwrap();
+        let dir = etc.join("passwd");
         std::fs::write(
             &dir,
             "root:x:0:0:root:/root:/bin/sh\nagent:x:1000:1001::/home/agent:/bin/sh\n",
@@ -566,9 +577,11 @@ mod tests {
         assert_eq!((u.name.as_str(), u.uid, u.gid), ("agent", 1000, 5));
         let u = lookup_user(&dir, "4242").unwrap();
         assert_eq!((u.uid, u.gid, u.home.as_str()), (4242, 4242, "/"));
-        assert!(lookup_user(&dir, "agent:staff").is_err());
+        assert!(lookup_user(&dir, "agent:nosuch").is_err());
+        std::fs::write(dir.with_file_name("group"), "root:x:0:\nstaff:x:50:agent\n").unwrap();
+        assert_eq!(lookup_user(&dir, "agent:staff").unwrap().gid, 50);
         let e = lookup_user(&dir, "nobody").err().unwrap();
         assert_eq!(e.kind(), ErrorKind::SpawnFailed);
-        std::fs::remove_file(dir).unwrap();
+        std::fs::remove_dir_all(etc).unwrap();
     }
 }

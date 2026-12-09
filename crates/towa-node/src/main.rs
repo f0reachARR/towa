@@ -99,6 +99,10 @@ async fn main() {
     };
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
     let cfg: Config = toml::from_str(&text).unwrap_or_else(|e| fail(format!("{path}: {e}")));
+    // The node protocol has no authentication until mTLS (stage 1d).
+    if !cfg.listen.ip().is_loopback() {
+        fail("listen must be a loopback address until the node protocol has mTLS");
+    }
     let token = std::fs::read_to_string(&cfg.data_token_file)
         .unwrap_or_else(|e| fail(format!("{}: {e}", cfg.data_token_file.display())))
         .trim()

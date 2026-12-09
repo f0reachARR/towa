@@ -78,7 +78,9 @@ pub struct ThinImages {
 }
 
 impl ThinImages {
+    /// `work` is emptied: what is there is left by imports that died.
     pub fn new(pool: Arc<ThinPool>, fetch: Arc<dyn Fetch>, work: PathBuf) -> Self {
+        let _ = std::fs::remove_dir_all(&work);
         ThinImages { pool, fetch, work }
     }
 }

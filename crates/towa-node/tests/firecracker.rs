@@ -543,13 +543,33 @@ async fn a_firecracker_machine_lives_its_whole_life() {
         Some(exec_exit::Status::Code(0))
     );
 
+    // A VM that died, declared stopped at once: what it left goes too.
+    sh(&format!("kill -9 {}", sh(&find)));
+    h.put(fc_spec("m", 6, DesiredState::Stopped)).await;
+    h.wait_machine("m", "a dead VM stopped", |m| {
+        reconciled(m, 6, Phase::Stopped)
+    })
+    .await;
+    assert!(
+        h.host.volumes().is_empty(),
+        "a dead VM's disk stayed active"
+    );
+    let left = sh(&format!(
+        "ip netns list | grep '^{}-' || true",
+        h.host.prefix
+    ));
+    assert!(left.is_empty(), "a dead VM's netns stayed: {left}");
+    h.put(fc_spec("m", 7, DesiredState::Running)).await;
+    h.wait_machine("m", "running", |m| reconciled(m, 7, Phase::Running))
+        .await;
+
     // A VM that hangs is still stopped, within the stop deadline.
     let pid = sh(&find);
     sh(&format!("kill -STOP {pid}"));
     let t0 = std::time::Instant::now();
-    h.put(fc_spec("m", 6, DesiredState::Stopped)).await;
+    h.put(fc_spec("m", 8, DesiredState::Stopped)).await;
     h.wait_machine("m", "a hung VM stopped", |m| {
-        reconciled(m, 6, Phase::Stopped)
+        reconciled(m, 8, Phase::Stopped)
     })
     .await;
     eprintln!("stopping a hung VM: {:?}", t0.elapsed());
@@ -558,7 +578,7 @@ async fn a_firecracker_machine_lives_its_whole_life() {
     // Delete, forget, delete the image: nothing of the run stays.
     h.put(MachineSpec {
         id: "m".into(),
-        generation: 7,
+        generation: 9,
         desired: DesiredState::Deleted as i32,
         ..Default::default()
     })
@@ -645,29 +665,18 @@ async fn images_from_registries_boot_with_their_attributes() {
     }
     let mut h = Fc::new().await;
 
-    let img = import(&mut h, "hub", "docker.io/library/ubuntu:24.04").await;
-    assert!(img.digest.starts_with("sha256:"), "{img:?}");
-    assert_eq!(img.user, "");
-    h.put(MachineSpec {
-        image_id: "hub".into(),
-        ..fc_spec("m", 1, DesiredState::Running)
-    })
-    .await;
-    h.wait_machine("m", "running", |m| reconciled(m, 1, Phase::Running))
-        .await;
-    assert!(
-        exec_out(&mut h, &["cat", "/etc/os-release"])
-            .await
-            .contains("Ubuntu")
-    );
-    assert_eq!(exec_out(&mut h, &["id", "-u"]).await, "0\n");
+    // Docker Hub only on request: anonymous pulls are rate-limited per IP.
+    if std::env::var("TOWA_FC_HUB").as_deref() == Ok("1") {
+        hub(&mut h).await;
+    }
 
     let Ok(reference) = std::env::var("TOWA_FC_REGISTRY_IMAGE") else {
         eprintln!("skipped the capability image: TOWA_FC_REGISTRY_IMAGE is not set");
         return;
     };
     let img = import(&mut h, "caps", &reference).await;
-    assert_eq!(img.user, "nobody");
+    assert_eq!(img.user, "nobody:nogroup");
+    assert!(img.digest.starts_with("sha256:"), "{img:?}");
     h.put(MachineSpec {
         image_id: "caps".into(),
         ..fc_spec("c", 1, DesiredState::Running)
@@ -675,10 +684,15 @@ async fn images_from_registries_boot_with_their_attributes() {
     .await;
     h.wait_machine("c", "running", |m| reconciled(m, 1, Phase::Running))
         .await;
-    // The image's default user, unless the exec names one.
-    let mut s = open(&mut h.data, start("c", &["id", "-u"])).await.unwrap();
+    // The image's default user and group, unless the exec names one.
+    let mut s = open(
+        &mut h.data,
+        start("c", &["sh", "-c", "echo $(id -u) $(id -g)"]),
+    )
+    .await
+    .unwrap();
     s.started().await;
-    assert_eq!(s.read_to_exit().await.stdout_text(), "65534\n");
+    assert_eq!(s.read_to_exit().await.stdout_text(), "65534 65534\n");
     let mut s = open(
         &mut h.data,
         exec_request::Msg::Start(ExecStart {
@@ -696,6 +710,40 @@ async fn images_from_registries_boot_with_their_attributes() {
         caps.contains("cap_net_raw"),
         "the file capability was lost: {caps:?}"
     );
+    // 100 000 small files fit.
+    let mut s = open(&mut h.data, start("c", &["sh", "-c", "ls /many | wc -l"]))
+        .await
+        .unwrap();
+    s.started().await;
+    assert_eq!(s.read_to_exit().await.stdout_text().trim(), "100000");
+}
+
+async fn hub(h: &mut Fc) {
+    let img = import(h, "hub", "docker.io/library/ubuntu:24.04").await;
+    assert!(img.digest.starts_with("sha256:"), "{img:?}");
+    assert_eq!(img.user, "");
+    h.put(MachineSpec {
+        image_id: "hub".into(),
+        ..fc_spec("m", 1, DesiredState::Running)
+    })
+    .await;
+    h.wait_machine("m", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    assert!(
+        exec_out(h, &["cat", "/etc/os-release"])
+            .await
+            .contains("Ubuntu")
+    );
+    assert_eq!(exec_out(h, &["id", "-u"]).await, "0\n");
+    h.put(MachineSpec {
+        id: "m".into(),
+        generation: 2,
+        desired: DesiredState::Deleted as i32,
+        ..Default::default()
+    })
+    .await;
+    h.wait_machine("m", "deleted", |m| m.phase() == Phase::Deleted)
+        .await;
 }
 
 /// The daemon itself: killed with SIGKILL, it leaves its VMs running, and
@@ -814,7 +862,7 @@ uid_base = 40000
     };
 
     let mut daemon = spawn();
-    let (mut client, mut data) = connect().await;
+    let (mut client, _) = connect().await;
     client
         .start_operation(StartOperationRequest {
             id: "import".into(),
@@ -838,6 +886,13 @@ uid_base = 40000
         })
         .await
         .unwrap();
+    // Killed in the middle of creating and starting it: the next towa-node
+    // finishes the job, whatever was left half-done.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    let mut daemon = spawn();
+    let (mut client, mut data) = connect().await;
     wait(
         &mut client,
         "running",
@@ -883,4 +938,46 @@ uid_base = 40000
     sh(&format!("kill -TERM {}", daemon.id()));
     daemon.wait().unwrap();
     assert_eq!(sh(&find), vm, "stopping towa-node stopped the VM");
+
+    // A towa-node that is not the VM's parent stops and deletes it.
+    let mut daemon = spawn();
+    let (mut client, _) = connect().await;
+    client
+        .put_machine(PutMachineRequest {
+            spec: Some(fc_spec("m", 2, DesiredState::Stopped)),
+        })
+        .await
+        .unwrap();
+    wait(
+        &mut client,
+        "stopped",
+        Box::new(|s| machine(s, "m").is_some_and(|m| reconciled(m, 2, Phase::Stopped))),
+    )
+    .await;
+    assert!(sh(&find).is_empty(), "the VM still runs");
+    assert!(
+        host.volumes().is_empty(),
+        "a stopped machine's disk is active"
+    );
+    client
+        .put_machine(PutMachineRequest {
+            spec: Some(MachineSpec {
+                id: "m".into(),
+                generation: 3,
+                desired: DesiredState::Deleted as i32,
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    wait(
+        &mut client,
+        "deleted",
+        Box::new(|s| machine(s, "m").is_some_and(|m| m.phase() == Phase::Deleted)),
+    )
+    .await;
+    let left = sh(&format!("ip netns list | grep '^{}-' || true", host.prefix));
+    assert!(left.is_empty(), "netns left: {left}");
+    sh(&format!("kill -TERM {}", daemon.id()));
+    daemon.wait().unwrap();
 }
