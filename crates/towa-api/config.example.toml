@@ -1,0 +1,8 @@
+# towa-api's configuration: only what starting needs. Nodes, registries,
+# projects and the rest are API resources.
+
+# The HTTP API. No TLS yet: a loopback address only.
+listen = "127.0.0.1:7400"
+# SQLite or PostgreSQL.
+database_url = "sqlite:///var/lib/towa-api/towa.db?mode=rwc"
+# database_url = "postgres://towa:secret@127.0.0.1/towa"

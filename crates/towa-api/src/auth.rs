@@ -234,6 +234,43 @@ pub async fn authenticate(db: &Db, bearer: &str) -> ApiResult<Caller> {
     caller.ok_or_else(bad)
 }
 
+/// Whether the caller's token and its chain are still good (for long
+/// streams, which outlive the check made when they opened).
+pub async fn still_valid(db: &Db, caller: &Caller) -> bool {
+    let now = now_ms();
+    let mut next = Some(caller.token.clone());
+    let mut depth = 0;
+    while let Some(id) = next.take() {
+        depth += 1;
+        if depth > 32 {
+            return false;
+        }
+        let Ok(Some(r)) = sqlx::query(
+            "SELECT t.parent, t.expires_ms, t.revoked, a.disabled AS a_disabled, h.disabled AS h_disabled \
+             FROM tokens t JOIN principals a ON a.id = t.authority JOIN principals h ON h.id = t.holder \
+             WHERE t.id = $1",
+        )
+        .bind(&id)
+        .fetch_optional(&db.pool)
+        .await
+        else {
+            return false;
+        };
+        let expired = r
+            .get::<Option<i64>, _>("expires_ms")
+            .is_some_and(|e| e <= now);
+        if r.get::<i64, _>("revoked") != 0
+            || expired
+            || r.get::<i64, _>("a_disabled") != 0
+            || r.get::<i64, _>("h_disabled") != 0
+        {
+            return false;
+        }
+        next = r.get("parent");
+    }
+    true
+}
+
 /// What a new token may hold.
 #[derive(Clone, Debug, Default)]
 pub struct TokenSpec {

@@ -1,0 +1,200 @@
+//! Principals and tokens.
+
+use std::collections::BTreeSet;
+
+use axum::Router;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::{delete, get, post};
+use serde_json::{Value, json};
+use sqlx::Row;
+
+use super::{AppState, Reply, field, opt_field};
+use crate::auth::{self, Caller, TokenSpec};
+use crate::db::now_ms;
+use crate::error::{ApiError, ApiResult};
+use crate::events::emit;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/whoami", get(whoami))
+        .route("/v1/principals", post(create_principal))
+        .route("/v1/principals/{id}", get(get_principal))
+        .route("/v1/tokens", post(create_token).get(list_tokens))
+        .route("/v1/tokens/{id}", delete(revoke_token))
+}
+
+async fn whoami(caller: Caller) -> Json {
+    axum::Json(json!({
+        "token": caller.token,
+        "authority": caller.authority,
+        "holder": caller.holder,
+        "operator": caller.operator,
+        "scopes": caller.scopes,
+        "projects": caller.projects,
+        "expires_ms": caller.expires_ms,
+    }))
+}
+
+type Json = axum::Json<Value>;
+
+/// An operator makes a principal and gets its first token, to hand over.
+async fn create_principal(
+    State(s): State<AppState>,
+    caller: Caller,
+    axum::Json(body): axum::Json<Value>,
+) -> ApiResult<Reply> {
+    caller.require_operator()?;
+    let name = field(&body, "name")?.to_owned();
+    let kind = opt_field(&body, "kind")?.unwrap_or("human").to_owned();
+    let operator = body
+        .get("operator")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // Not idempotent: the answer holds a token, which is not kept.
+    let mut tx = s.db.begin().await?;
+    let id = auth::create_principal(&mut tx, &name, &kind, operator).await?;
+    let token = auth::root_token(&mut tx, &id, operator, "first token").await?;
+    emit(
+        &mut tx,
+        None,
+        "principal.created",
+        &id,
+        json!({"name": name, "kind": kind, "operator": operator}),
+        &caller.actor(),
+    )
+    .await?;
+    tx.commit().await?;
+    s.db.events.notify_waiters();
+    Ok(Reply(
+        StatusCode::CREATED,
+        json!({"principal": {"id": id, "name": name, "kind": kind, "operator": operator}, "token": token}),
+    ))
+}
+
+async fn get_principal(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json> {
+    if id != caller.authority && id != caller.holder {
+        caller.require_operator()?;
+    }
+    let r = sqlx::query(
+        "SELECT id, name, kind, operator, disabled FROM principals WHERE id = $1 OR name = $1",
+    )
+    .bind(&id)
+    .fetch_optional(&s.db.pool)
+    .await?
+    .ok_or_else(|| ApiError::not_found("principal"))?;
+    Ok(axum::Json(json!({
+        "id": r.get::<String, _>("id"),
+        "name": r.get::<String, _>("name"),
+        "kind": r.get::<String, _>("kind"),
+        "operator": r.get::<i64, _>("operator") != 0,
+        "disabled": r.get::<i64, _>("disabled") != 0,
+    })))
+}
+
+/// A token made from the caller's, narrowed. Not idempotent: the secret is
+/// shown once and not kept (an idempotency record would keep it).
+async fn create_token(
+    State(s): State<AppState>,
+    caller: Caller,
+    axum::Json(body): axum::Json<Value>,
+) -> ApiResult<Reply> {
+    let set = |name: &str| -> ApiResult<Option<BTreeSet<String>>> {
+        match body.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => serde_json::from_value(v.clone())
+                .map(Some)
+                .map_err(|_| ApiError::invalid(name, format!("{name} is a list of strings"))),
+        }
+    };
+    let scopes = set("scopes")?.ok_or_else(|| ApiError::invalid("scopes", "scopes is required"))?;
+    let projects = set("projects")?;
+    let expires_ms = match body.get("expires_in_secs").and_then(Value::as_i64) {
+        Some(n) if n > 0 => Some(now_ms() + n * 1000),
+        Some(_) => {
+            return Err(ApiError::invalid(
+                "expires_in_secs",
+                "a positive number of seconds",
+            ));
+        }
+        None => None,
+    };
+    let spec = TokenSpec {
+        scopes,
+        projects,
+        expires_ms,
+        holder: opt_field(&body, "holder")?.map(str::to_owned),
+        description: opt_field(&body, "description")?.unwrap_or("").to_owned(),
+    };
+    let mut tx = s.db.begin().await?;
+    let t = auth::issue(&mut tx, &caller, spec).await?;
+    emit(
+        &mut tx,
+        None,
+        "token.created",
+        &t.id,
+        json!({}),
+        &caller.actor(),
+    )
+    .await?;
+    tx.commit().await?;
+    s.db.events.notify_waiters();
+    Ok(Reply(StatusCode::CREATED, json!(t)))
+}
+
+/// The caller's token and those made from it.
+async fn list_tokens(State(s): State<AppState>, caller: Caller) -> ApiResult<Json> {
+    let mut out = vec![];
+    let mut frontier = vec![caller.token.clone()];
+    while let Some(t) = frontier.pop() {
+        let r = sqlx::query(
+            "SELECT id, holder, scopes, projects, expires_ms, revoked, description, created_ms FROM tokens WHERE id = $1",
+        )
+        .bind(&t)
+        .fetch_one(&s.db.pool)
+        .await?;
+        out.push(json!({
+            "id": r.get::<String, _>("id"),
+            "holder": r.get::<String, _>("holder"),
+            "scopes": serde_json::from_str::<Value>(&r.get::<String, _>("scopes")).unwrap_or(Value::Null),
+            "projects": r.get::<Option<String>, _>("projects").and_then(|p| serde_json::from_str::<Value>(&p).ok()),
+            "expires_ms": r.get::<Option<i64>, _>("expires_ms"),
+            "revoked": r.get::<i64, _>("revoked") != 0,
+            "description": r.get::<String, _>("description"),
+            "created_ms": r.get::<i64, _>("created_ms"),
+        }));
+        for c in sqlx::query("SELECT id FROM tokens WHERE parent = $1")
+            .bind(&t)
+            .fetch_all(&s.db.pool)
+            .await?
+        {
+            frontier.push(c.get(0));
+        }
+    }
+    Ok(axum::Json(json!({"tokens": out})))
+}
+
+async fn revoke_token(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    auth::revoke(&s.db, &caller, &id).await?;
+    let mut tx = s.db.begin().await?;
+    emit(
+        &mut tx,
+        None,
+        "token.revoked",
+        &id,
+        json!({}),
+        &caller.actor(),
+    )
+    .await?;
+    tx.commit().await?;
+    s.db.events.notify_waiters();
+    Ok(StatusCode::NO_CONTENT)
+}

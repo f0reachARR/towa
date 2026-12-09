@@ -1,0 +1,199 @@
+//! Projects and their members.
+
+use axum::Router;
+use axum::extract::{OriginalUri, Path, State};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::routing::{get, post, put};
+use serde_json::{Value, json};
+use sqlx::Row;
+
+use super::{AppState, Begun, Reply, check_name, field, idempotent, project};
+use crate::auth::{Caller, Role};
+use crate::db::now_ms;
+use crate::error::{ApiError, ApiResult};
+use crate::events::emit;
+use crate::ids::new_id;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/projects", post(create).get(list))
+        .route("/v1/projects/{project}", get(show))
+        .route("/v1/projects/{project}/members", get(members))
+        .route(
+            "/v1/projects/{project}/members/{principal}",
+            put(set_member).delete(remove_member),
+        )
+}
+
+async fn create(
+    State(s): State<AppState>,
+    caller: Caller,
+    headers: HeaderMap,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    axum::Json(body): axum::Json<Value>,
+) -> ApiResult<Reply> {
+    caller.require_operator()?;
+    let name = field(&body, "name")?.to_owned();
+    check_name("name", &name)?;
+    let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
+        Begun::Replay(r) => return Ok(r),
+        Begun::Fresh(p) => p,
+    };
+    let tx = &mut p.tx;
+    let result: ApiResult<Reply> = async move {
+        let id = new_id("prj");
+        let r = sqlx::query("INSERT INTO projects (id, name, created_ms) VALUES ($1, $2, $3)")
+            .bind(&id)
+            .bind(&name)
+            .bind(now_ms())
+            .execute(&mut **tx)
+            .await;
+        if let Err(e) = r {
+            if crate::db::is_unique_violation(&e) {
+                return Err(ApiError::conflict(
+                    "ALREADY_EXISTS",
+                    "a project has this name",
+                ));
+            }
+            return Err(e.into());
+        }
+        emit(
+            tx,
+            Some(&id),
+            "project.created",
+            &id,
+            json!({"name": name}),
+            &caller.actor(),
+        )
+        .await?;
+        Ok(Reply(StatusCode::CREATED, json!({"id": id, "name": name})))
+    }
+    .await;
+    p.finish(result).await
+}
+
+async fn list(State(s): State<AppState>, caller: Caller) -> ApiResult<axum::Json<Value>> {
+    caller.require_scope("machines:read")?;
+    let mut out = vec![];
+    for id in caller.visible_projects(&s.db).await? {
+        if let Some(r) = sqlx::query("SELECT id, name FROM projects WHERE id = $1")
+            .bind(&id)
+            .fetch_optional(&s.db.pool)
+            .await?
+        {
+            out.push(json!({"id": r.get::<String, _>("id"), "name": r.get::<String, _>("name")}));
+        }
+    }
+    Ok(axum::Json(json!({"projects": out})))
+}
+
+async fn show(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(p): Path<String>,
+) -> ApiResult<axum::Json<Value>> {
+    let id = project(&s.db, &caller, &p, "machines:read").await?;
+    let r = sqlx::query("SELECT id, name, created_ms FROM projects WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&s.db.pool)
+        .await?;
+    Ok(axum::Json(json!({
+        "id": r.get::<String, _>("id"),
+        "name": r.get::<String, _>("name"),
+        "created_ms": r.get::<i64, _>("created_ms"),
+    })))
+}
+
+async fn members(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(p): Path<String>,
+) -> ApiResult<axum::Json<Value>> {
+    let id = project(&s.db, &caller, &p, "machines:read").await?;
+    let rows =
+        sqlx::query("SELECT principal, role FROM members WHERE project = $1 ORDER BY principal")
+            .bind(&id)
+            .fetch_all(&s.db.pool)
+            .await?;
+    let out: Vec<Value> = rows
+        .iter()
+        .map(|r| json!({"principal": r.get::<String, _>("principal"), "role": r.get::<String, _>("role")}))
+        .collect();
+    Ok(axum::Json(json!({"members": out})))
+}
+
+/// Setting a role is a state, not a creation: no key needed; the same
+/// request twice is the same.
+async fn set_member(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path((p, principal)): Path<(String, String)>,
+    axum::Json(body): axum::Json<Value>,
+) -> ApiResult<axum::Json<Value>> {
+    let project = project(&s.db, &caller, &p, "projects:admin").await?;
+    let role = Role::parse(field(&body, "role")?)
+        .ok_or_else(|| ApiError::invalid("role", "viewer, member or admin"))?;
+    let mut tx = s.db.begin().await?;
+    let who: String = sqlx::query("SELECT id FROM principals WHERE id = $1 OR name = $1")
+        .bind(&principal)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ApiError::not_found("principal"))?
+        .get(0);
+    sqlx::query("DELETE FROM members WHERE project = $1 AND principal = $2")
+        .bind(&project)
+        .bind(&who)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO members (project, principal, role) VALUES ($1, $2, $3)")
+        .bind(&project)
+        .bind(&who)
+        .bind(role.as_str())
+        .execute(&mut *tx)
+        .await?;
+    emit(
+        &mut tx,
+        Some(&project),
+        "project.member_set",
+        &who,
+        json!({"role": role}),
+        &caller.actor(),
+    )
+    .await?;
+    tx.commit().await?;
+    s.db.events.notify_waiters();
+    Ok(axum::Json(json!({"principal": who, "role": role})))
+}
+
+async fn remove_member(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path((p, principal)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let project = project(&s.db, &caller, &p, "projects:admin").await?;
+    let mut tx = s.db.begin().await?;
+    let n = sqlx::query(
+        "DELETE FROM members WHERE project = $1 AND principal IN (SELECT id FROM principals WHERE id = $2 OR name = $2)",
+    )
+    .bind(&project)
+    .bind(&principal)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(ApiError::not_found("member"));
+    }
+    emit(
+        &mut tx,
+        Some(&project),
+        "project.member_removed",
+        &principal,
+        json!({}),
+        &caller.actor(),
+    )
+    .await?;
+    tx.commit().await?;
+    s.db.events.notify_waiters();
+    Ok(StatusCode::NO_CONTENT)
+}

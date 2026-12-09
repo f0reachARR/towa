@@ -1,0 +1,528 @@
+//! Images, templates and operations.
+
+use axum::Router;
+use axum::extract::{OriginalUri, Path, State};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::routing::{get, post};
+use serde_json::{Value, json};
+use sqlx::Row;
+
+use super::{AppState, Begun, Reply, check_name, field, idempotent, opt_field, project};
+use crate::auth::Caller;
+use crate::db::{Tx, now_ms};
+use crate::error::{ApiError, ApiResult};
+use crate::events::emit;
+use crate::ids::new_id;
+
+const MIB: i64 = 1024 * 1024;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/v1/projects/{project}/images",
+            post(import).get(list_images),
+        )
+        .route("/v1/images/{id}", get(show_image).delete(delete_image))
+        .route(
+            "/v1/projects/{project}/templates",
+            post(create_template).get(list_templates),
+        )
+        .route(
+            "/v1/templates/{id}",
+            get(show_template).delete(delete_template),
+        )
+        .route("/v1/projects/{project}/operations", get(list_operations))
+        .route("/v1/operations/{id}", get(show_operation))
+}
+
+pub(crate) fn image_json(r: &sqlx::any::AnyRow) -> Value {
+    json!({
+        "id": r.get::<String, _>("id"),
+        "project": r.get::<String, _>("project"),
+        "name": r.get::<Option<String>, _>("name"),
+        "reference": r.get::<String, _>("reference"),
+        "state": r.get::<String, _>("state"),
+        "digest": r.get::<String, _>("digest"),
+        "size_bytes": r.get::<i64, _>("size_bytes"),
+        "user": r.get::<String, _>("user_name"),
+        "error": r.get::<Option<String>, _>("error").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+        "node": r.get::<String, _>("node"),
+        "created_ms": r.get::<i64, _>("created_ms"),
+    })
+}
+
+pub(crate) fn template_json(r: &sqlx::any::AnyRow) -> Value {
+    json!({
+        "id": r.get::<String, _>("id"),
+        "project": r.get::<String, _>("project"),
+        "name": r.get::<String, _>("name"),
+        "image": r.get::<String, _>("image"),
+        "runtime_class": r.get::<String, _>("runtime_class"),
+        "resources": {
+            "vcpus": r.get::<i64, _>("vcpus"),
+            "memory_bytes": r.get::<i64, _>("memory_bytes"),
+            "disk_bytes": r.get::<i64, _>("disk_bytes"),
+        },
+        "created_ms": r.get::<i64, _>("created_ms"),
+    })
+}
+
+pub(crate) fn operation_json(r: &sqlx::any::AnyRow) -> Value {
+    json!({
+        "id": r.get::<String, _>("id"),
+        "project": r.get::<String, _>("project"),
+        "kind": r.get::<String, _>("kind"),
+        "subject": r.get::<String, _>("subject"),
+        "args": serde_json::from_str::<Value>(&r.get::<String, _>("args")).unwrap_or(Value::Null),
+        "state": r.get::<String, _>("state"),
+        "error": r.get::<Option<String>, _>("error").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+        "created_ms": r.get::<i64, _>("created_ms"),
+        "finished_ms": r.get::<Option<i64>, _>("finished_ms"),
+    })
+}
+
+/// The registry host of an OCI reference, as Docker reads it: the first
+/// component if it looks like a host, else Docker Hub.
+pub fn registry_of(reference: &str) -> String {
+    let reference = reference.strip_prefix("docker://").unwrap_or(reference);
+    match reference.split_once('/') {
+        Some((first, _)) if first.contains('.') || first.contains(':') || first == "localhost" => {
+            first.to_ascii_lowercase()
+        }
+        _ => "docker.io".into(),
+    }
+}
+
+/// The node new things go to. Stage 1c has one node; placement is stage 4.
+pub(crate) async fn pick_node(tx: &mut Tx<'_>) -> ApiResult<(String, Value)> {
+    let r = sqlx::query(
+        "SELECT id, hello FROM nodes WHERE hello IS NOT NULL ORDER BY created_ms LIMIT 1",
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| ApiError::precondition("no node has reported yet"))?;
+    let hello = serde_json::from_str(&r.get::<String, _>("hello")).unwrap_or(Value::Null);
+    Ok((r.get("id"), hello))
+}
+
+pub(crate) async fn new_operation(
+    tx: &mut Tx<'_>,
+    project: &str,
+    kind: &str,
+    subject: &str,
+    args: &Value,
+) -> ApiResult<String> {
+    let id = new_id("op");
+    sqlx::query(
+        "INSERT INTO operations (id, project, kind, subject, args, state, error, created_ms, finished_ms) \
+         VALUES ($1, $2, $3, $4, $5, 'pending', NULL, $6, NULL)",
+    )
+    .bind(&id)
+    .bind(project)
+    .bind(kind)
+    .bind(subject)
+    .bind(args.to_string())
+    .bind(now_ms())
+    .execute(&mut **tx)
+    .await?;
+    Ok(id)
+}
+
+async fn import(
+    State(s): State<AppState>,
+    caller: Caller,
+    headers: HeaderMap,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    Path(p): Path<String>,
+    axum::Json(body): axum::Json<Value>,
+) -> ApiResult<Reply> {
+    let project = project(&s.db, &caller, &p, "images:write").await?;
+    let reference = field(&body, "reference")?.trim().to_owned();
+    if reference.is_empty() || reference.len() > 500 || reference.chars().any(char::is_whitespace) {
+        return Err(ApiError::invalid(
+            "reference",
+            "an OCI reference, such as docker.io/library/ubuntu:24.04",
+        ));
+    }
+    let name = opt_field(&body, "name")?.map(str::to_owned);
+    if let Some(n) = &name {
+        check_name("name", n)?;
+    }
+    let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
+        Begun::Replay(r) => return Ok(r),
+        Begun::Fresh(p) => p,
+    };
+    let tx = &mut p.tx;
+    let result: ApiResult<Reply> = async move {
+        // The node fetches from where the reference says: only from
+        // registries an operator allowed (docs/design/api.md).
+        let host = registry_of(&reference);
+        let allowed = sqlx::query("SELECT host FROM registries WHERE host = $1")
+            .bind(&host)
+            .fetch_optional(&mut **tx)
+            .await?
+            .is_some();
+        if !allowed {
+            return Err(ApiError::denied(format!("images may not come from {host}: the registry is not allowed"))
+                .with("registry", host));
+        }
+        let (node, _) = pick_node(tx).await?;
+        let id = new_id("img");
+        let op = new_operation(tx, &project, "import_image", &id, &json!({"reference": reference})).await?;
+        let r = sqlx::query(
+            "INSERT INTO images (id, project, name, reference, node, state, digest, size_bytes, user_name, error, \
+             import_op, delete_op, created_ms) VALUES ($1, $2, $3, $4, $5, 'importing', '', 0, '', NULL, $6, NULL, $7)",
+        )
+        .bind(&id)
+        .bind(&project)
+        .bind(name.as_deref())
+        .bind(&reference)
+        .bind(&node)
+        .bind(&op)
+        .bind(now_ms())
+        .execute(&mut **tx)
+        .await;
+        if let Err(e) = r {
+            if crate::db::is_unique_violation(&e) {
+                return Err(ApiError::conflict("ALREADY_EXISTS", "an image in this project has this name"));
+            }
+            return Err(e.into());
+        }
+        emit(tx, Some(&project), "image.importing", &id, json!({"reference": reference, "operation": op}), &caller.actor()).await?;
+        let image = sqlx::query("SELECT * FROM images WHERE id = $1").bind(&id).fetch_one(&mut **tx).await?;
+        let operation = sqlx::query("SELECT * FROM operations WHERE id = $1").bind(&op).fetch_one(&mut **tx).await?;
+        Ok(Reply(StatusCode::ACCEPTED, json!({"image": image_json(&image), "operation": operation_json(&operation)})))
+    }
+    .await;
+    p.finish(result).await
+}
+
+async fn list_images(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(p): Path<String>,
+) -> ApiResult<axum::Json<Value>> {
+    let project = project(&s.db, &caller, &p, "machines:read").await?;
+    let rows = sqlx::query("SELECT * FROM images WHERE project = $1 ORDER BY created_ms")
+        .bind(&project)
+        .fetch_all(&s.db.pool)
+        .await?;
+    Ok(axum::Json(
+        json!({"images": rows.iter().map(image_json).collect::<Vec<_>>()}),
+    ))
+}
+
+/// A row of a project-owned table by ID, if the caller may use it with
+/// `scope`; NOT_FOUND otherwise.
+pub(crate) async fn owned(
+    s: &AppState,
+    caller: &Caller,
+    table: &'static str,
+    id: &str,
+    scope: &str,
+) -> ApiResult<sqlx::any::AnyRow> {
+    let what = table.trim_end_matches('s');
+    let sql = match table {
+        "images" => "SELECT * FROM images WHERE id = $1",
+        "templates" => "SELECT * FROM templates WHERE id = $1",
+        "machines" => "SELECT * FROM machines WHERE id = $1",
+        "operations" => "SELECT * FROM operations WHERE id = $1",
+        _ => unreachable!("a project-owned table"),
+    };
+    let r = sqlx::query(sql)
+        .bind(id)
+        .fetch_optional(&s.db.pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found(what))?;
+    let project: String = r.get("project");
+    caller.require(&s.db, &project, scope).await.map_err(|e| {
+        if e.kind == "NOT_FOUND" {
+            ApiError::not_found(what)
+        } else {
+            e
+        }
+    })?;
+    Ok(r)
+}
+
+async fn show_image(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<axum::Json<Value>> {
+    let r = owned(&s, &caller, "images", &id, "machines:read").await?;
+    Ok(axum::Json(image_json(&r)))
+}
+
+async fn delete_image(
+    State(s): State<AppState>,
+    caller: Caller,
+    headers: HeaderMap,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    Path(id): Path<String>,
+) -> ApiResult<Reply> {
+    let r = owned(&s, &caller, "images", &id, "images:write").await?;
+    let project: String = r.get("project");
+    let mut p =
+        match idempotent(&s.db, &caller, &headers, &method, uri.path(), &Value::Null).await? {
+            Begun::Replay(r) => return Ok(r),
+            Begun::Fresh(p) => p,
+        };
+    let tx = &mut p.tx;
+    let result: ApiResult<Reply> = async move {
+        let state: String = sqlx::query("SELECT state FROM images WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&mut **tx)
+            .await?
+            .get(0);
+        if state == "deleting" {
+            return Err(ApiError::precondition("the image is being deleted"));
+        }
+        if state == "importing" {
+            return Err(ApiError::precondition("the image is still being imported"));
+        }
+        let used: i64 = sqlx::query(
+            "SELECT (SELECT COUNT(*) FROM templates WHERE image = $1) + \
+             (SELECT COUNT(*) FROM machines WHERE image = $1 AND forgotten = 0)",
+        )
+        .bind(&id)
+        .fetch_one(&mut **tx)
+        .await?
+        .get(0);
+        if used > 0 {
+            return Err(ApiError::precondition(
+                "templates or machines use this image",
+            ));
+        }
+        let op = new_operation(tx, &project, "delete_image", &id, &json!({})).await?;
+        sqlx::query("UPDATE images SET state = 'deleting', delete_op = $1 WHERE id = $2")
+            .bind(&op)
+            .bind(&id)
+            .execute(&mut **tx)
+            .await?;
+        emit(
+            tx,
+            Some(&project),
+            "image.deleting",
+            &id,
+            json!({"operation": op}),
+            &caller.actor(),
+        )
+        .await?;
+        let operation = sqlx::query("SELECT * FROM operations WHERE id = $1")
+            .bind(&op)
+            .fetch_one(&mut **tx)
+            .await?;
+        Ok(Reply(
+            StatusCode::ACCEPTED,
+            json!({"operation": operation_json(&operation)}),
+        ))
+    }
+    .await;
+    p.finish(result).await
+}
+
+/// Resources from JSON, checked against what nodes take.
+pub(crate) fn resources(v: Option<&Value>, field: &str) -> ApiResult<(i64, i64, i64)> {
+    let v = v.ok_or_else(|| ApiError::invalid(field, format!("{field} is required")))?;
+    let get = |k: &str| {
+        v.get(k).and_then(Value::as_i64).ok_or_else(|| {
+            ApiError::invalid(&format!("{field}.{k}"), format!("{field}.{k} is required"))
+        })
+    };
+    let (vcpus, memory, disk) = (get("vcpus")?, get("memory_bytes")?, get("disk_bytes")?);
+    if !(1..=64).contains(&vcpus) {
+        return Err(ApiError::invalid(&format!("{field}.vcpus"), "1 to 64"));
+    }
+    if memory < 128 * MIB || memory % MIB != 0 {
+        return Err(ApiError::invalid(
+            &format!("{field}.memory_bytes"),
+            "at least 128 MiB, in whole MiB",
+        ));
+    }
+    if disk <= 0 || disk % MIB != 0 {
+        return Err(ApiError::invalid(
+            &format!("{field}.disk_bytes"),
+            "positive, in whole MiB",
+        ));
+    }
+    Ok((vcpus, memory, disk))
+}
+
+pub(crate) fn node_has_class(hello: &Value, class: &str) -> bool {
+    hello["runtime_classes"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|c| c["name"] == class))
+}
+
+async fn create_template(
+    State(s): State<AppState>,
+    caller: Caller,
+    headers: HeaderMap,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    Path(p): Path<String>,
+    axum::Json(body): axum::Json<Value>,
+) -> ApiResult<Reply> {
+    let project = project(&s.db, &caller, &p, "images:write").await?;
+    let name = field(&body, "name")?.to_owned();
+    check_name("name", &name)?;
+    let image_ref = field(&body, "image")?.to_owned();
+    let class = field(&body, "runtime_class")?.to_owned();
+    let (vcpus, memory, disk) = resources(body.get("resources"), "resources")?;
+    let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
+        Begun::Replay(r) => return Ok(r),
+        Begun::Fresh(p) => p,
+    };
+    let tx = &mut p.tx;
+    let result: ApiResult<Reply> = async move {
+        let image = sqlx::query("SELECT id, node, state, size_bytes FROM images WHERE project = $1 AND (id = $2 OR name = $2)")
+            .bind(&project)
+            .bind(&image_ref)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or_else(|| ApiError::invalid("image", "no such image in this project"))?;
+        if image.get::<String, _>("state") == "deleting" {
+            return Err(ApiError::invalid("image", "the image is being deleted"));
+        }
+        let node: String = image.get("node");
+        let hello: Option<String> = sqlx::query("SELECT hello FROM nodes WHERE id = $1")
+            .bind(&node)
+            .fetch_one(&mut **tx)
+            .await?
+            .get(0);
+        let hello: Value = hello.and_then(|h| serde_json::from_str(&h).ok()).unwrap_or(Value::Null);
+        if !node_has_class(&hello, &class) {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "UNSUPPORTED", format!("no runtime class {class} on the image's node"))
+                .with("field", "runtime_class"));
+        }
+        let id = new_id("tpl");
+        let image_id: String = image.get("id");
+        let r = sqlx::query(
+            "INSERT INTO templates (id, project, name, image, runtime_class, vcpus, memory_bytes, disk_bytes, created_ms) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(&id)
+        .bind(&project)
+        .bind(&name)
+        .bind(&image_id)
+        .bind(&class)
+        .bind(vcpus)
+        .bind(memory)
+        .bind(disk)
+        .bind(now_ms())
+        .execute(&mut **tx)
+        .await;
+        if let Err(e) = r {
+            if crate::db::is_unique_violation(&e) {
+                return Err(ApiError::conflict("ALREADY_EXISTS", "a template in this project has this name"));
+            }
+            return Err(e.into());
+        }
+        emit(tx, Some(&project), "template.created", &id, json!({"name": name}), &caller.actor()).await?;
+        let t = sqlx::query("SELECT * FROM templates WHERE id = $1").bind(&id).fetch_one(&mut **tx).await?;
+        Ok(Reply(StatusCode::CREATED, template_json(&t)))
+    }
+    .await;
+    p.finish(result).await
+}
+
+async fn list_templates(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(p): Path<String>,
+) -> ApiResult<axum::Json<Value>> {
+    let project = project(&s.db, &caller, &p, "machines:read").await?;
+    let rows = sqlx::query("SELECT * FROM templates WHERE project = $1 ORDER BY created_ms")
+        .bind(&project)
+        .fetch_all(&s.db.pool)
+        .await?;
+    Ok(axum::Json(
+        json!({"templates": rows.iter().map(template_json).collect::<Vec<_>>()}),
+    ))
+}
+
+async fn show_template(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<axum::Json<Value>> {
+    let r = owned(&s, &caller, "templates", &id, "machines:read").await?;
+    Ok(axum::Json(template_json(&r)))
+}
+
+/// Machines copied what they needed at creation: a template can go while
+/// they live.
+async fn delete_template(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let r = owned(&s, &caller, "templates", &id, "images:write").await?;
+    let project: String = r.get("project");
+    let mut tx = s.db.begin().await?;
+    sqlx::query("DELETE FROM templates WHERE id = $1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    emit(
+        &mut tx,
+        Some(&project),
+        "template.deleted",
+        &id,
+        json!({}),
+        &caller.actor(),
+    )
+    .await?;
+    tx.commit().await?;
+    s.db.events.notify_waiters();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_operations(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(p): Path<String>,
+) -> ApiResult<axum::Json<Value>> {
+    let project = project(&s.db, &caller, &p, "machines:read").await?;
+    let rows = sqlx::query("SELECT * FROM operations WHERE project = $1 ORDER BY created_ms")
+        .bind(&project)
+        .fetch_all(&s.db.pool)
+        .await?;
+    Ok(axum::Json(
+        json!({"operations": rows.iter().map(operation_json).collect::<Vec<_>>()}),
+    ))
+}
+
+async fn show_operation(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<axum::Json<Value>> {
+    let r = owned(&s, &caller, "operations", &id, "machines:read").await?;
+    Ok(axum::Json(operation_json(&r)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::registry_of;
+
+    #[test]
+    fn registries_are_read_as_docker_does() {
+        assert_eq!(registry_of("ubuntu:24.04"), "docker.io");
+        assert_eq!(registry_of("library/ubuntu"), "docker.io");
+        assert_eq!(registry_of("docker.io/library/ubuntu"), "docker.io");
+        assert_eq!(registry_of("ghcr.io/o/r:1"), "ghcr.io");
+        assert_eq!(
+            registry_of("127.0.0.1:5077/towa/caps:test"),
+            "127.0.0.1:5077"
+        );
+        assert_eq!(registry_of("localhost/x"), "localhost");
+        assert_eq!(
+            registry_of("Registry.Example/x@sha256:00"),
+            "registry.example"
+        );
+    }
+}

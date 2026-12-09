@@ -28,9 +28,7 @@ struct Role {
 }
 
 fn usage() -> ! {
-    eprintln!(
-        "usage: towa-guest-agent [--sandbox-init --unix PATH | --vsock PORT | --unix PATH]"
-    );
+    eprintln!("usage: towa-guest-agent [--sandbox-init --unix PATH | --vsock PORT | --unix PATH]");
     std::process::exit(2);
 }
 

@@ -1,6 +1,8 @@
 //! towa-api: the control plane (docs/design/api.md).
 
+pub mod api;
 pub mod auth;
+pub mod control;
 pub mod db;
 pub mod error;
 pub mod events;

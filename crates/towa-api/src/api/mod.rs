@@ -1,0 +1,274 @@
+//! The HTTP API (docs/design/api.md). Handlers write only the database;
+//! the control loop alone talks to nodes.
+
+mod events;
+mod images;
+mod machines;
+mod nodes;
+mod principals;
+mod projects;
+
+use axum::Router;
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde_json::Value;
+use sqlx::Row;
+
+use crate::auth::{Caller, authenticate};
+use crate::db::{Db, Tx, now_ms};
+use crate::error::{ApiError, ApiResult};
+use crate::ids::sha256_hex;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Db,
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .merge(principals::routes())
+        .merge(projects::routes())
+        .merge(nodes::routes())
+        .merge(images::routes())
+        .merge(machines::routes())
+        .merge(events::routes())
+        .fallback(|| async { ApiError::not_found("route") })
+        .with_state(state)
+}
+
+impl FromRequestParts<AppState> for Caller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let header = parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| ApiError::unauthenticated("no Authorization header"))?;
+        let token = header
+            .strip_prefix("Bearer ")
+            .ok_or_else(|| ApiError::unauthenticated("the Authorization header is not Bearer"))?;
+        authenticate(&state.db, token.trim()).await
+    }
+}
+
+/// JSON with a status.
+pub struct Reply(pub StatusCode, pub Value);
+
+impl IntoResponse for Reply {
+    fn into_response(self) -> Response {
+        (self.0, axum::Json(self.1)).into_response()
+    }
+}
+
+/// How long an idempotency key is remembered.
+const IDEMPOTENCY_TTL_MS: i64 = 24 * 3600 * 1000;
+
+/// The start of a request run once per `Idempotency-Key` of the caller's
+/// authority: either the first answer again, or a transaction to do the
+/// work in. The key's record and what the work writes commit together
+/// (`Pending::finish`). The same key with another request (method, path,
+/// body) is refused.
+pub enum Begun {
+    Replay(Reply),
+    Fresh(Pending),
+}
+
+pub struct Pending {
+    pub tx: Tx<'static>,
+    db: Db,
+    authority: String,
+    key: String,
+    hash: String,
+}
+
+pub async fn idempotent(
+    db: &Db,
+    caller: &Caller,
+    headers: &HeaderMap,
+    method: &Method,
+    path: &str,
+    body: &Value,
+) -> ApiResult<Begun> {
+    let key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|k| !k.is_empty() && k.len() <= 200)
+        .ok_or_else(|| {
+            ApiError::invalid(
+                "Idempotency-Key",
+                "this request needs an Idempotency-Key header (1 to 200 characters)",
+            )
+        })?;
+    let hash = sha256_hex(format!("{method} {path}\n{body}").as_bytes());
+    let mut tx = db.begin().await?;
+    if let Some(r) = stored(&mut tx, &caller.authority, key).await? {
+        return replay(r, &hash).map(Begun::Replay);
+    }
+    Ok(Begun::Fresh(Pending {
+        tx,
+        db: db.clone(),
+        authority: caller.authority.clone(),
+        key: key.to_owned(),
+        hash,
+    }))
+}
+
+impl Pending {
+    /// Records the answer with the work and commits; or, if the work failed,
+    /// answers as a concurrent request with the same key did (it may have
+    /// made the resource this one failed on).
+    pub async fn finish(self, result: ApiResult<Reply>) -> ApiResult<Reply> {
+        let Pending {
+            mut tx,
+            db,
+            authority,
+            key,
+            hash,
+        } = self;
+        match result {
+            Ok(Reply(status, value)) => {
+                let saved = sqlx::query(
+                    "INSERT INTO idempotency (authority, key, request_hash, status, response, created_ms) \
+                     VALUES ($1, $2, $3, $4, $5, $6)",
+                )
+                .bind(&authority)
+                .bind(&key)
+                .bind(&hash)
+                .bind(status.as_u16() as i64)
+                .bind(value.to_string())
+                .bind(now_ms())
+                .execute(&mut *tx)
+                .await;
+                match saved {
+                    Ok(_) => {
+                        tx.commit().await?;
+                        db.events.notify_waiters();
+                        Ok(Reply(status, value))
+                    }
+                    // The same key, concurrently: the other one won.
+                    Err(e) if crate::db::is_unique_violation(&e) => {
+                        drop(tx);
+                        again(&db, &authority, &key, &hash).await
+                    }
+                    Err(e) => Err(e.into()),
+                }
+            }
+            Err(e) => {
+                drop(tx);
+                match again(&db, &authority, &key, &hash).await {
+                    Ok(r) => Ok(r),
+                    Err(_) => Err(e),
+                }
+            }
+        }
+    }
+}
+
+struct Stored {
+    hash: String,
+    status: i64,
+    response: String,
+}
+
+async fn stored(tx: &mut Tx<'static>, authority: &str, key: &str) -> ApiResult<Option<Stored>> {
+    let Some(r) = sqlx::query(
+        "SELECT request_hash, status, response, created_ms FROM idempotency WHERE authority = $1 AND key = $2",
+    )
+    .bind(authority)
+    .bind(key)
+    .fetch_optional(&mut **tx)
+    .await?
+    else {
+        return Ok(None);
+    };
+    if r.get::<i64, _>("created_ms") < now_ms() - IDEMPOTENCY_TTL_MS {
+        sqlx::query("DELETE FROM idempotency WHERE authority = $1 AND key = $2")
+            .bind(authority)
+            .bind(key)
+            .execute(&mut **tx)
+            .await?;
+        return Ok(None);
+    }
+    Ok(Some(Stored {
+        hash: r.get("request_hash"),
+        status: r.get("status"),
+        response: r.get("response"),
+    }))
+}
+
+fn replay(s: Stored, hash: &str) -> ApiResult<Reply> {
+    if s.hash != hash {
+        return Err(ApiError::conflict(
+            "IDEMPOTENCY_MISMATCH",
+            "this Idempotency-Key was used for a different request",
+        ));
+    }
+    let status = StatusCode::from_u16(s.status as u16).unwrap_or(StatusCode::OK);
+    Ok(Reply(
+        status,
+        serde_json::from_str(&s.response).unwrap_or(Value::Null),
+    ))
+}
+
+async fn again(db: &Db, authority: &str, key: &str, hash: &str) -> ApiResult<Reply> {
+    let mut tx = db.begin().await?;
+    let s = stored(&mut tx, authority, key).await?;
+    tx.commit().await?;
+    match s {
+        Some(s) => replay(s, hash),
+        None => Err(ApiError::internal("the idempotency record vanished")),
+    }
+}
+
+/// A project by ID or name; NOT_FOUND unless the caller may use it with
+/// `scope`.
+pub async fn project(db: &Db, caller: &Caller, project: &str, scope: &str) -> ApiResult<String> {
+    let id: Option<String> = sqlx::query("SELECT id FROM projects WHERE id = $1 OR name = $1")
+        .bind(project)
+        .fetch_optional(&db.pool)
+        .await?
+        .map(|r| r.get(0));
+    let Some(id) = id else {
+        // As for a project the caller may not see.
+        caller.require_scope(scope)?;
+        return Err(ApiError::not_found("project"));
+    };
+    caller.require(db, &id, scope).await?;
+    Ok(id)
+}
+
+/// Reads a JSON body field as a string.
+pub fn field<'a>(body: &'a Value, name: &str) -> ApiResult<&'a str> {
+    body.get(name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::invalid(name, format!("{name} is required")))
+}
+
+pub fn opt_field<'a>(body: &'a Value, name: &str) -> ApiResult<Option<&'a str>> {
+    match body.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(ApiError::invalid(name, format!("{name} must be a string"))),
+    }
+}
+
+/// A name for a resource: what people type; the ID is what code keeps.
+pub fn check_name(field: &str, name: &str) -> ApiResult<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 63
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !name.starts_with('-')
+        // Not to be taken for an ID.
+        && !name.contains('_');
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError::invalid(
+            field,
+            "a name is 1 to 63 of a-z, 0-9 and -, not starting with -",
+        ))
+    }
+}

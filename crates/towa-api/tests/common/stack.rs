@@ -1,0 +1,337 @@
+//! towa-api and a towa-node (the real one, on the fake runtime) in one
+//! process, each restartable without losing what it keeps on disk.
+#![allow(dead_code)]
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use towa_api::api::{AppState, router};
+use towa_api::control;
+use towa_api::db::Db;
+use towa_node::node::{Config as NodeConfig, Node};
+
+use towa_node::runtime::fake::{FakeImages, FakeRuntime};
+use towa_node::server::NodeService;
+use towa_node::store::Store;
+
+pub const CLASS: &str = "fake";
+pub const MIB: i64 = 1024 * 1024;
+
+pub struct TestNode {
+    pub dir: tempfile::TempDir,
+    pub runtime: Arc<FakeRuntime>,
+    pub images: Arc<FakeImages>,
+    pub addr: SocketAddr,
+    rt: Option<tokio::runtime::Runtime>,
+}
+
+impl TestNode {
+    pub async fn start() -> TestNode {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        let mut n = TestNode {
+            dir: tempfile::tempdir().unwrap(),
+            runtime: Arc::new(FakeRuntime::new(CLASS)),
+            images: Arc::new(FakeImages::new()),
+            addr,
+            rt: None,
+        };
+        n.up().await;
+        n
+    }
+
+    /// Starts towa-node again on the same address, store and machines, on
+    /// a runtime of its own: `down` drops it whole, connections included, as
+    /// a process that dies.
+    pub async fn up(&mut self) {
+        let cfg = NodeConfig {
+            resync: Duration::from_millis(50),
+            max_backoff: Duration::from_millis(200),
+            ..NodeConfig::default()
+        };
+        let (runtime, images, dir, addr) = (
+            self.runtime.clone(),
+            self.images.clone(),
+            self.dir.path().to_owned(),
+            self.addr,
+        );
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let store = Store::open(&dir.join("node.db")).unwrap();
+            let runtime: Arc<dyn towa_node::runtime::Runtime> = runtime;
+            let node = Node::start(store, vec![runtime], images, cfg)
+                .await
+                .unwrap();
+            let svc = NodeService::new(node.clone()).into_server();
+            let mut listener = None;
+            for _ in 0..50 {
+                match tokio::net::TcpListener::bind(addr).await {
+                    Ok(l) => {
+                        listener = Some(l);
+                        break;
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+            let listener = listener.expect("the node's address is free again");
+            let _ = ready_tx.send(());
+            let _ = tonic::transport::Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await;
+            drop(node);
+        });
+        ready_rx.await.unwrap();
+        self.rt = Some(rt);
+    }
+
+    /// towa-node goes away; its machines stay (they are not its children).
+    pub async fn down(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+        // The store's file is closed once the dropped tasks are gone.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    pub fn endpoint(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+pub struct TestApi {
+    pub db: Db,
+    pub url: String,
+    addr: SocketAddr,
+    rt: Option<tokio::runtime::Runtime>,
+    pub http: reqwest::Client,
+    pub token: String,
+}
+
+impl TestApi {
+    /// towa-api on `db`, with the first operator's token.
+    pub async fn start(db: Db) -> TestApi {
+        let (_, token) = towa_api::auth::bootstrap(&db, "admin").await.unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        let mut a = TestApi {
+            db,
+            url: format!("http://{addr}"),
+            addr,
+            rt: None,
+            http: reqwest::Client::new(),
+            token: token.token,
+        };
+        a.up().await;
+        a
+    }
+
+    /// towa-api on a runtime of its own: `down` drops the server, its
+    /// connections and the control loop, as a process that dies.
+    pub async fn up(&mut self) {
+        let (db, addr) = (self.db.clone(), self.addr);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let _control = control::spawn(
+                db.clone(),
+                control::Config {
+                    resync: Duration::from_millis(200),
+                    connect_timeout: Duration::from_secs(1),
+                    max_backoff: Duration::from_millis(500),
+                },
+            );
+            let mut listener = None;
+            for _ in 0..50 {
+                match tokio::net::TcpListener::bind(addr).await {
+                    Ok(l) => {
+                        listener = Some(l);
+                        break;
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+            let listener = listener.unwrap();
+            let _ = ready_tx.send(());
+            let _ = axum::serve(listener, router(AppState { db })).await;
+        });
+        ready_rx.await.unwrap();
+        self.rt = Some(rt);
+    }
+
+    pub async fn down(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    pub async fn call(
+        &self,
+        token: &str,
+        method: reqwest::Method,
+        path: &str,
+        key: Option<&str>,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let mut r = self
+            .http
+            .request(method, format!("{}{path}", self.url))
+            .bearer_auth(token);
+        if let Some(k) = key {
+            r = r.header("Idempotency-Key", k);
+        }
+        if let Some(b) = body {
+            r = r.json(&b);
+        }
+        let resp = r.send().await.unwrap();
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    pub async fn get(&self, path: &str) -> Value {
+        let (s, v) = self
+            .call(&self.token, reqwest::Method::GET, path, None, None)
+            .await;
+        assert_eq!(s, 200, "GET {path}: {v}");
+        v
+    }
+
+    pub async fn post(&self, path: &str, key: &str, body: Value) -> Value {
+        let (s, v) = self
+            .call(
+                &self.token,
+                reqwest::Method::POST,
+                path,
+                Some(key),
+                Some(body),
+            )
+            .await;
+        assert!((200..300).contains(&s), "POST {path}: {s} {v}");
+        v
+    }
+
+    pub async fn patch(&self, path: &str, body: Value) -> Value {
+        let (s, v) = self
+            .call(&self.token, reqwest::Method::PATCH, path, None, Some(body))
+            .await;
+        assert!((200..300).contains(&s), "PATCH {path}: {s} {v}");
+        v
+    }
+
+    /// Polls `path` until `f` holds.
+    pub async fn wait(&self, what: &str, path: &str, f: impl Fn(&Value) -> bool) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let (_, v) = self
+                .call(&self.token, reqwest::Method::GET, path, None, None)
+                .await;
+            if f(&v) {
+                return v;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}: {v}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A node, a registry, a project, a ready image and a template: what
+    /// machines need.
+    pub async fn setup(&self, node: &TestNode) -> Setup {
+        let n = self
+            .post(
+                "/v1/nodes",
+                "node-1",
+                json!({"name": "n1", "endpoint": node.endpoint()}),
+            )
+            .await;
+        let node_id = n["id"].as_str().unwrap().to_owned();
+        self.wait("the node's hello", &format!("/v1/nodes/{node_id}"), |v| {
+            !v["hello"].is_null()
+        })
+        .await;
+        let (s, _) = self
+            .call(
+                &self.token,
+                reqwest::Method::PUT,
+                "/v1/registries/registry.example",
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(s, 204);
+        let p = self
+            .post("/v1/projects", "project-1", json!({"name": "p"}))
+            .await;
+        let project = p["id"].as_str().unwrap().to_owned();
+        let i = self
+            .post(
+                &format!("/v1/projects/{project}/images"),
+                "image-1",
+                json!({"name": "base", "reference": "registry.example/base:1"}),
+            )
+            .await;
+        let image = i["image"]["id"].as_str().unwrap().to_owned();
+        self.wait("the image", &format!("/v1/images/{image}"), |v| {
+            v["state"] == "ready"
+        })
+        .await;
+        let t = self
+            .post(
+                &format!("/v1/projects/{project}/templates"),
+                "template-1",
+                json!({"name": "small", "image": "base", "runtime_class": CLASS,
+                   "resources": {"vcpus": 1, "memory_bytes": 256 * MIB, "disk_bytes": 1024 * MIB}}),
+            )
+            .await;
+        Setup {
+            node: node_id,
+            project,
+            image,
+            template: t["id"].as_str().unwrap().to_owned(),
+        }
+    }
+}
+
+pub struct Setup {
+    pub node: String,
+    pub project: String,
+    pub image: String,
+    pub template: String,
+}
+
+pub fn observed(m: &Value, phase: &str, generation: i64) -> bool {
+    m["observed"]["phase"] == phase && m["observed"]["generation"] == generation
+}
+
+impl Drop for TestNode {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+impl Drop for TestApi {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}

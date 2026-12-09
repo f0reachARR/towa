@@ -1,0 +1,683 @@
+//! The control loop: one task per node brings the node to what the database
+//! wants (docs/design/api.md, "制御ループ"; ADR 3).
+//!
+//! Nothing is kept in memory between steps but the node's last report: each
+//! step reads the database and acts on the difference. Only this module
+//! calls nodes; API handlers write the database and wake the loop.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use sqlx::Row;
+use tonic::transport::{Channel, Endpoint};
+use towa_node_proto::v1::node_client::NodeClient;
+use towa_node_proto::v1::{
+    DeleteImage, DesiredState, EgressMode, ErrorDetail, ErrorKind, ForgetMachineRequest,
+    GetStateRequest, HelloRequest, Image, ImageState, ImportImage, MachineSpec, MachineStatus,
+    NetworkSpec, NodeState, OciSource, Operation, OperationSpec, OperationState, Phase,
+    PutMachineRequest, Resources, StartOperationRequest, WatchRequest, event, import_image,
+    operation_spec,
+};
+
+use crate::db::{Db, now_ms};
+use crate::events::{Actor, emit};
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Steps are taken again this often without any change.
+    pub resync: Duration,
+    pub connect_timeout: Duration,
+    pub max_backoff: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            resync: Duration::from_secs(10),
+            connect_timeout: Duration::from_secs(5),
+            max_backoff: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Starts a loop for every node, now and as nodes are added. Ends with the
+/// returned handle's abort.
+pub fn spawn(db: Db, cfg: Config) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        // Aborting this task aborts the node loops too.
+        let mut loops = Loops(HashMap::new());
+        let loops = &mut loops.0;
+        loop {
+            match sqlx::query("SELECT id FROM nodes")
+                .fetch_all(&db.pool)
+                .await
+            {
+                Ok(rows) => {
+                    for r in rows {
+                        let id: String = r.get(0);
+                        let alive = loops.get(&id).is_some_and(|h| !h.is_finished());
+                        if !alive {
+                            let (db, cfg, node) = (db.clone(), cfg.clone(), id.clone());
+                            loops.insert(id, tokio::spawn(node_loop(db, cfg, node)));
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "listing nodes"),
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+}
+
+struct Loops(HashMap<String, tokio::task::JoinHandle<()>>);
+
+impl Drop for Loops {
+    fn drop(&mut self) {
+        for h in self.0.values() {
+            h.abort();
+        }
+    }
+}
+
+async fn node_loop(db: Db, cfg: Config, node: String) {
+    let mut backoff = Duration::from_millis(500);
+    loop {
+        let started = tokio::time::Instant::now();
+        if let Err(e) = session(&db, &cfg, &node).await {
+            tracing::warn!(node, error = %e, "node session ended");
+        }
+        if started.elapsed() > Duration::from_secs(30) {
+            backoff = Duration::from_millis(500);
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(cfg.max_backoff);
+    }
+}
+
+/// What the node last reported.
+#[derive(Default)]
+struct View {
+    revision: u64,
+    machines: HashMap<String, MachineStatus>,
+    images: HashMap<String, Image>,
+    operations: HashMap<String, Operation>,
+}
+
+impl View {
+    fn from_state(s: NodeState) -> View {
+        View {
+            revision: s.revision,
+            machines: s.machines.into_iter().map(|m| (m.id.clone(), m)).collect(),
+            images: s.images.into_iter().map(|i| (i.id.clone(), i)).collect(),
+            operations: s
+                .operations
+                .into_iter()
+                .map(|o| (o.id.clone(), o))
+                .collect(),
+        }
+    }
+
+    fn apply(&mut self, e: towa_node_proto::v1::Event) {
+        self.revision = self.revision.max(e.revision);
+        match e.object {
+            Some(event::Object::Machine(m)) => {
+                self.machines.insert(m.id.clone(), m);
+            }
+            Some(event::Object::MachineRemoved(id)) => {
+                self.machines.remove(&id);
+            }
+            Some(event::Object::Image(i)) => {
+                self.images.insert(i.id.clone(), i);
+            }
+            Some(event::Object::ImageRemoved(id)) => {
+                self.images.remove(&id);
+            }
+            Some(event::Object::Operation(o)) => {
+                self.operations.insert(o.id.clone(), o);
+            }
+            Some(event::Object::Node(_)) | None => {}
+        }
+    }
+}
+
+async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
+    let row = sqlx::query("SELECT endpoint, node_id FROM nodes WHERE id = $1")
+        .bind(node)
+        .fetch_optional(&db.pool)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the node was removed"))?;
+    let (endpoint, recorded): (String, Option<String>) = (row.get(0), row.get(1));
+    let channel = Endpoint::from_shared(endpoint)?
+        .connect_timeout(cfg.connect_timeout)
+        .timeout(Duration::from_secs(30))
+        // A node that vanished without closing the connection (power, network)
+        // is noticed, and the session starts again.
+        .http2_keep_alive_interval(Duration::from_secs(10))
+        .keep_alive_timeout(Duration::from_secs(5))
+        .keep_alive_while_idle(true)
+        .connect()
+        .await?;
+    let mut client = NodeClient::new(channel.clone());
+    let hello = client
+        .hello(HelloRequest {
+            capabilities: vec![],
+        })
+        .await?
+        .into_inner();
+
+    // The node behind the address must be the one recorded: a mistyped
+    // address must not make every machine anew on another node.
+    match &recorded {
+        Some(id) if *id != hello.node_id => {
+            let mut tx = db.begin().await?;
+            emit(
+                &mut tx,
+                None,
+                "node.mismatch",
+                node,
+                json!({"expected": id, "answered": hello.node_id}),
+                &Actor::default(),
+            )
+            .await?;
+            tx.commit().await?;
+            db.events.notify_waiters();
+            // Not again at once.
+            tokio::time::sleep(cfg.max_backoff).await;
+            anyhow::bail!("node {node} answered as {}, not {id}", hello.node_id);
+        }
+        _ => {}
+    }
+    let hello_json = json!({
+        "node_id": hello.node_id,
+        "version": hello.node_version,
+        "capabilities": hello.capabilities,
+        "runtime_classes": hello.runtime_classes.iter()
+            .map(|c| json!({"name": c.name, "capabilities": c.capabilities}))
+            .collect::<Vec<_>>(),
+        "capacity": hello.capacity.map(|c| json!({
+            "vcpus": c.vcpus, "memory_bytes": c.memory_bytes, "disk_bytes": c.disk_bytes, "machines": c.machines,
+        })),
+    });
+    let mut tx = db.begin().await?;
+    sqlx::query("UPDATE nodes SET node_id = $1, hello = $2 WHERE id = $3 AND (node_id IS NULL OR node_id = $1)")
+        .bind(&hello.node_id)
+        .bind(hello_json.to_string())
+        .bind(node)
+        .execute(&mut *tx)
+        .await?;
+    if recorded.is_none() {
+        emit(
+            &mut tx,
+            None,
+            "node.registered",
+            node,
+            json!({"node_id": hello.node_id}),
+            &Actor::default(),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    db.events.notify_waiters();
+
+    let state = client.get_state(GetStateRequest {}).await?.into_inner();
+    let mut view = View::from_state(state);
+    report_unknown(db, node, &view).await?;
+    step(db, node, &mut client, &view).await?;
+
+    let mut stream = client
+        .watch(WatchRequest {
+            from_revision: view.revision,
+        })
+        .await?
+        .into_inner();
+    let mut tick = tokio::time::interval(cfg.resync);
+    tick.tick().await;
+    loop {
+        let woken = db.events.notified();
+        tokio::select! {
+            m = stream.message() => {
+                match m? {
+                    Some(e) => view.apply(e),
+                    None => anyhow::bail!("the node ended the watch"),
+                }
+                // Take everything already there before acting.
+                while let Some(Some(e)) = futures_util::FutureExt::now_or_never(stream.message()).transpose()? {
+                    view.apply(e);
+                }
+            }
+            _ = tick.tick() => {}
+            _ = woken => {}
+        }
+        step(db, node, &mut client, &view).await?;
+    }
+}
+
+/// Machines the node has and the database does not: told, never removed
+/// (adopt, do not kill to match).
+async fn report_unknown(db: &Db, node: &str, view: &View) -> anyhow::Result<()> {
+    let known: HashSet<String> = sqlx::query("SELECT id FROM machines WHERE node = $1")
+        .bind(node)
+        .fetch_all(&db.pool)
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let unknown: Vec<&String> = view
+        .machines
+        .keys()
+        .filter(|id| !known.contains(*id))
+        .collect();
+    if !unknown.is_empty() {
+        let mut tx = db.begin().await?;
+        for id in unknown {
+            emit(
+                &mut tx,
+                None,
+                "node.unknown_machine",
+                id,
+                json!({"node": node}),
+                &Actor::default(),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        db.events.notify_waiters();
+    }
+    Ok(())
+}
+
+fn phase_name(p: Phase) -> &'static str {
+    match p {
+        Phase::Absent => "absent",
+        Phase::Running => "running",
+        Phase::Stopped => "stopped",
+        Phase::Suspended => "suspended",
+        Phase::Deleted => "deleted",
+        Phase::Unspecified => "unknown",
+    }
+}
+
+fn error_json(e: &ErrorDetail) -> Value {
+    json!({
+        "kind": e.kind().as_str_name().trim_start_matches("ERROR_KIND_"),
+        "message": e.message,
+        "metadata": e.metadata,
+    })
+}
+
+/// Errors that sending the same declaration again will not fix.
+fn permanent(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::InvalidSpec
+            | ErrorKind::AlreadyExists
+            | ErrorKind::Unsupported
+            | ErrorKind::ImageNotFound
+            | ErrorKind::StaleGeneration
+    )
+}
+
+/// One step: everything the database wants of this node, against `view`.
+async fn step(
+    db: &Db,
+    node: &str,
+    client: &mut NodeClient<Channel>,
+    view: &View,
+) -> anyhow::Result<()> {
+    machines(db, node, client, view).await?;
+    images(db, node, client, view).await
+}
+
+async fn machines(
+    db: &Db,
+    node: &str,
+    client: &mut NodeClient<Channel>,
+    view: &View,
+) -> anyhow::Result<()> {
+    let rows = sqlx::query("SELECT * FROM machines WHERE node = $1 AND forgotten = 0")
+        .bind(node)
+        .fetch_all(&db.pool)
+        .await?;
+    for m in rows {
+        let id: String = m.get("id");
+        let project: String = m.get("project");
+        let generation: i64 = m.get("generation");
+        let desired: String = m.get("desired");
+        let status = view.machines.get(&id);
+
+        // The report, kept as a cache.
+        if let Some(st) = status {
+            let phase = phase_name(st.phase());
+            let observed = st.observed_generation as i64;
+            let error = st.error.as_ref().map(|e| error_json(e).to_string());
+            let changed = m.get::<String, _>("phase") != phase
+                || m.get::<i64, _>("observed_generation") != observed
+                || (m.get::<i64, _>("rejected_generation") != generation
+                    && m.get::<Option<String>, _>("error") != error);
+            if changed {
+                let mut tx = db.begin().await?;
+                // Unless a newer declaration was rejected: that error stays.
+                sqlx::query(
+                    "UPDATE machines SET phase = $1, observed_generation = $2, \
+                     error = CASE WHEN rejected_generation = generation THEN error ELSE $3 END, updated_ms = $4 WHERE id = $5",
+                )
+                .bind(phase)
+                .bind(observed)
+                .bind(error.as_deref())
+                .bind(now_ms())
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+                emit(
+                    &mut tx,
+                    Some(&project),
+                    "machine.observed",
+                    &id,
+                    json!({"phase": phase, "observed_generation": observed,
+                           "error": st.error.as_ref().map(error_json)}),
+                    &Actor::default(),
+                )
+                .await?;
+                tx.commit().await?;
+                db.events.notify_waiters();
+            }
+        }
+
+        // Deleted on the node: forget it there, then here.
+        if desired == "deleted" && status.is_some_and(|s| s.phase() == Phase::Deleted) {
+            client
+                .forget_machine(ForgetMachineRequest { id: id.clone() })
+                .await?;
+            let mut tx = db.begin().await?;
+            sqlx::query("UPDATE machines SET forgotten = 1, name = NULL, phase = 'deleted', updated_ms = $1 WHERE id = $2")
+                .bind(now_ms())
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            emit(
+                &mut tx,
+                Some(&project),
+                "machine.deleted",
+                &id,
+                json!({}),
+                &Actor::default(),
+            )
+            .await?;
+            tx.commit().await?;
+            db.events.notify_waiters();
+            continue;
+        }
+
+        // The declaration, unless the node has it or refused this one.
+        let accepted = status.map_or(0, |s| s.generation as i64);
+        if accepted >= generation || m.get::<i64, _>("rejected_generation") == generation {
+            continue;
+        }
+        let spec = MachineSpec {
+            id: id.clone(),
+            generation: generation as u64,
+            desired: match desired.as_str() {
+                "running" => DesiredState::Running,
+                "stopped" => DesiredState::Stopped,
+                _ => DesiredState::Deleted,
+            } as i32,
+            runtime_class: m.get("runtime_class"),
+            image_id: m.get("image"),
+            resources: Some(Resources {
+                vcpus: m.get::<i64, _>("vcpus") as u32,
+                memory_bytes: m.get::<i64, _>("memory_bytes") as u64,
+                disk_bytes: m.get::<i64, _>("disk_bytes") as u64,
+            }),
+            network: Some(NetworkSpec {
+                mode: EgressMode::None as i32,
+            }),
+        };
+        if let Err(status) = client
+            .put_machine(PutMachineRequest { spec: Some(spec) })
+            .await
+        {
+            let Some(e) = ErrorDetail::from_status(&status) else {
+                return Err(status.into());
+            };
+            let mut tx = db.begin().await?;
+            if permanent(e.kind()) {
+                sqlx::query("UPDATE machines SET rejected_generation = $1, error = $2, updated_ms = $3 WHERE id = $4")
+                    .bind(generation)
+                    .bind(error_json(&e).to_string())
+                    .bind(now_ms())
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
+                emit(
+                    &mut tx,
+                    Some(&project),
+                    "machine.rejected",
+                    &id,
+                    json!({"generation": generation, "error": error_json(&e)}),
+                    &Actor::default(),
+                )
+                .await?;
+            } else {
+                // Tried again at the next step; told once per kind of error.
+                let error = error_json(&e).to_string();
+                if m.get::<Option<String>, _>("error").as_deref() != Some(error.as_str()) {
+                    sqlx::query("UPDATE machines SET error = $1, updated_ms = $2 WHERE id = $3")
+                        .bind(&error)
+                        .bind(now_ms())
+                        .bind(&id)
+                        .execute(&mut *tx)
+                        .await?;
+                    emit(
+                        &mut tx,
+                        Some(&project),
+                        "machine.declaration_failed",
+                        &id,
+                        json!({"error": error_json(&e)}),
+                        &Actor::default(),
+                    )
+                    .await?;
+                }
+            }
+            tx.commit().await?;
+            db.events.notify_waiters();
+        }
+    }
+    Ok(())
+}
+
+async fn images(
+    db: &Db,
+    node: &str,
+    client: &mut NodeClient<Channel>,
+    view: &View,
+) -> anyhow::Result<()> {
+    let rows =
+        sqlx::query("SELECT * FROM images WHERE node = $1 AND state IN ('importing', 'deleting')")
+            .bind(node)
+            .fetch_all(&db.pool)
+            .await?;
+    for r in rows {
+        let id: String = r.get("id");
+        let project: String = r.get("project");
+        let state: String = r.get("state");
+        if state == "importing" {
+            let op_id: String = r.get("import_op");
+            if let Some(img) = view
+                .images
+                .get(&id)
+                .filter(|i| i.state() == ImageState::Ready)
+            {
+                image_ready(db, &project, &id, &op_id, img).await?;
+                continue;
+            }
+            let op = match view.operations.get(&op_id) {
+                Some(op) => op.clone(),
+                None => {
+                    let reference: String = r.get("reference");
+                    let spec = OperationSpec {
+                        kind: Some(operation_spec::Kind::ImportImage(ImportImage {
+                            image_id: id.clone(),
+                            source: Some(import_image::Source::Oci(OciSource {
+                                reference,
+                                platform: String::new(),
+                            })),
+                        })),
+                    };
+                    // The same ID again does not import twice.
+                    match client
+                        .start_operation(StartOperationRequest {
+                            id: op_id.clone(),
+                            spec: Some(spec),
+                        })
+                        .await
+                    {
+                        Ok(op) => op.into_inner(),
+                        Err(status) => match ErrorDetail::from_status(&status) {
+                            Some(e) if permanent(e.kind()) => {
+                                image_failed(db, &project, &id, &op_id, &e).await?;
+                                continue;
+                            }
+                            _ => return Err(status.into()),
+                        },
+                    }
+                }
+            };
+            match op.state() {
+                OperationState::Failed => {
+                    let e = op
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| ErrorDetail::new(ErrorKind::Unspecified, "failed"));
+                    image_failed(db, &project, &id, &op_id, &e).await?;
+                }
+                OperationState::Succeeded => {
+                    if let Some(towa_node_proto::v1::operation::Result::Image(img)) = &op.result {
+                        image_ready(db, &project, &id, &op_id, img).await?;
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            let op_id: Option<String> = r.get("delete_op");
+            let op_id = op_id.unwrap_or_default();
+            if !view.images.contains_key(&id) {
+                let mut tx = db.begin().await?;
+                sqlx::query("UPDATE images SET state = 'deleted', name = NULL WHERE id = $1")
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
+                finish_op(&mut tx, &op_id, None).await?;
+                emit(
+                    &mut tx,
+                    Some(&project),
+                    "image.deleted",
+                    &id,
+                    json!({"operation": op_id}),
+                    &Actor::default(),
+                )
+                .await?;
+                tx.commit().await?;
+                db.events.notify_waiters();
+                continue;
+            }
+            if !view.operations.contains_key(&op_id) {
+                let spec = OperationSpec {
+                    kind: Some(operation_spec::Kind::DeleteImage(DeleteImage {
+                        image_id: id.clone(),
+                    })),
+                };
+                client
+                    .start_operation(StartOperationRequest {
+                        id: op_id,
+                        spec: Some(spec),
+                    })
+                    .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn finish_op(
+    tx: &mut crate::db::Tx<'_>,
+    op: &str,
+    error: Option<&ErrorDetail>,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE operations SET state = $1, error = $2, finished_ms = $3 WHERE id = $4 AND finished_ms IS NULL")
+        .bind(if error.is_some() { "failed" } else { "succeeded" })
+        .bind(error.map(|e| error_json(e).to_string()))
+        .bind(now_ms())
+        .bind(op)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn image_ready(
+    db: &Db,
+    project: &str,
+    id: &str,
+    op: &str,
+    img: &Image,
+) -> anyhow::Result<()> {
+    let mut tx = db.begin().await?;
+    let n = sqlx::query(
+        "UPDATE images SET state = 'ready', digest = $1, size_bytes = $2, user_name = $3 WHERE id = $4 AND state = 'importing'",
+    )
+    .bind(&img.digest)
+    .bind(img.size_bytes as i64)
+    .bind(&img.user)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if n > 0 {
+        finish_op(&mut tx, op, None).await?;
+        emit(
+            &mut tx,
+            Some(project),
+            "image.ready",
+            id,
+            json!({"digest": img.digest, "operation": op}),
+            &Actor::default(),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    db.events.notify_waiters();
+    Ok(())
+}
+
+async fn image_failed(
+    db: &Db,
+    project: &str,
+    id: &str,
+    op: &str,
+    e: &ErrorDetail,
+) -> anyhow::Result<()> {
+    let mut tx = db.begin().await?;
+    let n = sqlx::query(
+        "UPDATE images SET state = 'failed', error = $1 WHERE id = $2 AND state = 'importing'",
+    )
+    .bind(error_json(e).to_string())
+    .bind(id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if n > 0 {
+        finish_op(&mut tx, op, Some(e)).await?;
+        emit(
+            &mut tx,
+            Some(project),
+            "image.failed",
+            id,
+            json!({"error": error_json(e), "operation": op}),
+            &Actor::default(),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    db.events.notify_waiters();
+    Ok(())
+}

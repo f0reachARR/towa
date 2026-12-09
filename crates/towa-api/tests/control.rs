@@ -1,0 +1,532 @@
+//! towa-api with a towa-node: the desired state reaches the node and the
+//! node's report comes back, across restarts of either side, on SQLite and
+//! PostgreSQL alike.
+
+mod common;
+
+use common::stack::*;
+use reqwest::Method;
+use serde_json::{Value, json};
+
+#[tokio::test]
+async fn a_machine_converges_across_restarts_of_either_side() {
+    for (name, db, _d) in common::dbs().await {
+        let mut node = TestNode::start().await;
+        let mut api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        let machines = format!("/v1/projects/{}/machines", s.project);
+
+        // Created once per idempotency key.
+        let body = json!({"name": "m1", "template": "small"});
+        let m = api.post(&machines, "create-m1", body.clone()).await;
+        let id = m["id"].as_str().unwrap().to_owned();
+        let again = api.post(&machines, "create-m1", body).await;
+        assert_eq!(
+            again["id"],
+            id.as_str(),
+            "{name}: a repeat made another machine"
+        );
+        let (st, v) = api
+            .call(
+                &api.token,
+                Method::POST,
+                &machines,
+                Some("create-m1"),
+                Some(json!({"name": "m2", "template": "small"})),
+            )
+            .await;
+        assert_eq!(
+            (st, v["error"]["kind"].as_str()),
+            (409, Some("IDEMPOTENCY_MISMATCH")),
+            "{name}"
+        );
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::POST,
+                &machines,
+                None,
+                Some(json!({"template": "small"})),
+            )
+            .await;
+        assert_eq!(st, 400, "{name}: no Idempotency-Key");
+
+        let path = format!("/v1/machines/{id}");
+        api.wait("running", &path, |m| observed(m, "running", 1))
+            .await;
+        assert_eq!(node.runtime.starts(), 1);
+
+        // Stopped, then towa-api restarts: nothing changes on the node.
+        api.patch(&path, json!({"desired_state": "stopped"})).await;
+        api.wait("stopped", &path, |m| observed(m, "stopped", 2))
+            .await;
+        api.patch(&path, json!({"desired_state": "running"})).await;
+        api.wait("running", &path, |m| observed(m, "running", 3))
+            .await;
+        api.down().await;
+        api.up().await;
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        api.wait("still running", &path, |m| observed(m, "running", 3))
+            .await;
+        assert_eq!(
+            node.runtime.starts(),
+            2,
+            "{name}: a towa-api restart restarted the machine"
+        );
+
+        // towa-node restarts: adopted, not started again.
+        node.down().await;
+        node.up().await;
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        api.wait("adopted", &path, |m| observed(m, "running", 3))
+            .await;
+        assert_eq!(
+            node.runtime.starts(),
+            2,
+            "{name}: a towa-node restart restarted the machine"
+        );
+
+        // A change while the node is away is accepted, and done when it is back.
+        node.down().await;
+        api.patch(&path, json!({"desired_state": "stopped"})).await;
+        node.up().await;
+        api.wait("stopped after the node came back", &path, |m| {
+            observed(m, "stopped", 4)
+        })
+        .await;
+
+        // Only desired_state changes; a conditional change checks the generation.
+        let (st, v) = api
+            .call(
+                &api.token,
+                Method::PATCH,
+                &path,
+                None,
+                Some(json!({"name": "x"})),
+            )
+            .await;
+        assert_eq!(
+            (st, v["error"]["field"].as_str()),
+            (400, Some("name")),
+            "{name}"
+        );
+        let r = api
+            .http
+            .patch(format!("{}{path}", api.url))
+            .bearer_auth(&api.token)
+            .header("If-Match", "3")
+            .json(&json!({"desired_state": "running"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 412, "{name}");
+
+        // An image in use cannot go.
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::DELETE,
+                &format!("/v1/images/{}", s.image),
+                Some("del-img"),
+                None,
+            )
+            .await;
+        assert_eq!(st, 409, "{name}");
+
+        // Deleted: gone from the node, forgotten here, the name free again.
+        let (st, _) = api
+            .call(&api.token, Method::DELETE, &path, None, None)
+            .await;
+        assert_eq!(st, 202);
+        api.wait("forgotten", &path, |m| m["forgotten"] == true)
+            .await;
+        assert_eq!(
+            node.runtime.observed(&id),
+            towa_node::runtime::Observed::Absent,
+            "{name}"
+        );
+        let list = api.get(&machines).await;
+        assert_eq!(list["machines"].as_array().unwrap().len(), 0, "{name}");
+        api.post(
+            &machines,
+            "create-m1-again",
+            json!({"name": "m1", "template": "small"}),
+        )
+        .await;
+
+        // The events tell the story, with who asked.
+        let ev = api.get("/v1/events?limit=1000").await;
+        let kinds: Vec<&str> = ev["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap())
+            .collect();
+        for k in [
+            "node.registered",
+            "image.ready",
+            "machine.created",
+            "machine.observed",
+            "machine.desired",
+            "machine.deleted",
+        ] {
+            assert!(kinds.contains(&k), "{name}: no {k} in {kinds:?}");
+        }
+        let created = ev["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "machine.created")
+            .unwrap();
+        assert!(
+            created["token"].as_str().unwrap().starts_with("tok_"),
+            "{name}: {created}"
+        );
+        api.down().await;
+        node.down().await;
+    }
+}
+
+#[tokio::test]
+async fn an_import_interrupted_by_a_restart_is_done_once() {
+    for (name, db, _d) in common::dbs().await {
+        let node = TestNode::start().await;
+        let mut api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        let held = node.images.hold().await;
+        let i = api
+            .post(
+                &format!("/v1/projects/{}/images", s.project),
+                "image-2",
+                json!({"reference": "registry.example/other:1"}),
+            )
+            .await;
+        let image = i["image"]["id"].as_str().unwrap().to_owned();
+        let op = i["operation"]["id"].as_str().unwrap().to_owned();
+        // The node has started the import when towa-api goes away.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        api.down().await;
+        api.up().await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        drop(held);
+        api.wait("ready", &format!("/v1/images/{image}"), |v| {
+            v["state"] == "ready"
+        })
+        .await;
+        let o = api
+            .wait("the operation", &format!("/v1/operations/{op}"), |v| {
+                v["state"] == "succeeded"
+            })
+            .await;
+        assert!(o["finished_ms"].is_i64(), "{name}");
+        // One image on the node for it, one operation.
+        assert!(node.images.has(&image));
+        let ops = api
+            .get(&format!("/v1/projects/{}/operations", s.project))
+            .await;
+        let imports = ops["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["subject"] == image.as_str())
+            .count();
+        assert_eq!(imports, 1, "{name}");
+
+        // Images only from allowed registries; failures are reported.
+        let (st, v) = api
+            .call(
+                &api.token,
+                Method::POST,
+                &format!("/v1/projects/{}/images", s.project),
+                Some("image-3"),
+                Some(json!({"reference": "evil.example/x:1"})),
+            )
+            .await;
+        assert_eq!(
+            (st, v["error"]["kind"].as_str()),
+            (403, Some("PERMISSION_DENIED")),
+            "{name}"
+        );
+        let i = api
+            .post(
+                &format!("/v1/projects/{}/images", s.project),
+                "image-4",
+                json!({"reference": "registry.example/missing:1"}),
+            )
+            .await;
+        let failed = i["image"]["id"].as_str().unwrap().to_owned();
+        let v = api
+            .wait("failed", &format!("/v1/images/{failed}"), |v| {
+                v["state"] == "failed"
+            })
+            .await;
+        assert_eq!(v["error"]["kind"], "SOURCE_UNAVAILABLE", "{name}");
+
+        // Deleting an unused image.
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::DELETE,
+                &format!("/v1/images/{image}"),
+                Some("del-2"),
+                None,
+            )
+            .await;
+        assert_eq!(st, 202, "{name}");
+        api.wait("deleted", &format!("/v1/images/{image}"), |v| {
+            v["state"] == "deleted"
+        })
+        .await;
+        assert!(!node.images.has(&image), "{name}");
+        api.down().await;
+    }
+}
+
+#[tokio::test]
+async fn the_same_key_at_once_makes_one_machine() {
+    for (name, db, _d) in common::dbs().await {
+        let node = TestNode::start().await;
+        let mut api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        let machines = format!("/v1/projects/{}/machines", s.project);
+        let body = json!({"name": "twin", "template": "small"});
+        let (a, b) = tokio::join!(
+            api.call(
+                &api.token,
+                Method::POST,
+                &machines,
+                Some("same"),
+                Some(body.clone())
+            ),
+            api.call(
+                &api.token,
+                Method::POST,
+                &machines,
+                Some("same"),
+                Some(body.clone())
+            ),
+        );
+        assert_eq!((a.0, b.0), (201, 201), "{name}: {a:?} {b:?}");
+        assert_eq!(a.1["id"], b.1["id"], "{name}");
+        let list = api.get(&machines).await;
+        assert_eq!(list["machines"].as_array().unwrap().len(), 1, "{name}");
+        api.down().await;
+    }
+}
+
+#[tokio::test]
+async fn a_node_that_answers_as_another_gets_nothing() {
+    for (name, db, _d) in common::dbs().await {
+        let mut node = TestNode::start().await;
+        let mut api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        // Another towa-node (another store, another id) at the same address.
+        node.down().await;
+        let other = tempfile::tempdir().unwrap();
+        let old = std::mem::replace(&mut node.dir, other);
+        node.up().await;
+        let m = api
+            .post(
+                &format!("/v1/projects/{}/machines", s.project),
+                "m",
+                json!({"template": "small"}),
+            )
+            .await;
+        let id = m["id"].as_str().unwrap().to_owned();
+        api.wait("the mismatch", "/v1/events?limit=1000", |v| {
+            v["events"]
+                .as_array()
+                .is_some_and(|e| e.iter().any(|e| e["kind"] == "node.mismatch"))
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            node.runtime.starts(),
+            0,
+            "{name}: a machine was made on the wrong node"
+        );
+        // The right node back: the machine is made there.
+        node.down().await;
+        node.dir = old;
+        node.up().await;
+        api.wait("running", &format!("/v1/machines/{id}"), |m| {
+            observed(m, "running", 1)
+        })
+        .await;
+        api.down().await;
+    }
+}
+
+/// towa-api forgot a machine on the node and died before writing it down.
+#[tokio::test]
+async fn a_forget_cut_short_finishes_without_making_the_machine_again() {
+    use towa_node_proto::v1::node_client::NodeClient;
+    use towa_node_proto::v1::{DesiredState, ForgetMachineRequest, MachineSpec, PutMachineRequest};
+    for (name, db, _d) in common::dbs().await {
+        let node = TestNode::start().await;
+        let mut api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        let m = api
+            .post(
+                &format!("/v1/projects/{}/machines", s.project),
+                "m",
+                json!({"template": "small"}),
+            )
+            .await;
+        let id = m["id"].as_str().unwrap().to_owned();
+        let path = format!("/v1/machines/{id}");
+        api.wait("running", &path, |m| observed(m, "running", 1))
+            .await;
+        api.down().await;
+        // What the loop would have done before dying: delete and forget.
+        let mut c = NodeClient::connect(node.endpoint()).await.unwrap();
+        c.put_machine(PutMachineRequest {
+            spec: Some(MachineSpec {
+                id: id.clone(),
+                generation: 2,
+                desired: DesiredState::Deleted as i32,
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+        for _ in 0..100 {
+            if c.forget_machine(ForgetMachineRequest { id: id.clone() })
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        sqlx::query("UPDATE machines SET desired = 'deleted', generation = 2 WHERE id = $1")
+            .bind(&id)
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        api.up().await;
+        api.wait("forgotten", &path, |m| m["forgotten"] == true)
+            .await;
+        assert_eq!(
+            node.runtime.starts(),
+            1,
+            "{name}: the machine was made again"
+        );
+        api.down().await;
+    }
+}
+
+#[tokio::test]
+async fn roles_and_scopes_bound_what_a_token_does() {
+    for (name, db, _d) in common::dbs().await {
+        let node = TestNode::start().await;
+        let mut api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        let p = api
+            .post("/v1/principals", "unused", json!({"name": "alice"}))
+            .await;
+        let alice = p["principal"]["id"].as_str().unwrap().to_owned();
+        let alice_token = p["token"]["token"].as_str().unwrap().to_owned();
+        let machines = format!("/v1/projects/{}/machines", s.project);
+        // Not a member: the project is not there for her.
+        let (st, _) = api
+            .call(&alice_token, Method::GET, &machines, None, None)
+            .await;
+        assert_eq!(st, 404, "{name}");
+        // A viewer reads, does not create.
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::PUT,
+                &format!("/v1/projects/{}/members/{alice}", s.project),
+                None,
+                Some(json!({"role": "viewer"})),
+            )
+            .await;
+        assert_eq!(st, 200);
+        let (st, _) = api
+            .call(&alice_token, Method::GET, &machines, None, None)
+            .await;
+        assert_eq!(st, 200, "{name}");
+        let (st, _) = api
+            .call(
+                &alice_token,
+                Method::POST,
+                &machines,
+                Some("a1"),
+                Some(json!({"template": "small"})),
+            )
+            .await;
+        assert_eq!(st, 404, "{name}: a viewer created a machine");
+        // A member creates; her narrowed token without machines:write does not.
+        api.call(
+            &api.token,
+            Method::PUT,
+            &format!("/v1/projects/{}/members/{alice}", s.project),
+            None,
+            Some(json!({"role": "member"})),
+        )
+        .await;
+        let (st, _) = api
+            .call(
+                &alice_token,
+                Method::POST,
+                &machines,
+                Some("a2"),
+                Some(json!({"template": "small"})),
+            )
+            .await;
+        assert_eq!(st, 201, "{name}");
+        let (st, t) = api
+            .call(
+                &alice_token,
+                Method::POST,
+                "/v1/tokens",
+                None,
+                Some(json!({"scopes": ["machines:read"]})),
+            )
+            .await;
+        assert_eq!(st, 201);
+        let read_only = t["token"].as_str().unwrap().to_owned();
+        let (st, v) = api
+            .call(
+                &read_only,
+                Method::POST,
+                &machines,
+                Some("a3"),
+                Some(json!({"template": "small"})),
+            )
+            .await;
+        assert_eq!(
+            (st, v["error"]["kind"].as_str()),
+            (403, Some("PERMISSION_DENIED")),
+            "{name}"
+        );
+        // Operators only: nodes, registries, principals.
+        let (st, _) = api
+            .call(&alice_token, Method::GET, "/v1/nodes", None, None)
+            .await;
+        assert_eq!(st, 403, "{name}");
+        // Her events: her project's only, never the operator's.
+        let ev = api
+            .call(
+                &alice_token,
+                Method::GET,
+                "/v1/events?limit=1000",
+                None,
+                None,
+            )
+            .await
+            .1;
+        assert!(
+            ev["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["project"] == s.project.as_str()),
+            "{name}"
+        );
+        let _ = Value::Null;
+        api.down().await;
+    }
+}

@@ -1,0 +1,169 @@
+//! Events: a list by cursor, and the same as a stream (SSE).
+
+use std::collections::BTreeSet;
+use std::convert::Infallible;
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::{Query, State};
+use axum::http::HeaderMap;
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::routing::get;
+use futures_util::Stream;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::AppState;
+use crate::auth::{Caller, still_valid};
+use crate::db::Db;
+use crate::error::{ApiError, ApiResult};
+use crate::events::{Event, from_row};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/events", get(list))
+        .route("/v1/events/stream", get(stream))
+}
+
+#[derive(Deserialize)]
+struct Params {
+    after: Option<i64>,
+    project: Option<String>,
+    limit: Option<i64>,
+}
+
+/// What of the event log the caller may read: the events of its projects,
+/// and for an operator also those of no project (principals, nodes).
+struct Filter {
+    projects: BTreeSet<String>,
+    global: bool,
+}
+
+async fn filter(db: &Db, caller: &Caller, only: Option<&str>) -> ApiResult<Filter> {
+    caller.require_scope("machines:read")?;
+    let mut projects: BTreeSet<String> = caller.visible_projects(db).await?.into_iter().collect();
+    let mut global = caller.operator && caller.has_scope("operator");
+    if let Some(p) = only {
+        let id = super::project(db, caller, p, "machines:read").await?;
+        projects = [id].into();
+        global = false;
+    }
+    Ok(Filter { projects, global })
+}
+
+impl Filter {
+    fn allows(&self, e: &Event) -> bool {
+        match &e.project {
+            Some(p) => self.projects.contains(p),
+            None => self.global,
+        }
+    }
+}
+
+/// Up to `limit` readable events after `after`.
+async fn page(db: &Db, f: &Filter, after: i64, limit: usize) -> ApiResult<(Vec<Event>, i64)> {
+    let mut out = vec![];
+    let mut cursor = after;
+    // Unreadable events are skipped; read on until enough or the end.
+    loop {
+        let rows = sqlx::query("SELECT * FROM events WHERE seq > $1 ORDER BY seq LIMIT 500")
+            .bind(cursor)
+            .fetch_all(&db.pool)
+            .await?;
+        let end = rows.len() < 500;
+        for r in &rows {
+            let e = from_row(r);
+            cursor = e.seq;
+            if f.allows(&e) {
+                out.push(e);
+                if out.len() >= limit {
+                    return Ok((out, cursor));
+                }
+            }
+        }
+        if end {
+            return Ok((out, cursor));
+        }
+    }
+}
+
+async fn list(
+    State(s): State<AppState>,
+    caller: Caller,
+    Query(q): Query<Params>,
+) -> ApiResult<axum::Json<Value>> {
+    let f = filter(&s.db, &caller, q.project.as_deref()).await?;
+    let limit = q.limit.unwrap_or(100).clamp(1, 1000) as usize;
+    let (events, cursor) = page(&s.db, &f, q.after.unwrap_or(0), limit).await?;
+    Ok(axum::Json(json!({"events": events, "cursor": cursor})))
+}
+
+/// The events after `Last-Event-ID` (or `after`), then each new one as it
+/// is written. Ends when the token stops being valid.
+async fn stream(
+    State(s): State<AppState>,
+    caller: Caller,
+    headers: HeaderMap,
+    Query(q): Query<Params>,
+) -> ApiResult<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>> {
+    let last = match headers.get("last-event-id") {
+        Some(v) => Some(
+            v.to_str()
+                .ok()
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .ok_or_else(|| ApiError::invalid("Last-Event-ID", "an event number"))?,
+        ),
+        None => None,
+    };
+    let start = last.or(q.after).unwrap_or(0);
+    let only = q.project.clone();
+    let mut f = filter(&s.db, &caller, only.as_deref()).await?;
+    let db = s.db.clone();
+    let stream = async_stream(move |tx| async move {
+        let mut cursor = start;
+        let mut checked = tokio::time::Instant::now();
+        loop {
+            // Registered before reading, so a commit in between is not lost.
+            let woken = db.events.notified();
+            let Ok((events, next)) = page(&db, &f, cursor, 500).await else {
+                return;
+            };
+            cursor = next;
+            for e in events {
+                let ev = SseEvent::default()
+                    .id(e.seq.to_string())
+                    .event(e.kind.clone())
+                    .data(serde_json::to_string(&e).expect("JSON"));
+                if tx.send(ev).await.is_err() {
+                    return;
+                }
+            }
+            if checked.elapsed() > Duration::from_secs(10) {
+                checked = tokio::time::Instant::now();
+                if !still_valid(&db, &caller).await {
+                    return;
+                }
+                // Membership may have changed.
+                match filter(&db, &caller, only.as_deref()).await {
+                    Ok(nf) => f = nf,
+                    Err(_) => return,
+                }
+            }
+            // Another towa-api process writes without waking this one: read
+            // again every second as well.
+            let _ = tokio::time::timeout(Duration::from_secs(1), woken).await;
+        }
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+/// A stream fed by a task through a channel.
+fn async_stream<F, Fut>(f: F) -> impl Stream<Item = Result<SseEvent, Infallible>>
+where
+    F: FnOnce(tokio::sync::mpsc::Sender<SseEvent>) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    tokio::spawn(f(tx));
+    futures_util::StreamExt::map(tokio_stream::wrappers::ReceiverStream::new(rx), Ok)
+}
