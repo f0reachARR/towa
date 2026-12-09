@@ -13,6 +13,7 @@ workspace = true
 prost = "0.14.6"
 tonic = "0.14.9"
 tonic-prost = "0.14.9"
+tonic-types = "0.14.9"
 
 [build-dependencies]
 tonic-prost-build = "0.14.9"

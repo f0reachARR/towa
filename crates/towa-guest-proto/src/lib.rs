@@ -1,12 +1,19 @@
 //! The towa guest protocol: towa-node and towa-guest-agent.
 //!
 //! The schema lives in `proto/towa/guest/v1`; see `docs/design/protocols.md`.
-//! Errors carry a [`v1::ErrorDetail`] encoded in the gRPC status details.
+//! Errors follow the gRPC richer error model: the status details hold a
+//! `google.rpc.Status` with one `google.rpc.ErrorInfo`, whose `domain` is
+//! [`v1::ERROR_DOMAIN`] and whose `reason` is the [`v1::ErrorKind`] name
+//! without its prefix (for example `STALE_GENERATION`).
 
 pub mod v1 {
     tonic::include_proto!("towa.guest.v1");
 
-    use prost::Message;
+    use tonic_types::{ErrorDetails, StatusExt};
+
+    /// The `google.rpc.ErrorInfo` domain of towa guest protocol errors.
+    pub const ERROR_DOMAIN: &str = "guest.towa";
+    const PREFIX: &str = "ERROR_KIND_";
 
     impl ErrorKind {
         /// The gRPC code that goes with this kind.
@@ -30,11 +37,18 @@ pub mod v1 {
             }
         }
 
-        /// The detail carried by a status, if it has one.
+        /// The towa error a status carries, if it has one.
         pub fn from_status(status: &tonic::Status) -> Option<Self> {
-            ErrorDetail::decode(status.details())
-                .ok()
-                .filter(|d| d.kind != 0)
+            let info = status.get_details_error_info()?;
+            if info.domain != ERROR_DOMAIN {
+                return None;
+            }
+            let kind = ErrorKind::from_str_name(&format!("{PREFIX}{}", info.reason))?;
+            Some(ErrorDetail {
+                kind: kind as i32,
+                message: status.message().to_owned(),
+                metadata: info.metadata,
+            })
         }
     }
 
@@ -42,7 +56,9 @@ pub mod v1 {
         fn from(detail: ErrorDetail) -> Self {
             let code = detail.kind().code();
             let message = detail.message.clone();
-            tonic::Status::with_details(code, message, detail.encode_to_vec().into())
+            let reason = detail.kind().as_str_name().trim_start_matches(PREFIX);
+            let details = ErrorDetails::with_error_info(reason, ERROR_DOMAIN, detail.metadata);
+            tonic::Status::with_error_details(code, message, details)
         }
     }
 }

@@ -155,7 +155,8 @@ message ShutdownRequest {}
 
 message ShutdownResponse {}
 
-// 誤りは gRPC の状態の符号に加え、details にこれを一つ入れる。
+// 呼び出しの誤りは、ノードのプロトコルと同じく google.rpc.ErrorInfo で表す（domain は "guest.towa"）。
+// この型は、towa-node の中で誤りを扱うための形。
 message ErrorDetail {
   ErrorKind kind = 1;
   string message = 2;

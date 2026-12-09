@@ -5,7 +5,9 @@
 // - 版はパッケージ名で表す。v1 の中では互換を壊さない（buf breaking）。壊すときは v2 を並べる。
 // - フィールドは消さず、番号を再利用しない。消すときは reserved にする。
 // - Firecracker、gVisor、dm-thin、jailer、netns、ノードの上のアドレスの言葉を出さない。
-// - 誤りは gRPC の状態の符号に加え、details に towa.node.v1.ErrorDetail を一つ入れる。
+// - 呼び出しの誤りは gRPC の richer error model に従う。状態の details の google.rpc.Status に
+//   google.rpc.ErrorInfo を一つ入れ、domain は "node.towa"、reason は ErrorKind の名前から
+//   ERROR_KIND_ を除いたもの（例："STALE_GENERATION"）。ErrorDetail は報告（MachineStatus.error など）に使う。
 syntax = "proto3";
 
 package towa.node.v1;

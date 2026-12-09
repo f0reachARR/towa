@@ -44,8 +44,13 @@ service Node {
 - `PutMachine` は、同じ `id` と `generation` で何度送っても同じ結果になる。古い `generation` の宣言は、種類つきの誤り（`STALE_GENERATION`）で断る。
 - `runtime_class` と `image_id` は作るときに決まり、変えた宣言は `INVALID_SPEC` で断る。`resources` と `network` は停止しているあいだだけ変えられる。
 - 宣言を受け付けたことと、寄せ終えたことは別である。`PutMachine` はすぐに返り、寄せ終えたかは `MachineStatus` の `observed_generation` で分かる。
+- `PutMachine` がその場で断るのは、宣言とノードの記録だけで決まる誤りである：`STALE_GENERATION`、`ALREADY_EXISTS`、`INVALID_SPEC`、`UNSUPPORTED`、`IMAGE_NOT_FOUND`（記録にない Image、`DELETING` の Image）。取り込み中の Image を指す宣言は受け付け、取り込みが終わるまで寄せを待つ。ノードの実体に依る誤り（`NO_CAPACITY`、`GUEST_UNREACHABLE`、`NODE_UNHEALTHY` など）は、受け付けてから `MachineStatus.error` で報告する。
+- 寄せの状態は次の三つで読む。
+  - 寄せている：`observed_generation` が `generation` より小さい。途中で失敗していれば `error` を持ち、間隔を空けてやり直す。
+  - 寄せ終えた：`observed_generation` が `generation` と等しく、`error` がない。
+  - 諦めた：`observed_generation` が `generation` と等しく、`error` がある。宣言が変わるまでやり直さない。towa-node が諦めるのは、宣言を変えない限り直らない誤り（寄せてから分かった `INVALID_SPEC` など）のときだけである。
 - towa-node は宣言を自分の永続的な状態に書いてから返す。towa-node を再起動しても、宣言を失わない。
-- 消したマシンは、`id` と世代だけを tombstone として残す。消したあとに古い宣言が届いても、マシンを作り直さない。tombstone は、towa-api が `ForgetMachine` を呼んだときに捨てる。時間で捨てると、長く切れていた towa-api が古い宣言を送り直したときにマシンが作り直されるためである。
+- 消したマシンは、`id` と世代だけを tombstone として残す。消したあとに古い宣言が届いても、マシンを作り直さない。tombstone は、towa-api が `ForgetMachine` を呼んだときに捨てる。時間で捨てると、長く切れていた towa-api が古い宣言を送り直したときにマシンが作り直されるためである。捨てたあとに古い宣言が届いたときも同じことが起きるので、そのマシンへの送り途中の宣言がもうないと分かってから `ForgetMachine` を呼ぶのは towa-api の責任とする。
 - マシン、Image、操作、ノードの状態の変化は、ノードの中で一つの連番（`revision`）を持つ。towa-api は接続のたびに `GetState` で全体とその時点の `revision` を取り、`Watch` でその後の変化を受ける。マシンと操作で流れを分けると、二つの流れのあいだの前後が分からなくなるので、一つにした。`revision` が古すぎれば `REVISION_EXPIRED` で断り、towa-api は `GetState` からやり直す。
 
 ### 状態でない行為は操作にする
@@ -74,6 +79,9 @@ exec の流れの最初のメッセージは、新しく始める `start` か、
 ### 誤りの種類
 
 誤りは、gRPC の状態の符号に加えて、towa の誤りの種類を持つ。
+種類は gRPC の慣例（richer error model）に従い、状態の details に入れた `google.rpc.Status` の `google.rpc.ErrorInfo` で表す。
+`domain` は `node.towa`（ゲストは `guest.towa`）、`reason` は下の表の名前である。
+独自のメッセージを details にそのまま入れると、tonic 以外のクライアントがそれを `google.rpc.Status` として読み違えるためである。
 
 | 種類 | 意味 |
 | --- | --- |
