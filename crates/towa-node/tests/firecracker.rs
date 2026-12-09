@@ -49,6 +49,8 @@ fn sh(cmd: &str) -> String {
 struct Host {
     prefix: String,
     dir: PathBuf,
+    /// Instead of TOWA_FC_INITRAMFS.
+    initramfs: Option<PathBuf>,
 }
 
 impl Host {
@@ -59,7 +61,11 @@ impl Host {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("jail")).unwrap();
         std::fs::create_dir_all(dir.join("log")).unwrap();
-        let host = Host { prefix, dir };
+        let host = Host {
+            prefix,
+            dir,
+            initramfs: None,
+        };
         let d = host.dir.display().to_string();
         sh(&format!(
             "truncate -s 64M {d}/meta.img && truncate -s 16G {d}/data.img"
@@ -85,7 +91,10 @@ impl Host {
             firecracker: bin.join("firecracker"),
             jailer: bin.join("jailer"),
             kernel: env("TOWA_FC_KERNEL"),
-            initramfs: env("TOWA_FC_INITRAMFS"),
+            initramfs: self
+                .initramfs
+                .clone()
+                .unwrap_or_else(|| env("TOWA_FC_INITRAMFS")),
             chroot_base: self.dir.join("jail"),
             log_dir: self.dir.join("log"),
             prefix: self.prefix.clone(),
@@ -231,7 +240,10 @@ async fn serve_fc(
 
 impl Fc {
     async fn new() -> Self {
-        let host = Host::new();
+        Self::with_host(Host::new()).await
+    }
+
+    async fn with_host(host: Host) -> Self {
         let db = host.dir.join("state.db");
         let (node, server, client, data) = serve_fc(&host, &db).await;
         Fc {
@@ -1077,4 +1089,30 @@ async fn docker_runs_inside_a_machine() {
         "docker build: {r:?}"
     );
     assert_eq!(r.stdout_text().trim(), "built");
+}
+
+/// An older towa-guest-agent with this towa-node: a machine restored from a
+/// snapshot keeps the agent it had. TOWA_FC_INITRAMFS_OLD is the initramfs
+/// built from an older version (scripts/fc-test.sh with TOWA_OLD_AGENT_REF).
+#[tokio::test]
+async fn an_older_guest_agent_still_works() {
+    if !enabled() {
+        return;
+    }
+    let Ok(old) = std::env::var("TOWA_FC_INITRAMFS_OLD") else {
+        eprintln!("skipped: TOWA_FC_INITRAMFS_OLD is not set");
+        return;
+    };
+    let mut host = Host::new();
+    host.initramfs = Some(old.into());
+    let mut h = Fc::with_host(host).await;
+    let image = env("TOWA_FC_IMAGE");
+    import(&mut h, "img", &format!("file://{}", image.display())).await;
+    h.put(fc_spec("m", 1, DesiredState::Running)).await;
+    h.wait_machine("m", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    cases::all(&mut h.data, "m").await;
+    h.put(fc_spec("m", 2, DesiredState::Stopped)).await;
+    h.wait_machine("m", "stopped", |m| reconciled(m, 2, Phase::Stopped))
+        .await;
 }

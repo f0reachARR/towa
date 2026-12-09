@@ -155,7 +155,7 @@ exec のメッセージはノードの `Data.Exec` と同じ形にするが、�
 契約の試験は、少なくとも次を CI で確かめる。
 
 - `v1` の中で互換を壊していないこと（`buf breaking`。`scripts/proto-check.sh <比べる git の ref>` で回せる）。
-- 古い towa-guest-agent（前の版のバイナリ）と新しい towa-node の組み合わせで、マシンを起動して exec できること。suspend から戻したマシンは古い towa-guest-agent を抱え続けるので、この組み合わせは普通に起きる。
+- 古い towa-guest-agent（前の版のバイナリ）と新しい towa-node の組み合わせで、マシンを起動して exec できること（`TOWA_OLD_AGENT_REF=<git の ref> scripts/fc-test.sh`）。suspend から戻したマシンは古い towa-guest-agent を抱え続けるので、この組み合わせは普通に起きる。
 - ノードのプロトコルの宣言の冪等性（同じ世代の送り直し、古い世代の拒否）と、`GetState` からの取り直し。
 
 ランタイムの適合試験は、ノードのプロトコルだけを使って書き、runtime class を引数にする。

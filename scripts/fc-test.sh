@@ -11,6 +11,16 @@ REMOTE_KERNEL=${TOWA_FC_KERNEL:-'$HOME/towa-spike/vmlinux'}
 REMOTE_IMAGE=${TOWA_FC_IMAGE:-'$HOME/towa-spike/ubuntu.ext4'}
 
 "$root/images/guest/initramfs/build.sh" "$root/target/initramfs.cpio.gz" >/dev/null
+# An older agent, for the compatibility test: TOWA_OLD_AGENT_REF=<git ref>.
+old_env=""
+if [ -n "${TOWA_OLD_AGENT_REF:-}" ]; then
+  old_tree=$root/target/old-agent-tree
+  git -C "$root" worktree remove --force "$old_tree" 2>/dev/null || true
+  git -C "$root" worktree add --detach "$old_tree" "$TOWA_OLD_AGENT_REF" >/dev/null
+  CARGO_TARGET_DIR=$root/target/old-agent "$root/images/guest/initramfs/build.sh" "$root/target/initramfs-old.cpio.gz" "$old_tree" >/dev/null
+  git -C "$root" worktree remove --force "$old_tree"
+  old_env="TOWA_FC_INITRAMFS_OLD=\$HOME/towa-test/initramfs-old.cpio.gz"
+fi
 test_bin=$(cargo test -p towa-node --test firecracker --no-run --message-format=json --manifest-path "$root/Cargo.toml" 2>/dev/null \
   | jq -r 'select(.reason=="compiler-artifact" and .target.name=="firecracker" and .executable!=null) | .executable')
 ssh "$HOST" mkdir -p towa-test
@@ -22,7 +32,8 @@ cargo build -q --release -p towa-node --bin towa-node --manifest-path "$root/Car
 rsync -a "$test_bin" "$HOST:towa-test/firecracker-test"
 rsync -a "$root/target/release/towa-node" "$HOST:towa-test/towa-node"
 rsync -a "$root/target/initramfs.cpio.gz" "$HOST:towa-test/initramfs.cpio.gz"
+[ -n "$old_env" ] && rsync -a "$root/target/initramfs-old.cpio.gz" "$HOST:towa-test/initramfs-old.cpio.gz"
 ssh "$HOST" "cd towa-test && sudo env TOWA_FC_TEST=1 \
   TOWA_FC_BIN=$REMOTE_BIN TOWA_FC_KERNEL=$REMOTE_KERNEL TOWA_FC_IMAGE=$REMOTE_IMAGE \
-  TOWA_FC_INITRAMFS=\$HOME/towa-test/initramfs.cpio.gz TOWA_FC_REGISTRY_IMAGE=$registry_image TOWA_NODE_BIN=\$HOME/towa-test/towa-node RUST_BACKTRACE=0 \
+  TOWA_FC_INITRAMFS=\$HOME/towa-test/initramfs.cpio.gz TOWA_FC_REGISTRY_IMAGE=$registry_image TOWA_NODE_BIN=\$HOME/towa-test/towa-node $old_env RUST_BACKTRACE=0 \
   ./firecracker-test --nocapture --test-threads=1 ${1:-}"
