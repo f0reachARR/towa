@@ -9,7 +9,8 @@ use tonic::{Request, Response, Status};
 use towa_node_proto::v1::node_server::{self, NodeServer};
 use towa_node_proto::v1::{
     ErrorDetail, ErrorKind, Event, ForgetMachineRequest, ForgetMachineResponse, GetStateRequest,
-    HelloRequest, HelloResponse, NodeState, Operation, PutMachineRequest, PutMachineResponse,
+    HelloRequest, HelloResponse, NodeState, Operation, PutEgressRequest, PutEgressResponse,
+    PutMachineRequest, PutMachineResponse, ReadDenialsRequest, ReadDenialsResponse,
     StartOperationRequest, WatchRequest,
 };
 
@@ -39,6 +40,24 @@ type EventStream = Pin<Box<dyn Stream<Item = Result<Event, Status>> + Send>>;
 
 #[tonic::async_trait]
 impl node_server::Node for NodeService {
+    async fn put_egress(
+        &self,
+        req: Request<PutEgressRequest>,
+    ) -> Result<Response<PutEgressResponse>, Status> {
+        let config = req.into_inner().config.ok_or_else(|| missing("config"))?;
+        let version = self.node.put_egress(config)?;
+        Ok(Response::new(PutEgressResponse { version }))
+    }
+
+    async fn read_denials(
+        &self,
+        req: Request<ReadDenialsRequest>,
+    ) -> Result<Response<ReadDenialsResponse>, Status> {
+        Ok(Response::new(
+            self.node.read_denials(req.into_inner()).await?,
+        ))
+    }
+
     async fn hello(&self, _req: Request<HelloRequest>) -> Result<Response<HelloResponse>, Status> {
         Ok(Response::new(self.node.hello()))
     }

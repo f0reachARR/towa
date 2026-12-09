@@ -247,6 +247,9 @@ pub struct Execs {
 struct Shared {
     config: Config,
     table: Mutex<Table>,
+    /// Added to every exec's environment (Configure: placeholders and the like); the exec's own
+    /// variables win.
+    extra_env: Mutex<HashMap<String, String>>,
 }
 
 #[derive(Default)]
@@ -263,8 +266,14 @@ impl Execs {
             shared: Arc::new(Shared {
                 config,
                 table: Mutex::default(),
+                extra_env: Mutex::default(),
             }),
         }
+    }
+
+    /// Replaces the variables added to every later exec.
+    pub fn set_extra_env(&self, env: HashMap<String, String>) {
+        *self.shared.extra_env.lock().unwrap() = env;
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<Exec>> {
@@ -348,6 +357,7 @@ impl Execs {
                 .env("USER", &u.name)
                 .env("LOGNAME", &u.name);
         }
+        cmd.envs(self.shared.extra_env.lock().unwrap().iter());
         cmd.envs(&spec.env);
 
         let mut child = cmd.spawn().map_err(|e| {

@@ -33,6 +33,12 @@ pub struct FakeRuntime {
     starts: std::sync::atomic::AtomicUsize,
     guests: Mutex<HashMap<String, FakeGuest>>,
     exec_config: Mutex<exec::Config>,
+    /// The egress address of each machine's last start.
+    nets: Mutex<HashMap<String, crate::egress::Address>>,
+    /// The last Configure of each machine.
+    configured: Mutex<HashMap<String, towa_guest_proto::v1::ConfigureRequest>>,
+    /// Who kanata says a machine is, if not itself (to test the check).
+    egress_client: Mutex<HashMap<String, String>>,
 }
 
 /// The guest side of a running fake machine.
@@ -53,6 +59,22 @@ impl FakeGuest {
 }
 
 impl FakeRuntime {
+    pub fn net_of(&self, id: &str) -> Option<crate::egress::Address> {
+        self.nets.lock().unwrap().get(id).copied()
+    }
+
+    pub fn configured_with(&self, id: &str) -> Option<towa_guest_proto::v1::ConfigureRequest> {
+        self.configured.lock().unwrap().get(id).cloned()
+    }
+
+    /// Makes kanata's whoami name another client for the machine.
+    pub fn set_egress_client(&self, id: &str, client: &str) {
+        self.egress_client
+            .lock()
+            .unwrap()
+            .insert(id.into(), client.into());
+    }
+
     pub fn new(name: &str) -> Self {
         FakeRuntime {
             name: name.into(),
@@ -111,10 +133,42 @@ impl FakeRuntime {
 
 #[async_trait]
 impl Runtime for FakeRuntime {
+    /// The fake guest shares the host's network: nothing is set there, and kanata's whoami
+    /// answers with the machine (or what `set_egress_client` said).
+    async fn configure(
+        &self,
+        id: &str,
+        req: towa_guest_proto::v1::ConfigureRequest,
+    ) -> Result<towa_guest_proto::v1::ConfigureResponse> {
+        let execs = self
+            .guests
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|g| g.execs.clone())
+            .ok_or_else(|| Failure::retry(ErrorKind::GuestUnreachable, "not running"))?;
+        execs.set_extra_env(req.env.clone().into_iter().collect());
+        let egress_client = if req.egress_proxy.is_empty() {
+            String::new()
+        } else {
+            self.egress_client
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| id.to_owned())
+        };
+        self.configured.lock().unwrap().insert(id.into(), req);
+        Ok(towa_guest_proto::v1::ConfigureResponse {
+            egress_client,
+            egress_env: vec![],
+        })
+    }
+
     fn class(&self) -> RuntimeClass {
         RuntimeClass {
             name: self.name.clone(),
-            capabilities: vec![],
+            capabilities: vec![crate::node::CAP_EGRESS_MANAGED.into()],
             fingerprint: format!("fake-{}", self.name),
         }
     }
@@ -132,7 +186,10 @@ impl Runtime for FakeRuntime {
         Ok(())
     }
 
-    async fn start(&self, spec: &MachineSpec) -> Result<()> {
+    async fn start(&self, spec: &MachineSpec, net: Option<&super::Net>) -> Result<()> {
+        if let Some(n) = net {
+            self.nets.lock().unwrap().insert(spec.id.clone(), n.addr);
+        }
         if let Some(f) = self.fail_start.lock().unwrap().pop() {
             return Err(f);
         }

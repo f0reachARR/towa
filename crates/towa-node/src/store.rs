@@ -56,6 +56,11 @@ CREATE TABLE IF NOT EXISTS volumes (
   thin_id INTEGER NOT NULL,
   sectors INTEGER NOT NULL
 );
+-- Values kept whole (the egress configuration from towa-api).
+CREATE TABLE IF NOT EXISTS blobs (
+  key   TEXT PRIMARY KEY,
+  value BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS allocations (
   kind  TEXT NOT NULL,
   value INTEGER NOT NULL,
@@ -124,6 +129,24 @@ impl Store {
     fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn blob(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM blobs WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn put_blob(&self, key: &str, value: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO blobs (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?;

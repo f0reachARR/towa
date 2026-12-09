@@ -86,7 +86,7 @@ fn tty_size(t: &Tty) -> exec::TtySize {
 }
 
 /// What this agent can do, for towa-node to check before asking.
-pub const CAPABILITIES: &[&str] = &["exec", "exec.tty", "files"];
+pub const CAPABILITIES: &[&str] = &["exec", "exec.tty", "files", "configure", "egress"];
 
 #[tonic::async_trait]
 impl guest_server::Guest for GuestService {
@@ -102,11 +102,63 @@ impl guest_server::Guest for GuestService {
         }))
     }
 
+    /// The machine's settings from towa-node: network, DNS, the egress proxy's CA, variables
+    /// for later execs; with `egress_proxy`, who kanata says this machine is and its
+    /// placeholders as variables. Called at every start; repeating it is harmless.
     async fn configure(
         &self,
-        _req: Request<ConfigureRequest>,
+        req: Request<ConfigureRequest>,
     ) -> Result<Response<ConfigureResponse>, Status> {
-        Err(Status::unimplemented("configure is not implemented yet"))
+        let r = req.into_inner();
+        let root = std::path::PathBuf::from("/");
+        let failed = |e: String| Status::failed_precondition(e);
+        if let Some(n) = &r.network
+            && !n.address_cidr.is_empty()
+        {
+            crate::egress::configure_network("eth0", &n.address_cidr, &n.gateway, n.mtu)
+                .map_err(failed)?;
+        }
+        if let Some(d) = &r.dns
+            && !d.nameservers.is_empty()
+        {
+            crate::egress::write_resolv(&root, &d.nameservers, &d.search).map_err(failed)?;
+        }
+        if let Some(ca) = &r.ca
+            && !ca.pem.is_empty()
+        {
+            crate::egress::install_ca(&root, &ca.pem).map_err(failed)?;
+        }
+        for f in &r.files {
+            if !f.path.starts_with("/run/") || f.path.contains("/../") {
+                return Err(Status::invalid_argument(format!(
+                    "{}: files go under /run only",
+                    f.path
+                )));
+            }
+            let mut w = crate::files::Writer::create(&f.path, f.mode, &f.owner)
+                .map_err(|e| Status::invalid_argument(e.message))?;
+            w.write(&f.content)
+                .map_err(|e| Status::internal(e.message))?;
+            w.finish().map_err(|e| Status::internal(e.message))?;
+        }
+        let mut env: std::collections::HashMap<String, String> = r.env.into_iter().collect();
+        let mut reply = ConfigureResponse::default();
+        if !r.egress_proxy.is_empty() {
+            let proxy = r.egress_proxy.clone();
+            let (client, placeholders) =
+                tokio::task::spawn_blocking(move || crate::egress::read_proxy(&proxy))
+                    .await
+                    .map_err(|e| Status::internal(e.to_string()))?
+                    .map_err(Status::unavailable)?;
+            reply.egress_client = client;
+            for (k, v) in placeholders {
+                reply.egress_env.push(k.clone());
+                env.entry(k).or_insert(v);
+            }
+            reply.egress_env.sort();
+        }
+        self.execs.set_extra_env(env);
+        Ok(Response::new(reply))
     }
 
     async fn notify_restored(

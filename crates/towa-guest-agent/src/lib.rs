@@ -14,6 +14,7 @@ macro_rules! say {
     }};
 }
 
+pub mod egress;
 pub mod exec;
 pub mod files;
 pub mod init;

@@ -48,6 +48,111 @@ struct Config {
     /// The runtime classes: at least one.
     firecracker: Option<FirecrackerConfig>,
     gvisor: Option<GvisorConfig>,
+    /// Machines that go out through kanata (stage 1e). Without it, they cannot.
+    egress: Option<EgressConfig>,
+}
+
+/// kanata runs as a service of its own (docs/design/egress.md). Its settings must declare the
+/// machines' range (`private.own = ["10.77.0.0/16"]`) and keep denials (`log.denials`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EgressConfig {
+    /// kanata's admin socket.
+    kanata_socket: PathBuf,
+    /// kanata's CA certificate (PEM), put in each guest's trust stores.
+    kanata_ca: PathBuf,
+    /// kanata and its settings: towa-node loads `kanata nft-rules` at start.
+    kanata: PathBuf,
+    kanata_settings: PathBuf,
+    /// kanata's listening ports that the interception sends machines' traffic to (its
+    /// transparent, HTTP, HTTPS and DNS listeners).
+    kanata_ports: Vec<u16>,
+    #[serde(default = "default_internal_host")]
+    internal_host: String,
+    /// The machines' host-side links are `<link_prefix><n>`: at most 11 bytes.
+    #[serde(default = "default_link_prefix")]
+    link_prefix: String,
+}
+
+fn default_internal_host() -> String {
+    "proxy.internal".into()
+}
+fn default_link_prefix() -> String {
+    "tw".into()
+}
+
+/// The host's rules for the machines' links: kanata's interception, then towa's table that
+/// drops whatever kanata does not take. Docker's FORWARD policy is let through for them.
+async fn load_egress_rules(e: &EgressConfig, table: &str) -> Vec<String> {
+    use tokio::io::AsyncWriteExt;
+    let pattern = format!("{}*", e.link_prefix);
+    let kanata = tokio::process::Command::new(&e.kanata)
+        .args(["nft-rules", "-s"])
+        .arg(&e.kanata_settings)
+        .args(["--interface", &pattern])
+        .output()
+        .await
+        .unwrap_or_else(|err| fail(format!("{}: {err}", e.kanata.display())));
+    if !kanata.status.success() {
+        fail(format!(
+            "kanata nft-rules: {}",
+            String::from_utf8_lossy(&kanata.stderr)
+        ));
+    }
+    let ours = towa_node::runtime::net::towa_rules(table, &e.link_prefix, &e.kanata_ports);
+    for rules in [kanata.stdout, ours.into_bytes()] {
+        let mut nft = tokio::process::Command::new("nft")
+            .args(["-f", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|err| fail(format!("nft: {err}")));
+        nft.stdin
+            .take()
+            .unwrap()
+            .write_all(&rules)
+            .await
+            .unwrap_or_else(|err| fail(err));
+        let out = nft.wait_with_output().await.unwrap_or_else(|err| fail(err));
+        if !out.status.success() {
+            fail(format!("nft: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+    }
+    // Docker sets the FORWARD policy to DROP; the replies to the machines go through.
+    let chain = std::process::Command::new("iptables")
+        .args(["-L", "DOCKER-USER", "-n"])
+        .output();
+    if chain.is_ok_and(|o| o.status.success()) {
+        let link = format!("{}+", e.link_prefix);
+        for rule in [
+            vec!["-i", link.as_str(), "-j", "ACCEPT"],
+            vec![
+                "-o",
+                link.as_str(),
+                "-m",
+                "conntrack",
+                "--ctstate",
+                "ESTABLISHED,RELATED",
+                "-j",
+                "ACCEPT",
+            ],
+        ] {
+            let mut check = vec!["-C", "DOCKER-USER"];
+            check.extend(&rule);
+            let present = std::process::Command::new("iptables")
+                .args(&check)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !present {
+                let mut insert = vec!["-I", "DOCKER-USER"];
+                insert.extend(&rule);
+                let _ = std::process::Command::new("iptables")
+                    .args(&insert)
+                    .status();
+            }
+        }
+    }
+    vec!["inet kanata".into(), format!("inet {table}")]
 }
 
 #[derive(Deserialize)]
@@ -221,7 +326,43 @@ async fn main() {
         Arc::new(Oci),
         cfg.state_dir.join("work"),
     ));
+    let egress = match &cfg.egress {
+        None => None,
+        Some(e) => {
+            if e.link_prefix.is_empty() || e.link_prefix.len() > 11 {
+                fail("egress.link_prefix: 1 to 11 bytes");
+            }
+            let kanata: Arc<dyn towa_node::egress::Kanata> =
+                Arc::new(towa_node::egress::HttpKanata::new(e.kanata_socket.clone()));
+            let features = kanata
+                .features()
+                .await
+                .unwrap_or_else(|err| fail(format!("egress: {err}")));
+            let missing: Vec<_> = towa_node::egress::KANATA_FEATURES
+                .iter()
+                .filter(|f| !features.iter().any(|h| h == *f))
+                .collect();
+            if !missing.is_empty() {
+                fail(format!("egress: kanata lacks {missing:?}"));
+            }
+            let ca_pem = std::fs::read(&e.kanata_ca)
+                .unwrap_or_else(|err| fail(format!("{}: {err}", e.kanata_ca.display())));
+            let tables = load_egress_rules(e, &format!("{}-egress", cfg.prefix)).await;
+            let own = Store::open(&cfg.state_dir.join("state.db"))
+                .unwrap_or_else(|err| fail(format!("{err:?}")));
+            let egress = towa_node::egress::Egress::open(kanata, own)
+                .unwrap_or_else(|err| fail(format!("egress: {err}")));
+            Some(node::EgressSettings {
+                egress,
+                link_prefix: e.link_prefix.clone(),
+                ca_pem,
+                internal_host: e.internal_host.clone(),
+                tables,
+            })
+        }
+    };
     let node_cfg = node::Config {
+        egress,
         capacity: Capacity {
             vcpus: cfg.capacity.vcpus,
             memory_bytes: cfg.capacity.memory_mib * MIB,

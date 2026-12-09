@@ -290,8 +290,10 @@ impl Gvisor {
     }
 
     /// Every process of the sandbox is out of the host's netns: checked at
-    /// every start.
-    fn check_isolated(&self, sandbox: &str) -> Result<()> {
+    /// every start. With egress, a process may see the sandbox's `eth0`, and
+    /// nothing else; without, nothing but the loopback.
+    fn check_isolated(&self, sandbox: &str, net: bool) -> Result<()> {
+        let allowed: &[&str] = if net { &["eth0"] } else { &[] };
         use std::os::unix::fs::MetadataExt;
         let ns = |p: &str| std::fs::metadata(p).map(|m| (m.dev(), m.ino()));
         let host = ns("/proc/1/ns/net").map_err(|e| internal(format!("the host's netns: {e}")))?;
@@ -312,7 +314,8 @@ impl Gvisor {
                     "{sandbox}: process {pid} is in the host's netns"
                 )));
             }
-            // And its netns holds nothing but the loopback.
+            // And its netns holds nothing but the loopback (and with egress,
+            // the sandbox's eth0).
             let dev = match std::fs::read_to_string(format!("/proc/{pid}/net/dev")) {
                 Ok(d) => d,
                 Err(_) if gone(pid) => continue,
@@ -327,7 +330,7 @@ impl Gvisor {
                 .lines()
                 .skip(2)
                 .filter_map(|l| l.split(':').next().map(str::trim))
-                .filter(|n| *n != "lo")
+                .filter(|n| *n != "lo" && !allowed.contains(n))
                 .collect();
             if !others.is_empty() {
                 return Err(unhealthy(format!(
@@ -342,7 +345,14 @@ impl Gvisor {
         Ok(())
     }
 
-    fn bundle(&self, sandbox: &str, spec: &MachineSpec) -> Value {
+    fn bundle(&self, sandbox: &str, spec: &MachineSpec, net: bool) -> Value {
+        // With egress, the sandbox's netns made by `net::attach_gvisor`; without, a new empty
+        // one.
+        let netns = if net {
+            json!({"type": "network", "path": format!("/var/run/netns/{}", super::net::sandbox_netns(sandbox))})
+        } else {
+            json!({"type": "network"})
+        };
         let res = spec.resources.unwrap_or_default();
         let dir = self.dir(sandbox);
         let caps = CAPABILITIES;
@@ -379,7 +389,7 @@ impl Gvisor {
             ],
             "linux": {
                 "namespaces": [
-                    {"type": "pid"}, {"type": "network"}, {"type": "ipc"},
+                    {"type": "pid"}, netns, {"type": "ipc"},
                     {"type": "uts"}, {"type": "mount"},
                 ],
                 "cgroupsPath": format!("/{}/{sandbox}", self.cfg.prefix),
@@ -396,7 +406,13 @@ impl Gvisor {
     }
 
     /// Mounts the disk and writes the bundle.
-    async fn prepare(&self, sandbox: &str, disk: &Path, spec: &MachineSpec) -> Result<()> {
+    async fn prepare(
+        &self,
+        sandbox: &str,
+        disk: &Path,
+        spec: &MachineSpec,
+        net: bool,
+    ) -> Result<()> {
         let io = |what: &str, e: std::io::Error| internal(format!("{what}: {e}"));
         let dir = self.dir(sandbox);
         for d in [dir.clone(), dir.join("rootfs"), dir.join("io")] {
@@ -436,18 +452,26 @@ impl Gvisor {
             )
             .await?;
         }
-        let config = serde_json::to_vec_pretty(&self.bundle(sandbox, spec)).expect("JSON");
+        let config = serde_json::to_vec_pretty(&self.bundle(sandbox, spec, net)).expect("JSON");
         std::fs::write(dir.join("config.json"), config).map_err(|e| io("config.json", e))
     }
 
-    async fn spawn(&self, sandbox: &str, spec: &MachineSpec) -> Result<()> {
+    async fn spawn(&self, sandbox: &str, spec: &MachineSpec, net: bool) -> Result<()> {
         use std::os::unix::process::CommandExt;
         let (console, err) = console::open(&self.cfg.log_dir, sandbox)?;
         let root = self.cfg.base_dir.join("runsc");
         let root = root.to_string_lossy();
         let bundle = self.dir(sandbox);
         let bundle = bundle.to_string_lossy();
-        let args = self.runsc_args(&root, &["run", "--detach", "--bundle", &bundle, sandbox]);
+        let mut args = self.runsc_args(&root, &["run", "--detach", "--bundle", &bundle, sandbox]);
+        if net {
+            // The sandbox's own network stack on the netns's eth0.
+            for a in args.iter_mut() {
+                if *a == "--network=none" {
+                    *a = "--network=sandbox";
+                }
+            }
+        }
         let mut cmd = std::process::Command::new(&self.cfg.runsc);
         cmd.args(&args)
             .stdin(Stdio::null())
@@ -579,6 +603,7 @@ impl Gvisor {
         rm(dir.join("io"), false)?;
         rm(dir.join("rootfs"), false)?;
         rm(dir.clone(), false)?;
+        super::net::detach(&sandbox).await?;
         if cg.exists() {
             std::fs::remove_dir(&cg)
                 .map_err(|e| internal(format!("removing {}: {e}", cg.display())))?;
@@ -599,7 +624,7 @@ impl Runtime for Gvisor {
     fn class(&self) -> RuntimeClass {
         RuntimeClass {
             name: self.cfg.class.clone(),
-            capabilities: vec![],
+            capabilities: vec![crate::node::CAP_EGRESS_MANAGED.into()],
             fingerprint: format!(
                 "gvisor:{}:agent-{}",
                 self.cfg.runsc.display(),
@@ -627,7 +652,7 @@ impl Runtime for Gvisor {
         disk::create_machine_disk(&self.pool, spec).await
     }
 
-    async fn start(&self, spec: &MachineSpec) -> Result<()> {
+    async fn start(&self, spec: &MachineSpec, net: Option<&super::Net>) -> Result<()> {
         if self.running_sandbox(&spec.id).await?.is_some() {
             return Ok(());
         }
@@ -643,10 +668,13 @@ impl Runtime for Gvisor {
 
         let boot = async {
             disk::ensure_parent_cgroup(&self.cfg.prefix)?;
+            if let Some(n) = net {
+                super::net::attach_gvisor(&sandbox, &n.link_prefix, n.addr).await?;
+            }
             let disk = self.pool.activate(thin_id, sectors).await?;
-            self.prepare(&sandbox, &disk, spec).await?;
-            self.spawn(&sandbox, spec).await?;
-            self.check_isolated(&sandbox)?;
+            self.prepare(&sandbox, &disk, spec, net.is_some()).await?;
+            self.spawn(&sandbox, spec, net.is_some()).await?;
+            self.check_isolated(&sandbox, net.is_some())?;
             self.wait_for_agent(&sandbox, &spec.id).await
         };
         match boot.await {

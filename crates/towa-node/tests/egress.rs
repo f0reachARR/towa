@@ -1,0 +1,306 @@
+//! Egress on the node (docs/design/egress.md), with kanata in memory: the configuration from
+//! towa-api, the machines' addresses and clients, grants that expire on the node, the check
+//! from inside the guest, and denials read by cursor.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::*;
+use serde_json::json;
+use towa_node::egress::fake::FakeKanata;
+use towa_node_proto::v1::{
+    EgressConfig, EgressMode, EgressRulesetRef, MachineEgress, NetworkSpec, PutEgressRequest,
+    ReadDenialsRequest,
+};
+
+fn managed(id: &str, generation: u64, desired: DesiredState) -> MachineSpec {
+    let mut s = spec(id, generation, desired);
+    s.network = Some(NetworkSpec {
+        mode: EgressMode::Managed as i32,
+    });
+    s
+}
+
+fn config(version: u64, machines: &[(&str, MachineEgress)]) -> EgressConfig {
+    EgressConfig {
+        version,
+        shared_json: json!({
+            "secret_sources": {"env": {"type": "env"}},
+            "rulesets": {"web": {"allow": [{"hosts": ["example.com"]}]}},
+            "profiles": {"web": {"rulesets": ["web"]}},
+        })
+        .to_string(),
+        machines: machines
+            .iter()
+            .map(|(id, m)| (id.to_string(), m.clone()))
+            .collect(),
+    }
+}
+
+fn web() -> MachineEgress {
+    MachineEgress {
+        profile: "web".into(),
+        ..Default::default()
+    }
+}
+
+async fn put_egress(h: &mut Harness, c: EgressConfig) -> u64 {
+    h.client
+        .put_egress(PutEgressRequest { config: Some(c) })
+        .await
+        .unwrap()
+        .into_inner()
+        .version
+}
+
+async fn egress_harness() -> (Harness, Arc<FakeKanata>) {
+    let kanata = Arc::new(FakeKanata::new());
+    let mut h = Harness::with_config(egress_config(kanata.clone())).await;
+    h.import("img").await;
+    (h, kanata)
+}
+
+/// Polls until kanata's configuration satisfies `f`.
+async fn kanata_until(kanata: &FakeKanata, what: &str, f: impl Fn(&FakeKanata) -> bool) {
+    for _ in 0..200 {
+        if f(kanata) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("kanata never had {what}: {:?}", kanata.config());
+}
+
+#[tokio::test]
+async fn a_machine_with_egress_starts_once_kanata_has_it() {
+    let (mut h, kanata) = egress_harness().await;
+    h.put(managed("m1", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    // The configuration does not name it yet: it waits.
+    h.wait_machine("m1", "waiting for egress", |m| {
+        m.conditions
+            .iter()
+            .any(|c| c.r#type == "Reconciling" && c.reason == "EgressPending")
+    })
+    .await;
+    assert!(h.runtime.net_of("m1").is_none());
+
+    let mut m = web();
+    m.secrets.insert("web.token".into(), "cred-1".into());
+    assert_eq!(put_egress(&mut h, config(1, &[("m1", m)])).await, 1);
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    let clients = kanata.clients();
+    assert_eq!(clients["m1"]["source"], "10.77.0.2/32");
+    assert_eq!(clients["m1"]["profile"], "web");
+    assert_eq!(clients["m1"]["secrets"]["web.token"], "cred-1");
+    assert_eq!(
+        kanata.config().unwrap()["rulesets"]["web"]["allow"][0]["hosts"][0],
+        "example.com"
+    );
+    // The guest was set up and asked kanata who it is.
+    let c = h.runtime.configured_with("m1").unwrap();
+    assert_eq!(c.egress_proxy, "proxy.internal");
+    assert_eq!(c.dns.unwrap().nameservers, ["10.77.0.1"]);
+    assert_eq!(c.network.unwrap().address_cidr, "172.31.255.2/24");
+    assert!(!c.ca.unwrap().pem.is_empty());
+    assert_eq!(h.runtime.net_of("m1").unwrap().index, 0);
+    // An older version changes nothing.
+    assert_eq!(put_egress(&mut h, config(0, &[])).await, 1);
+    let st = h.state().await;
+    let e = st.node.unwrap().egress.unwrap();
+    assert_eq!((e.version, e.applied_version, e.error.as_str()), (1, 1, ""));
+
+    // Machines without egress stay out of kanata.
+    h.put(spec("plain", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    h.wait_machine("plain", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    assert!(!kanata.clients().contains_key("plain"));
+    assert!(h.runtime.configured_with("plain").is_none());
+}
+
+#[tokio::test]
+async fn kanata_seeing_the_machine_as_another_client_keeps_it_from_running() {
+    let (mut h, _kanata) = egress_harness().await;
+    put_egress(&mut h, config(1, &[("m1", web())])).await;
+    h.runtime.set_egress_client("m1", "someone-else");
+    h.put(managed("m1", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    let st = h
+        .wait_machine("m1", "an error", |m| {
+            m.error
+                .as_ref()
+                .is_some_and(|e| e.message.contains("someone-else"))
+        })
+        .await;
+    assert_eq!(st.phase(), Phase::Stopped);
+}
+
+#[tokio::test]
+async fn grants_expire_on_the_node_even_across_a_restart() {
+    let (mut h, kanata) = egress_harness().await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let mut m = web();
+    m.rulesets = vec![
+        EgressRulesetRef {
+            name: "extra".into(),
+            expires_unix_ms: 0,
+        },
+        EgressRulesetRef {
+            name: "grant-1".into(),
+            expires_unix_ms: now + 1500,
+        },
+    ];
+    put_egress(&mut h, config(1, &[("m1", m)])).await;
+    h.put(managed("m1", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    assert_eq!(
+        kanata.clients()["m1"]["rulesets"],
+        json!(["extra", "grant-1"])
+    );
+    // towa-node restarts (towa-api need not be there): the grant still goes on time.
+    h.restart().await;
+    kanata_until(&kanata, "the grant gone", |k| {
+        k.clients()
+            .get("m1")
+            .is_some_and(|c| c["rulesets"] == json!(["extra"]))
+    })
+    .await;
+    assert_eq!(
+        h.runtime.net_of("m1").unwrap().index,
+        0,
+        "the address was kept"
+    );
+}
+
+#[tokio::test]
+async fn deleting_takes_the_client_out_before_the_address_goes() {
+    let (mut h, kanata) = egress_harness().await;
+    put_egress(&mut h, config(1, &[("m1", web()), ("m2", web())])).await;
+    h.put(managed("m1", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    h.put(managed("m1", 2, DesiredState::Deleted))
+        .await
+        .unwrap();
+    h.wait_machine("m1", "deleted", |m| m.phase() == Phase::Deleted)
+        .await;
+    assert!(!kanata.clients().contains_key("m1"));
+    // The address is free again: the next machine gets it.
+    h.put(managed("m2", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    h.wait_machine("m2", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    assert_eq!(kanata.clients()["m2"]["source"], "10.77.0.2/32");
+}
+
+#[tokio::test]
+async fn a_kanata_that_lost_its_generation_or_refuses_is_handled() {
+    let (mut h, kanata) = egress_harness().await;
+    put_egress(&mut h, config(1, &[("m1", web())])).await;
+    h.put(managed("m1", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    // kanata restarted with a new store: the node writes over it.
+    kanata.lose_generation();
+    let mut m = web();
+    m.profile = "other".into();
+    put_egress(&mut h, config(2, &[("m1", m)])).await;
+    kanata_until(&kanata, "profile other", |k| {
+        k.clients()["m1"]["profile"] == "other"
+    })
+    .await;
+    // A refusal is reported, and applied once kanata takes it.
+    kanata.state.lock().unwrap().refuse = Some("invalid".into());
+    put_egress(&mut h, config(3, &[("m1", web())])).await;
+    let st = h
+        .wait_for("the refusal", |s| {
+            s.node
+                .as_ref()
+                .and_then(|n| n.egress.as_ref())
+                .is_some_and(|e| e.applied_version == 3 || !e.error.is_empty())
+        })
+        .await;
+    let _ = st;
+    kanata_until(&kanata, "profile web again", |k| {
+        k.clients()["m1"]["profile"] == "web"
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn denials_are_read_by_cursor() {
+    let (mut h, kanata) = egress_harness().await;
+    let first = kanata.deny("m1", json!({"event": "request", "host": "blocked.example"}));
+    let page = h
+        .client
+        .read_denials(ReadDenialsRequest {
+            after: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(page.store, "store-1");
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].seq, first);
+    assert_eq!(page.records[0].client, "m1");
+    assert!(page.records[0].record_json.contains("blocked.example"));
+    // Waiting at the end: woken by the next one.
+    let mut client = h.client.clone();
+    let next = page.next;
+    let wait = tokio::spawn(async move {
+        client
+            .read_denials(ReadDenialsRequest {
+                after: next,
+                wait_secs: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    kanata.deny("m1", json!({"event": "connection"}));
+    let page = wait.await.unwrap();
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].seq, first + 1);
+}
+
+#[tokio::test]
+async fn a_node_without_egress_refuses_it() {
+    let mut h = Harness::new().await;
+    let e = h
+        .put(managed("m1", 1, DesiredState::Running))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported);
+    let s = h
+        .client
+        .put_egress(PutEgressRequest {
+            config: Some(config(1, &[])),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        ErrorDetail::from_status(&s).unwrap().kind(),
+        ErrorKind::Unsupported
+    );
+}

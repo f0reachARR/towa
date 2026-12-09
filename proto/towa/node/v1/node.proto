@@ -37,6 +37,14 @@ service Node {
   // 状態でない行為（Image の取り込みと削除。段階 1f 以降で Checkpoint、フォーク、commit）。
   // 同じ id で送り直しても二重に行わない。結果は Watch で見る。
   rpc StartOperation(StartOperationRequest) returns (Operation);
+
+  // ノードの egress の設定の全体（段階 1e、docs/design/egress.md）。版が今のもの以下なら何もしない。
+  // 永続的な状態に書いてから返る。kanata に適用できたかは NodeStatus.egress で見る。
+  rpc PutEgress(PutEgressRequest) returns (PutEgressResponse);
+
+  // kanata が拒否した通信の記録を、カーソルの後ろから読む（kanata の GET /v1/denials の中継）。
+  // カーソルは呼ぶ側が持つ。kanata が拒否を記録していなければ UNSUPPORTED。
+  rpc ReadDenials(ReadDenialsRequest) returns (ReadDenialsResponse);
 }
 
 // ---- 能力 ----
@@ -259,6 +267,58 @@ message NodeState {
 message NodeStatus {
   repeated Condition conditions = 1; // 例："StorageHealthy"、"Accepting"
   Capacity allocated = 2;
+  EgressStatus egress = 3;
+}
+
+// ---- egress ----
+
+message PutEgressRequest {
+  EgressConfig config = 1;
+}
+message PutEgressResponse {
+  uint64 version = 1;                // ノードが持つ版（送ったものより新しいこともある）。
+}
+
+message EgressConfig {
+  uint64 version = 1;                // 呼ぶ側が上げる。1 から。
+  // kanata の設定のうち、クライアントを除く部分（secret_sources、secrets、rulesets、profiles）の JSON。
+  string shared_json = 2;
+  // マシンの id ごとのクライアントの中身。送信元のアドレスはノードが埋める。
+  map<string, MachineEgress> machines = 3;
+}
+message MachineEgress {
+  string profile = 1;
+  repeated EgressRulesetRef rulesets = 2;
+  map<string, string> secrets = 3;   // "<ruleset>.<slot>" → kanata の secret の名前。
+}
+message EgressRulesetRef {
+  string name = 1;
+  int64 expires_unix_ms = 2;         // 0 なら期限なし。過ぎたらノードが外す。
+}
+
+message EgressStatus {
+  uint64 version = 1;                // 受け取った最新の版。
+  uint64 applied_version = 2;        // kanata に適用できた版。
+  string error = 3;                  // 適用できなかった理由。できたら消える。
+}
+
+message ReadDenialsRequest {
+  string store = 1;                  // 前に読んだときの kanata の store。違えば番号は意味を持たない。
+  uint64 after = 2;
+  uint32 limit = 3;                  // 0 なら 100。最大 1000。
+  uint32 wait_secs = 4;              // 記録がなければ待つ秒数。最大 60。
+}
+message ReadDenialsResponse {
+  string store = 1;
+  uint64 oldest = 2;                 // 残っている最も古い番号。after + 1 より大きければ、あいだは失われた。
+  uint64 next = 3;                   // 次に after に渡す番号。
+  repeated Denial records = 4;
+}
+message Denial {
+  uint64 seq = 1;
+  int64 at_unix_ms = 2;
+  string client = 3;                 // kanata のクライアントの名前（マシンの id）。空ならクライアントでない通信。
+  string record_json = 4;            // kanata の記録（"dropped" の記録もある）。
 }
 
 message WatchRequest {

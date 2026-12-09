@@ -10,6 +10,7 @@ pub mod disk;
 pub mod fake;
 pub mod firecracker;
 pub mod gvisor;
+pub mod net;
 pub mod oci;
 pub mod thin;
 pub mod thin_images;
@@ -64,9 +65,50 @@ pub trait Runtime: Send + Sync + 'static {
     /// rest. Idempotent.
     async fn create(&self, spec: &MachineSpec) -> Result<()>;
 
-    /// Starts a stopped machine with the resources and network in `spec`.
-    /// Returns once the guest answers.
-    async fn start(&self, spec: &MachineSpec) -> Result<()>;
+    /// Starts a stopped machine with the resources in `spec`, and with `net` a network device
+    /// that goes out through kanata (without it, none). Returns once the guest answers.
+    async fn start(&self, spec: &MachineSpec, net: Option<&Net>) -> Result<()>;
+
+    /// Sends the guest its configuration (Configure). The fake runtime answers for its guest,
+    /// which shares the host's network.
+    async fn configure(
+        &self,
+        id: &str,
+        req: towa_guest_proto::v1::ConfigureRequest,
+    ) -> Result<towa_guest_proto::v1::ConfigureResponse> {
+        let ch = self.guest(id).await?;
+        let mut client = towa_guest_proto::v1::guest_client::GuestClient::new(ch);
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(30), client.configure(req))
+            .await
+            .map_err(|_| {
+                Failure::retry(
+                    ErrorKind::GuestUnreachable,
+                    "the guest did not configure in time",
+                )
+            })?;
+        reply.map(|r| r.into_inner()).map_err(|s| {
+            Failure::retry(
+                ErrorKind::GuestUnreachable,
+                format!("configure: {}", s.message()),
+            )
+        })
+    }
+
+    /// The guest's capabilities (Hello).
+    async fn guest_capabilities(&self, id: &str) -> Result<Vec<String>> {
+        let ch = self.guest(id).await?;
+        let mut client = towa_guest_proto::v1::guest_client::GuestClient::new(ch);
+        client
+            .hello(towa_guest_proto::v1::HelloRequest::default())
+            .await
+            .map(|r| r.into_inner().capabilities)
+            .map_err(|s| {
+                Failure::retry(
+                    ErrorKind::GuestUnreachable,
+                    format!("hello: {}", s.message()),
+                )
+            })
+    }
 
     /// Stops a running machine. Exec streams to it must end with the
     /// connection cut (GUEST_UNREACHABLE), not with an exit from the
@@ -80,6 +122,14 @@ pub trait Runtime: Send + Sync + 'static {
     /// Firecracker, a Unix socket for gVisor). The connection breaks when the
     /// machine stops.
     async fn guest(&self, id: &str) -> Result<tonic::transport::Channel>;
+}
+
+/// A machine's network device that goes out through kanata.
+#[derive(Debug, Clone)]
+pub struct Net {
+    pub addr: crate::egress::Address,
+    /// The host side's name starts with this.
+    pub link_prefix: String,
 }
 
 /// The result of importing an image.

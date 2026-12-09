@@ -2703,6 +2703,7 @@ name = "towa-guest-agent"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "serde_json",
  "tokio",
  "tokio-stream",
  "tokio-vsock",

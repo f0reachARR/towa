@@ -67,6 +67,13 @@ pub async fn serve_any(
     images: Arc<dyn towa_node::runtime::ImageBackend>,
     config: Config,
 ) -> (Node, JoinHandle<()>, NodeClient<Channel>, Data) {
+    let mut config = config;
+    // A restarted node reads its egress state again from the store, as the process would.
+    if let Some(e) = config.egress.as_mut() {
+        e.egress =
+            towa_node::egress::Egress::open(e.egress.kanata().clone(), Store::open(db).unwrap())
+                .unwrap();
+    }
     let node = Node::start(Store::open(db).unwrap(), runtimes, images, config)
         .await
         .unwrap();
@@ -97,6 +104,21 @@ pub async fn serve_any(
             node_id,
         },
     )
+}
+
+/// A node configuration with egress through `kanata`.
+pub fn egress_config(kanata: Arc<towa_node::egress::fake::FakeKanata>) -> Config {
+    let egress = towa_node::egress::Egress::open(kanata, Store::open_in_memory().unwrap()).unwrap();
+    Config {
+        egress: Some(towa_node::node::EgressSettings {
+            egress,
+            link_prefix: "tw".into(),
+            ca_pem: b"-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n".to_vec(),
+            internal_host: "proxy.internal".into(),
+            tables: vec![],
+        }),
+        ..config()
+    }
 }
 
 impl Harness {

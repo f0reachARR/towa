@@ -1,0 +1,248 @@
+//! The network of a machine that goes out through kanata (docs/design/egress.md): its netns
+//! reaches the host by a veth pair, and the guest's fixed address is SNATed there to the
+//! machine's source address, which kanata knows the machine by.
+//!
+//! ```text
+//! guest 172.31.255.2 ── tap0 / gv0 172.31.255.1 ┐ netns: SNAT to 10.77.x.2
+//!                                    up0 10.77.x.2 ── <prefix><n> 10.77.x.1 (host)
+//! ```
+//!
+//! Machines without egress keep an empty netns (`check_devices` with no devices).
+
+use std::path::Path;
+
+use towa_node_proto::v1::ErrorKind;
+
+use super::disk::run;
+use super::{Failure, Result};
+use crate::egress::{Address, GUEST_CIDR, GUEST_GATEWAY, GUEST_NET};
+
+/// The host side's name: `<prefix><index in hex>`, at most 15 bytes.
+pub fn host_link(prefix: &str, addr: Address) -> String {
+    format!("{prefix}{:x}", addr.index)
+}
+
+/// The netns side of the pair.
+const UPLINK: &str = "up0";
+/// The guest's side in a Firecracker netns.
+pub const TAP: &str = "tap0";
+/// The netns side of the pair to a gVisor sandbox's own netns.
+const GV_LINK: &str = "gv0";
+pub const GUEST_MAC: &str = "06:00:ac:1f:ff:02";
+
+fn unhealthy(m: String) -> Failure {
+    Failure::retry(ErrorKind::NodeUnhealthy, m)
+}
+
+fn netns_exists(ns: &str) -> bool {
+    Path::new("/var/run/netns").join(ns).exists()
+}
+
+/// The links of a netns, without the loopback.
+async fn links(ns: &str) -> Result<Vec<String>> {
+    let out = run("ip", &["-n", ns, "-o", "link", "show"]).await?;
+    Ok(out
+        .lines()
+        .filter_map(|l| l.split(':').nth(1))
+        .map(|n| n.trim().split('@').next().unwrap_or("").to_owned())
+        .filter(|n| !n.is_empty() && n != "lo")
+        .collect())
+}
+
+/// Isolation, checked at every start: the netns has exactly `want` besides the loopback.
+pub async fn check_devices(ns: &str, want: &[&str]) -> Result<()> {
+    let mut have = links(ns).await?;
+    have.sort();
+    let mut want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+    want.sort();
+    if have != want {
+        return Err(unhealthy(format!(
+            "netns {ns} has [{}], not [{}]",
+            have.join(", "),
+            want.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// The uplink and the SNAT of a machine's netns (made already, empty but for `lo`).
+async fn uplink(ns: &str, prefix: &str, addr: Address) -> Result<()> {
+    let host = host_link(prefix, addr);
+    if host.len() > 15 {
+        return Err(Failure::permanent(
+            ErrorKind::InvalidSpec,
+            format!("{host}: interface names are at most 15 bytes (shorten the prefix)"),
+        ));
+    }
+    // A pair left by an earlier start goes first (its netns is gone, or this one).
+    let _ = run("ip", &["link", "del", &host]).await;
+    run(
+        "ip",
+        &[
+            "link", "add", &host, "type", "veth", "peer", "name", UPLINK, "netns", ns,
+        ],
+    )
+    .await?;
+    let host_cidr = format!("{}/30", addr.host());
+    run("ip", &["addr", "add", &host_cidr, "dev", &host]).await?;
+    // No IPv6 on the host side: kanata's rules drop it, and no address to reach.
+    let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{host}/disable_ipv6"), "1");
+    run("ip", &["link", "set", &host, "up"]).await?;
+    let up_cidr = format!("{}/30", addr.source());
+    run("ip", &["-n", ns, "link", "set", "lo", "up"]).await?;
+    run("ip", &["-n", ns, "addr", "add", &up_cidr, "dev", UPLINK]).await?;
+    run("ip", &["-n", ns, "link", "set", UPLINK, "up"]).await?;
+    let gw = addr.host().to_string();
+    run("ip", &["-n", ns, "route", "add", "default", "via", &gw]).await?;
+    run(
+        "ip",
+        &[
+            "netns",
+            "exec",
+            ns,
+            "sysctl",
+            "-qw",
+            "net.ipv4.ip_forward=1",
+        ],
+    )
+    .await?;
+    let src = addr.source().to_string();
+    let rules = format!(
+        "table ip towa {{ chain post {{ type nat hook postrouting priority srcnat; policy accept; \
+         ip saddr {GUEST_NET} oifname \"{UPLINK}\" snat to {src} }} }}"
+    );
+    run("ip", &["netns", "exec", ns, "nft", &rules]).await?;
+    Ok(())
+}
+
+/// A Firecracker machine's network: the uplink, and a tap owned by the jailed user.
+pub async fn attach_firecracker(ns: &str, prefix: &str, addr: Address, uid: u32) -> Result<()> {
+    check_devices(ns, &[]).await?;
+    uplink(ns, prefix, addr).await?;
+    let uid = uid.to_string();
+    run(
+        "ip",
+        &["-n", ns, "tuntap", "add", TAP, "mode", "tap", "user", &uid],
+    )
+    .await?;
+    let gw = format!("{GUEST_GATEWAY}/24");
+    run("ip", &["-n", ns, "addr", "add", &gw, "dev", TAP]).await?;
+    run("ip", &["-n", ns, "link", "set", TAP, "up"]).await?;
+    check_devices(ns, &[UPLINK, TAP]).await
+}
+
+/// The netns a gVisor sandbox runs in, inside the machine's netns: runsc takes its `eth0` into
+/// the sandbox's own network stack.
+pub fn sandbox_netns(ns: &str) -> String {
+    format!("{ns}-g")
+}
+
+/// A gVisor machine's network: the uplink, and the sandbox's netns with `eth0` at the guest's
+/// fixed address. The machine's netns is made here.
+pub async fn attach_gvisor(ns: &str, prefix: &str, addr: Address) -> Result<()> {
+    detach(ns).await?;
+    run("ip", &["netns", "add", ns]).await?;
+    let inner = sandbox_netns(ns);
+    run("ip", &["netns", "add", &inner]).await?;
+    uplink(ns, prefix, addr).await?;
+    run(
+        "ip",
+        &[
+            "-n", ns, "link", "add", GV_LINK, "type", "veth", "peer", "name", "eth0", "netns",
+            &inner,
+        ],
+    )
+    .await?;
+    let gw = format!("{GUEST_GATEWAY}/24");
+    run("ip", &["-n", ns, "addr", "add", &gw, "dev", GV_LINK]).await?;
+    run("ip", &["-n", ns, "link", "set", GV_LINK, "up"]).await?;
+    run("ip", &["-n", &inner, "link", "set", "lo", "up"]).await?;
+    run(
+        "ip",
+        &["-n", &inner, "link", "set", "eth0", "address", GUEST_MAC],
+    )
+    .await?;
+    run(
+        "ip",
+        &["-n", &inner, "addr", "add", GUEST_CIDR, "dev", "eth0"],
+    )
+    .await?;
+    run("ip", &["-n", &inner, "link", "set", "eth0", "up"]).await?;
+    run(
+        "ip",
+        &[
+            "-n",
+            &inner,
+            "route",
+            "add",
+            "default",
+            "via",
+            GUEST_GATEWAY,
+        ],
+    )
+    .await?;
+    check_devices(ns, &[UPLINK, GV_LINK]).await?;
+    check_devices(&inner, &["eth0"]).await
+}
+
+/// Removes a machine's netns (and with it the pair to the host) and a sandbox's inner one.
+pub async fn detach(ns: &str) -> Result<()> {
+    let inner = sandbox_netns(ns);
+    if netns_exists(&inner) {
+        run("ip", &["netns", "del", &inner]).await?;
+    }
+    if netns_exists(ns) {
+        run("ip", &["netns", "del", ns]).await?;
+    }
+    Ok(())
+}
+
+/// The host's rules for the machines' links (`<prefix>*`), checked at every start of a machine
+/// with egress: kanata's interception (from `kanata nft-rules`) and towa's own table, which
+/// drops whatever the machines' links would forward, so that traffic kanata does not take
+/// is dropped, not sent out.
+pub fn towa_rules(table: &str, prefix: &str, kanata_ports: &[u16]) -> String {
+    let ports = kanata_ports
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "table inet {table}\n\
+         delete table inet {table}\n\
+         table inet {table} {{\n\
+         \x20 chain input {{ type filter hook input priority filter - 1; policy accept;\n\
+         \x20   iifname \"{prefix}*\" ct state established,related accept\n\
+         \x20   iifname \"{prefix}*\" meta l4proto {{ tcp, udp }} th dport {{ {ports} }} accept\n\
+         \x20   iifname \"{prefix}*\" counter drop\n\
+         \x20 }}\n\
+         \x20 chain forward {{ type filter hook forward priority filter - 1; policy accept;\n\
+         \x20   iifname \"{prefix}*\" counter drop\n\
+         \x20   oifname \"{prefix}*\" ct state established,related accept\n\
+         \x20   oifname \"{prefix}*\" counter drop\n\
+         \x20 }}\n\
+         }}\n"
+    )
+}
+
+/// Whether a table is loaded.
+pub async fn has_table(family_table: &str) -> bool {
+    let mut parts = family_table.split_whitespace();
+    let (Some(family), Some(table)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    run("nft", &["list", "table", family, table]).await.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_and_rules() {
+        assert_eq!(host_link("tw", Address { index: 0x3fff }), "tw3fff");
+        let r = towa_rules("towa-egress", "tw", &[8000, 8053]);
+        assert!(r.contains("iifname \"tw*\" counter drop"), "{r}");
+        assert!(r.contains("th dport { 8000, 8053 } accept"), "{r}");
+    }
+}

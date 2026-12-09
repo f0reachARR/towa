@@ -2,6 +2,7 @@
 //! towa-api declares. See `docs/design/protocols.md`.
 
 pub mod data;
+pub mod egress;
 pub mod events;
 pub mod node;
 pub mod runtime;

@@ -396,7 +396,7 @@ impl Firecracker {
         Ok(())
     }
 
-    async fn configure_and_boot(&self, sock: &Path, spec: &MachineSpec) -> Result<()> {
+    async fn configure_and_boot(&self, sock: &Path, spec: &MachineSpec, net: bool) -> Result<()> {
         let res = spec.resources.unwrap_or_default();
         api(
             sock,
@@ -435,6 +435,19 @@ impl Firecracker {
         )
         .await?;
         api(sock, "PUT", "/entropy", &json!({})).await?;
+        if net {
+            api(
+                sock,
+                "PUT",
+                "/network-interfaces/eth0",
+                &json!({
+                    "iface_id": "eth0",
+                    "host_dev_name": super::net::TAP,
+                    "guest_mac": super::net::GUEST_MAC,
+                }),
+            )
+            .await?;
+        }
         api(
             sock,
             "PUT",
@@ -551,7 +564,7 @@ impl Runtime for Firecracker {
     fn class(&self) -> RuntimeClass {
         RuntimeClass {
             name: self.cfg.class.clone(),
-            capabilities: vec![],
+            capabilities: vec![crate::node::CAP_EGRESS_MANAGED.into()],
             fingerprint: format!("firecracker:{}", self.cfg.firecracker.display()),
         }
     }
@@ -576,7 +589,7 @@ impl Runtime for Firecracker {
         disk::create_machine_disk(&self.pool, spec).await
     }
 
-    async fn start(&self, spec: &MachineSpec) -> Result<()> {
+    async fn start(&self, spec: &MachineSpec, net: Option<&super::Net>) -> Result<()> {
         if self.running_jail(&spec.id).await?.is_some() {
             return Ok(());
         }
@@ -593,6 +606,9 @@ impl Runtime for Firecracker {
 
         let boot = async {
             self.ensure_netns(&jail).await?;
+            if let Some(n) = net {
+                super::net::attach_firecracker(&jail, &n.link_prefix, n.addr, uid).await?;
+            }
             disk::ensure_parent_cgroup(&self.cfg.prefix)?;
             let disk = self.pool.activate(thin_id, sectors).await?;
             let root = self.jail_root(&jail);
@@ -607,7 +623,7 @@ impl Runtime for Firecracker {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             self.check_isolated(&jail)?;
-            self.configure_and_boot(&sock, spec).await?;
+            self.configure_and_boot(&sock, spec, net.is_some()).await?;
             self.wait_for_agent(&jail, &spec.id).await
         };
         match boot.await {

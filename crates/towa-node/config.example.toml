@@ -41,3 +41,14 @@ agent = "/opt/towa/guest/towa-guest-agent"
 # Root only (made 0700): runsc's state, the mounted disks, the sockets.
 base_dir = "/srv/towa/gvisor"
 log_dir = "/var/log/towa-node/machines"
+
+# Machines that go out through kanata (stage 1e, docs/design/egress.md). kanata runs as a
+# service of its own; its settings must have private.own = ["10.77.0.0/16"] and keep denials.
+# [egress]
+# kanata_socket = "/run/kanata/admin.sock"
+# kanata_ca = "/var/lib/kanata/ca.pem"
+# kanata = "/usr/local/bin/kanata"          # towa-node loads `kanata nft-rules` at start
+# kanata_settings = "/etc/kanata/kanata.toml"
+# kanata_ports = [8000, 8080, 8443, 5353]   # kanata's listeners the interception sends traffic to
+# internal_host = "proxy.internal"
+# link_prefix = "tw"                        # host-side links are tw<n>

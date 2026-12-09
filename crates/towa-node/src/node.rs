@@ -36,6 +36,34 @@ pub struct Config {
     pub event_history: usize,
     /// The data plane's address, told to towa-api in Hello.
     pub data_endpoint: String,
+    /// Machines that go out through kanata (stage 1e); without it, `EgressMode::Managed` is
+    /// refused.
+    pub egress: Option<EgressSettings>,
+}
+
+/// The node's egress: kanata, and what a machine's start needs.
+#[derive(Clone)]
+pub struct EgressSettings {
+    pub egress: crate::egress::Egress,
+    /// The machines' host-side links start with this.
+    pub link_prefix: String,
+    /// kanata's CA, put in each guest's trust stores.
+    pub ca_pem: Vec<u8>,
+    /// kanata's name for its own endpoints (`proxy.internal`).
+    pub internal_host: String,
+    /// nftables tables (`family name`) that must be loaded before a machine with egress
+    /// starts: kanata's interception and towa's own drops.
+    pub tables: Vec<String>,
+}
+
+impl std::fmt::Debug for EgressSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EgressSettings")
+            .field("link_prefix", &self.link_prefix)
+            .field("internal_host", &self.internal_host)
+            .field("tables", &self.tables)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Config {
@@ -53,6 +81,7 @@ impl Default for Config {
             operation_retention: Duration::from_secs(3600),
             event_history: 4096,
             data_endpoint: String::new(),
+            egress: None,
         }
     }
 }
@@ -184,6 +213,9 @@ impl Node {
                 shutdown: watch::channel(false).0,
             }),
         };
+        if let Some(e) = &node.inner.config.egress {
+            node.spawn(e.egress.clone().run());
+        }
         for r in records.iter().filter(|r| !r.deleted) {
             node.spawn_reconciler(r.id());
         }
@@ -223,11 +255,11 @@ impl Node {
         HelloResponse {
             node_id: self.inner.node_id.clone(),
             node_version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec![
-                "image.import.oci".into(),
-                "data.exec.tty".into(),
-                "data.files".into(),
-            ],
+            capabilities: ["image.import.oci", "data.exec.tty", "data.files"]
+                .into_iter()
+                .chain(self.inner.config.egress.as_ref().map(|_| "egress"))
+                .map(str::to_owned)
+                .collect(),
             runtime_classes: classes,
             storage: Some(StorageInfo {
                 capabilities: self.inner.config.storage_capabilities.clone(),
@@ -322,10 +354,11 @@ impl Node {
         let mode = spec.network.as_ref().map(|n| n.mode()).unwrap_or_default();
         match mode {
             EgressMode::None => {}
+            EgressMode::Managed if self.inner.config.egress.is_some() => {}
             EgressMode::Managed => {
                 return Err(err(
                     ErrorKind::Unsupported,
-                    "managed egress is not available yet",
+                    "the node has no egress (kanata) configured",
                 ));
             }
             EgressMode::Unspecified => {
@@ -541,7 +574,7 @@ impl Node {
         machines.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(NodeState {
             revision: st.store.revision().map_err(internal)?,
-            node: Some(node_status(&st)),
+            node: Some(node_status(&st, &self.inner.config)),
             machines,
             images: st.store.images().map_err(internal)?,
             operations,
@@ -756,10 +789,37 @@ impl Node {
                 }
                 Action::Start => {
                     self.reserve_start(&record.spec)?;
-                    rt.start(&record.spec).await
+                    let net = match self.egress_of(&record.spec) {
+                        None => None,
+                        Some(e) => match self.egress_attach(e, id).await {
+                            Ok(Some(n)) => Some(n),
+                            Ok(None) => {
+                                self.state().reserved.remove(id);
+                                return Ok(Step::Waiting("EgressPending"));
+                            }
+                            Err(f) => {
+                                self.state().reserved.remove(id);
+                                return Err(f);
+                            }
+                        },
+                    };
+                    match rt.start(&record.spec, net.as_ref()).await {
+                        Ok(()) => match (&net, self.egress_of(&record.spec)) {
+                            (Some(n), Some(e)) => self.egress_configure(&rt, e, id, n).await,
+                            _ => Ok(()),
+                        },
+                        Err(f) => Err(f),
+                    }
                 }
                 Action::Stop => rt.stop(id).await,
-                Action::Delete => rt.delete(id).await,
+                Action::Delete => match rt.delete(id).await {
+                    Ok(()) => match &self.inner.config.egress {
+                        // The address goes once kanata no longer has the machine.
+                        Some(e) => e.egress.detach(id).await,
+                        None => Ok(()),
+                    },
+                    Err(f) => Err(f),
+                },
             };
             let seen = rt.observe(id).await;
             if let Ok(o) = seen {
@@ -775,6 +835,173 @@ impl Node {
             ErrorKind::Internal,
             "the machine did not settle in the desired state",
         ))
+    }
+
+    /// The node's egress, if the machine goes out through it.
+    fn egress_of(&self, spec: &MachineSpec) -> Option<&EgressSettings> {
+        let managed = spec.network.as_ref().map(|n| n.mode()) == Some(EgressMode::Managed);
+        if managed {
+            self.inner.config.egress.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// The host's rules are there and kanata has the machine as a client. None while the
+    /// egress configuration does not name the machine.
+    async fn egress_attach(
+        &self,
+        e: &EgressSettings,
+        id: &str,
+    ) -> Result<Option<crate::runtime::Net>, Failure> {
+        for t in &e.tables {
+            if !crate::runtime::net::has_table(t).await {
+                return Err(Failure::retry(
+                    ErrorKind::NodeUnhealthy,
+                    format!(
+                        "the nftables table {t} is not loaded: machines with egress do not start"
+                    ),
+                ));
+            }
+        }
+        Ok(e.egress.attach(id).await?.map(|addr| crate::runtime::Net {
+            addr,
+            link_prefix: e.link_prefix.clone(),
+        }))
+    }
+
+    /// Configures the guest of a machine just started with egress, and checks from inside that
+    /// kanata takes its traffic as the machine's. On failure the machine is stopped: it is not
+    /// running until this holds.
+    async fn egress_configure(
+        &self,
+        rt: &Arc<dyn Runtime>,
+        e: &EgressSettings,
+        id: &str,
+        net: &crate::runtime::Net,
+    ) -> Result<(), Failure> {
+        use towa_guest_proto::v1 as guest;
+        let check = async {
+            let caps = rt.guest_capabilities(id).await?;
+            if !caps.iter().any(|c| c == "egress") {
+                return Err(Failure::permanent(
+                    ErrorKind::Unsupported,
+                    "the guest agent does not know egress (too old)",
+                ));
+            }
+            let reply = rt
+                .configure(
+                    id,
+                    guest::ConfigureRequest {
+                        network: Some(guest::Network {
+                            address_cidr: crate::egress::GUEST_CIDR.into(),
+                            gateway: crate::egress::GUEST_GATEWAY.into(),
+                            mtu: 0,
+                        }),
+                        dns: Some(guest::Dns {
+                            nameservers: vec![net.addr.host().to_string()],
+                            search: vec![],
+                        }),
+                        ca: Some(guest::CaBundle {
+                            pem: e.ca_pem.clone(),
+                        }),
+                        egress_proxy: e.internal_host.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            if reply.egress_client != id {
+                return Err(Failure::retry(
+                    ErrorKind::NodeUnhealthy,
+                    format!(
+                        "kanata takes the machine's traffic as {:?}, not as the machine: \
+                         is the interception in place?",
+                        reply.egress_client
+                    ),
+                ));
+            }
+            Ok(())
+        };
+        match check.await {
+            Ok(()) => Ok(()),
+            Err(f) => {
+                if let Err(s) = rt.stop(id).await {
+                    tracing::warn!(machine = %id, error = %s.detail.message, "stopping after a failed egress check");
+                }
+                Err(f)
+            }
+        }
+    }
+
+    // ---- egress ----
+
+    /// Takes the node's egress configuration.
+    pub fn put_egress(
+        &self,
+        config: towa_node_proto::v1::EgressConfig,
+    ) -> Result<u64, ErrorDetail> {
+        let Some(e) = &self.inner.config.egress else {
+            return Err(err(
+                ErrorKind::Unsupported,
+                "the node has no egress (kanata) configured",
+            ));
+        };
+        let v = e
+            .egress
+            .put(config)
+            .map_err(|m| err(ErrorKind::InvalidSpec, m))?;
+        // Machines waiting for it go on.
+        self.wake_all();
+        let mut st = self.state();
+        let revision = match st.store.write(|tx| Ok(tx.bump())) {
+            Ok(r) => r,
+            Err(e) => return Err(internal(e)),
+        };
+        let status = node_status(&st, &self.inner.config);
+        Self::emit(&mut st, revision, event::Object::Node(status));
+        Ok(v)
+    }
+
+    /// Denials kanata kept, after a cursor.
+    pub async fn read_denials(
+        &self,
+        req: towa_node_proto::v1::ReadDenialsRequest,
+    ) -> Result<towa_node_proto::v1::ReadDenialsResponse, ErrorDetail> {
+        let Some(e) = &self.inner.config.egress else {
+            return Err(err(
+                ErrorKind::Unsupported,
+                "the node has no egress (kanata) configured",
+            ));
+        };
+        let limit = if req.limit == 0 {
+            100
+        } else {
+            req.limit.min(1000)
+        };
+        let page = e
+            .egress
+            .kanata()
+            .denials(req.after, limit, req.wait_secs.min(60))
+            .await
+            .map_err(|m| err(ErrorKind::Internal, m))?;
+        let store = page["store"].as_str().unwrap_or_default().to_owned();
+        let records = page["records"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| towa_node_proto::v1::Denial {
+                seq: r["seq"].as_u64().unwrap_or(0),
+                at_unix_ms: r["at_ms"].as_i64().unwrap_or(0),
+                client: r["client"].as_str().unwrap_or_default().to_owned(),
+                record_json: r["record"].to_string(),
+            })
+            .collect();
+        Ok(towa_node_proto::v1::ReadDenialsResponse {
+            store,
+            oldest: page["oldest"].as_u64().unwrap_or(0),
+            next: page["next"].as_u64().unwrap_or(req.after),
+            records,
+        })
     }
 
     async fn refresh_phase(&self, record: &MachineRecord) {
@@ -1180,10 +1407,11 @@ fn allocated(st: &State) -> Capacity {
     used
 }
 
-fn node_status(st: &State) -> NodeStatus {
+fn node_status(st: &State, config: &Config) -> NodeStatus {
     NodeStatus {
         conditions: vec![],
         allocated: Some(allocated(st)),
+        egress: config.egress.as_ref().map(|e| e.egress.status()),
     }
 }
 

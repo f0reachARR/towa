@@ -57,6 +57,9 @@ message ConfigureRequest {
   CaBundle ca = 5;
   map<string, string> env = 6;       // 以後の exec に足す環境変数（プレースホルダーを含む）。
   repeated File files = 7;           // ファイルの形のプレースホルダーなど。/run の下だけ。
+  // egress を通すマシンで、kanata の内部の名前（例："proxy.internal"）。ゲストはここから
+  // whoami とプレースホルダーを読み、プレースホルダーを slot の hints.env の名前で exec の環境変数に足す。
+  string egress_proxy = 8;
 }
 
 message Network {
@@ -81,7 +84,10 @@ message File {
   string owner = 4;                  // 空なら root。
 }
 
-message ConfigureResponse {}
+message ConfigureResponse {
+  string egress_client = 1;          // egress_proxy の whoami が返したクライアントの名前。
+  repeated string egress_env = 2;    // exec に足した環境変数の名前（値は返さない）。
+}
 
 message NotifyRestoredRequest {
   RestoreReason reason = 1;
