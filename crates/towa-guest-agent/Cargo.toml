@@ -1,0 +1,19 @@
+[package]
+name = "towa-guest-agent"
+description = "towa-guest-agent: runs inside each machine and answers towa-node over the guest protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libc = "0.2.191"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-stream = "0.1.19"
+tonic = "0.14.9"
+towa-guest-proto = { version = "0.0.0", path = "../towa-guest-proto" }
+tracing = "0.1.44"
+uuid = { version = "1.29.3", features = ["v4"] }

@@ -69,6 +69,18 @@ exec、PTY セッション、ファイル、ポートの転送は、マシンの
 段階 1a では、試験用のクライアントが exec だけを使う（[`data.proto`](../../proto/towa/node/v1/data.proto)）。
 exec の流れの最初のメッセージは、新しく始める `start` か、切断のあとに出力の位置を指定して続きを読む `attach` のどちらかにする。
 
+towa-node は exec の状態を持たず、トークンとマシンを確かめてから流れを towa-guest-agent に中継する。
+exec の ID と出力のバッファは towa-guest-agent が持つので、exec は接続が切れても、towa-node が再起動しても動き続ける。
+exec の流れの約束は次のとおりである。
+
+- 段階 1a のトークンは、試験用の一つの固定の鍵である。ない、または違えば `UNAUTHENTICATED` で断る。
+- クライアントが送る側を閉じても、exec は終わらず、stdin も閉じない。stdin を閉じるのは `close_stdin` だけである。
+- stdout と stderr の位置は、それぞれの流れにプロセスが書いたバイトの通し番号で、互いに独立している。出力の末尾より先の位置を求める `attach` は `INVALID_ARGUMENT` で断る。
+- `exit` は最後のメッセージで、両方の出力を出し切ってから送る。プロセスが終わったあとも、残したものが出力の管を開けたままなら、1 秒待って打ち切る。
+- 終わった exec にも `attach` でき、残りの出力と `exit` を返す。終わった exec は、マシンごとに新しいものから一定の数だけ残す。
+- マシンが止まると、開いている流れは `GUEST_UNREACHABLE` で終わり、そのマシンの exec はすべて消える。そのあとの `attach` は `EXEC_NOT_FOUND` になる。
+- `signal` は、exec のプロセスと、それが始めたもの（同じプロセスグループ）に送る。
+
 ### ノードの実装の詳細を出さない
 
 メッセージには、Firecracker、gVisor、dm-thin、jailer、netns の言葉を出さない。
@@ -94,10 +106,16 @@ exec の流れの最初のメッセージは、新しく始める `start` か、
 | `NO_CAPACITY` | メモリ、ディスク、アドレスが足りない |
 | `IMAGE_NOT_FOUND` | ノードが持っていない Image（`DELETING` のものを含む） |
 | `NODE_UNHEALTHY` | ストレージが読み込み専用になっているなど、ノードが新しい仕事を受けられない |
-| `GUEST_UNREACHABLE` | ゲストが応答しない（報告の `conditions` にも出す） |
+| `GUEST_UNREACHABLE` | ゲストが応答しない、ゲストとの接続が切れた（報告の `conditions` にも出す） |
 | `REVISION_EXPIRED` | `Watch` の `from_revision` が古すぎる |
 | `SOURCE_UNAVAILABLE` | Image の取り込み元に届かない、見つからない |
 | `INTERNAL` | 上のどれにも当たらない、ノードの中の失敗 |
+| `MACHINE_NOT_FOUND` | `Data`：記録にないマシン、消したマシン |
+| `MACHINE_NOT_RUNNING` | `Data`：動いていないマシン |
+| `EXEC_NOT_FOUND` | `Data`：attach した exec がない（マシンの停止で消えたなど） |
+| `SPAWN_FAILED` | `Data`：コマンドが見つからない、ユーザーがいないなど |
+| `INVALID_ARGUMENT` | `Data`：要求が不正（最初のメッセージが start でも attach でもない、出力の末尾より先の位置など） |
+| `UNAUTHENTICATED` | `Data`：トークンがない、または違う |
 
 ゲストのプロトコルも同じ形の誤り（`towa.guest.v1.ErrorDetail`）を持つ。
 

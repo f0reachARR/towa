@@ -26,7 +26,8 @@ pub mod v1 {
                 | ErrorKind::MachineNotRunning
                 | ErrorKind::SpawnFailed
                 | ErrorKind::NotDeleted => Code::FailedPrecondition,
-                ErrorKind::InvalidSpec => Code::InvalidArgument,
+                ErrorKind::InvalidSpec | ErrorKind::InvalidArgument => Code::InvalidArgument,
+                ErrorKind::Unauthenticated => Code::Unauthenticated,
                 ErrorKind::NoCapacity => Code::ResourceExhausted,
                 ErrorKind::ImageNotFound | ErrorKind::MachineNotFound | ErrorKind::ExecNotFound => {
                     Code::NotFound

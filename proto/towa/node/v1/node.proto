@@ -303,4 +303,6 @@ enum ErrorKind {
   ERROR_KIND_EXEC_NOT_FOUND = 16;    // attach した exec_id がない。
   ERROR_KIND_SPAWN_FAILED = 17;      // コマンドが見つからない、ユーザーがいないなど。
   ERROR_KIND_NOT_DELETED = 18;       // 消し終えていないマシンを ForgetMachine しようとした。
+  ERROR_KIND_INVALID_ARGUMENT = 19;  // Data の要求が不正（最初のメッセージが start でも attach でもないなど）。
+  ERROR_KIND_UNAUTHENTICATED = 20;   // Data のトークンがない、または違う。
 }

@@ -3,11 +3,21 @@
 //! The state lives in the fake, not in towa-node, so a test can drop a node
 //! and start a new one on the same fake to play a towa-node restart while the
 //! machines keep running.
+//!
+//! A running fake machine has a real towa-guest-agent exec table, served
+//! over the guest protocol on an in-memory connection, with its processes on
+//! the host. Exec then means what it means in a real machine (exit codes,
+//! signals, stdin), and the same exec tests can run on Firecracker.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use hyper_util::rt::TokioIo;
+use tokio::task::AbortHandle;
+use tonic::transport::{Channel, Endpoint, Server, Uri};
+use towa_guest_agent::exec::{self, Execs};
+use towa_guest_agent::service::GuestService;
 use towa_node_proto::v1::{ErrorKind, Image, MachineSpec, OciSource, RuntimeClass};
 
 use super::{Failure, ImageBackend, Imported, Observed, Result, Runtime};
@@ -21,6 +31,25 @@ pub struct FakeRuntime {
     /// The spec of the last start of each machine.
     started_with: Mutex<HashMap<String, MachineSpec>>,
     starts: std::sync::atomic::AtomicUsize,
+    guests: Mutex<HashMap<String, FakeGuest>>,
+    exec_config: Mutex<exec::Config>,
+}
+
+/// The guest side of a running fake machine.
+struct FakeGuest {
+    execs: Execs,
+    /// Open connections, cut when the machine stops.
+    connections: Vec<AbortHandle>,
+}
+
+impl FakeGuest {
+    /// Cuts the connections first, as a machine that powers off does.
+    fn stop(self) {
+        for c in self.connections {
+            c.abort();
+        }
+        self.execs.kill_all();
+    }
 }
 
 impl FakeRuntime {
@@ -53,10 +82,22 @@ impl FakeRuntime {
         self.started_with.lock().unwrap().get(id).cloned()
     }
 
+    /// The exec settings of machines started from now on.
+    pub fn set_exec_config(&self, config: exec::Config) {
+        *self.exec_config.lock().unwrap() = config;
+    }
+
     /// Plays a machine dying behind towa-node's back.
     pub fn crash(&self, id: &str) {
         if let Some(o) = self.machines.lock().unwrap().get_mut(id) {
             *o = Observed::Stopped;
+        }
+        self.stop_guest(id);
+    }
+
+    fn stop_guest(&self, id: &str) {
+        if let Some(g) = self.guests.lock().unwrap().remove(id) {
+            g.stop();
         }
     }
 }
@@ -95,6 +136,18 @@ impl Runtime for FakeRuntime {
                 return Err(Failure::retry(ErrorKind::Internal, "start before create"));
             }
         }
+        drop(m);
+        let execs = Execs::new(self.exec_config.lock().unwrap().clone());
+        let old = self.guests.lock().unwrap().insert(
+            spec.id.clone(),
+            FakeGuest {
+                execs,
+                connections: vec![],
+            },
+        );
+        if let Some(old) = old {
+            old.stop();
+        }
         self.started_with
             .lock()
             .unwrap()
@@ -108,6 +161,7 @@ impl Runtime for FakeRuntime {
         if let Some(o) = self.machines.lock().unwrap().get_mut(id) {
             *o = Observed::Stopped;
         }
+        self.stop_guest(id);
         Ok(())
     }
 
@@ -118,6 +172,45 @@ impl Runtime for FakeRuntime {
         }
         m.remove(id);
         Ok(())
+    }
+
+    async fn guest(&self, id: &str) -> Result<Channel> {
+        // client <-> wire <-> server: aborting the wire cuts the connection
+        // for both sides, whatever tasks the server spawned.
+        let (client, wire_a) = tokio::io::duplex(64 * 1024);
+        let (mut wire_b, server) = tokio::io::duplex(64 * 1024);
+        {
+            let mut guests = self.guests.lock().unwrap();
+            let Some(g) = guests.get_mut(id) else {
+                return Err(Failure::retry(
+                    ErrorKind::GuestUnreachable,
+                    "the machine is not running",
+                ));
+            };
+            let service = GuestService::new(g.execs.clone()).into_server();
+            let serve = Server::builder()
+                .add_service(service)
+                .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(server)));
+            tokio::spawn(serve);
+            let wire = tokio::spawn(async move {
+                let mut wire_a = wire_a;
+                let _ = tokio::io::copy_bidirectional(&mut wire_a, &mut wire_b).await;
+            });
+            g.connections.retain(|c| !c.is_finished());
+            g.connections.push(wire.abort_handle());
+        }
+        let mut client = Some(client);
+        Endpoint::from_static("http://guest")
+            .connect_with_connector(tower::service_fn(move |_: Uri| {
+                let client = client.take();
+                async move {
+                    client
+                        .map(TokioIo::new)
+                        .ok_or_else(|| std::io::Error::other("the connection was used"))
+                }
+            }))
+            .await
+            .map_err(|e| Failure::retry(ErrorKind::GuestUnreachable, e.to_string()))
     }
 }
 

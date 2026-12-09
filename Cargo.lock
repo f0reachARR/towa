@@ -1045,6 +1045,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "towa-guest-agent"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "towa-guest-proto",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "towa-guest-proto"
 version = "0.0.0"
 dependencies = [
@@ -1060,6 +1073,7 @@ name = "towa-node"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "hyper-util",
  "prost",
  "prost-types",
  "rusqlite",
@@ -1068,7 +1082,10 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+ "towa-guest-agent",
+ "towa-guest-proto",
  "towa-node-proto",
+ "tower",
  "tracing",
  "uuid",
 ]

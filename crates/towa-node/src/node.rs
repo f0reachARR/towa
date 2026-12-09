@@ -464,6 +464,28 @@ impl Node {
         Ok(())
     }
 
+    /// The runtime of a running machine, for the data plane. Does not go
+    /// through the reconciler: exec does not change what is declared.
+    pub fn running(&self, id: &str) -> Result<Arc<dyn Runtime>, ErrorDetail> {
+        let st = self.state();
+        let record = st.store.machine(id).map_err(internal)?;
+        let Some(record) = record.filter(|r| !r.deleted) else {
+            return Err(err(ErrorKind::MachineNotFound, format!("no machine {id}")));
+        };
+        let phase = st.statuses.get(id).map(|s| s.phase());
+        if phase != Some(Phase::Running) {
+            return Err(err(
+                ErrorKind::MachineNotRunning,
+                format!("machine {id} is not running"),
+            ));
+        }
+        self.inner
+            .runtimes
+            .get(&record.spec.runtime_class)
+            .cloned()
+            .ok_or_else(|| err(ErrorKind::Internal, "the machine's runtime class is gone"))
+    }
+
     // ---- reporting ----
 
     pub fn get_state(&self) -> Result<NodeState, ErrorDetail> {

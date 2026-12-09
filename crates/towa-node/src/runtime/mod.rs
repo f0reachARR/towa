@@ -64,6 +64,11 @@ pub trait Runtime: Send + Sync + 'static {
 
     /// Removes everything of a stopped machine. Idempotent.
     async fn delete(&self, id: &str) -> Result<()>;
+
+    /// A new connection to towa-guest-agent in a running machine (vsock for
+    /// Firecracker, a Unix socket for gVisor). The connection breaks when the
+    /// machine stops.
+    async fn guest(&self, id: &str) -> Result<tonic::transport::Channel>;
 }
 
 /// The result of importing an image.
