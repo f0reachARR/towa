@@ -588,6 +588,24 @@ async fn lives_its_whole_life(class: &'static str) {
     );
     assert_eq!(exec_out(&mut h, &["echo", "still"]).await, "still\n");
 
+    // A PTY opens and becomes a controlling terminal (what PTY sessions
+    // rely on): util-linux's script runs a shell on a new one.
+    let pty = exec_out(
+        &mut h,
+        &[
+            "script",
+            "-qec",
+            "tty; test -t 0 && echo ctty; ps -o tty= -p $$",
+            "/dev/null",
+        ],
+    )
+    .await;
+    eprintln!("{class}: pty: {pty:?}");
+    assert!(
+        pty.contains("/dev/pts/") && pty.contains("ctty") && pty.contains("pts/"),
+        "{class}: {pty:?}"
+    );
+
     // Users from the Image's passwd.
     let as_user = |user: &str| {
         exec_request::Msg::Start(ExecStart {
@@ -1705,4 +1723,43 @@ async fn a_sandbox_cannot_redirect_its_agent_socket() {
         "towa-node followed the link"
     );
     accepting.abort();
+}
+
+/// The step that fails now and then (2 GiB written and synced from a 512
+/// MiB VM), again and again in one boot, to find out why. Run with
+/// TOWA_FC_REPEAT=<times>.
+#[tokio::test]
+async fn large_writes_repeat() {
+    let Ok(times) = std::env::var("TOWA_FC_REPEAT").map(|n| n.parse::<usize>().unwrap()) else {
+        eprintln!("skipped: TOWA_FC_REPEAT is not set");
+        return;
+    };
+    if !enabled() {
+        return;
+    }
+    let mut h = Fc::new().await;
+    let image = env("TOWA_FC_IMAGE");
+    import(&mut h, "img", &format!("file://{}", image.display())).await;
+    h.put(class_spec(FC_CLASS, "m", 1, DesiredState::Running))
+        .await;
+    h.wait_machine("m", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    for i in 0..times {
+        let t = std::time::Instant::now();
+        let secs = exec_out(
+            &mut h,
+            &[
+                "sh",
+                "-c",
+                "t0=$(date +%s); dd if=/dev/zero of=/root/big bs=1M count=2048 status=progress && (while sleep 1; do echo syncing >&2; done & sync; kill $!) && rm /root/big; echo $(( $(date +%s) - t0 ))",
+            ],
+        )
+        .await;
+        eprintln!("round {i}: {}s ({:?})", secs.trim(), t.elapsed());
+    }
+    let console = h.host.console();
+    assert!(
+        !console.contains("starting it again"),
+        "the agent restarted: {console}"
+    );
 }
