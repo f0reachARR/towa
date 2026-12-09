@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage 1c's completion, on a KVM host as root: the real towa-api, towa-node
+# Stage 1c's completion (and 1d's, in 1d.sh), on a KVM host as root: the real towa-api, towa-node
 # and towa CLI. Machines of both classes keep running across SIGKILLs of
 # towa-api and of towa-node, and their states converge to what is declared.
 # Env: BIN (towa-api, towa-node, towa, towa-guest-agent, initramfs.cpio.gz),
@@ -32,13 +32,13 @@ mkdir -p $D/log
 truncate -s 64M $D/meta.img; truncate -s 16G $D/data.img
 meta=$(losetup -f --show $D/meta.img); data=$(losetup -f --show --direct-io=on $D/data.img)
 dmsetup create $P-pool --table "0 $((16*1024*1024*2)) thin-pool $meta $data 128 0"
-echo "an-e2e-test-token-long-enough" > $D/token
 
+DATA_PUB=$($BIN/towa-api keygen $D/data.key)
 cat > $D/towa-node.toml <<TOML
 state_dir = "$D/node"
 listen = "127.0.0.1:$PN"
 data_listen = "127.0.0.1:$PD"
-data_token_file = "$D/token"
+data_public_keys = ["$DATA_PUB"]
 prefix = "$P"
 [capacity]
 vcpus = 8
@@ -65,6 +65,7 @@ cat > $D/towa-api.toml <<TOML
 listen = "127.0.0.1:$PA"
 database_url = "${DB:-sqlite://$D/api.db?mode=rwc}"
 resync_secs = 2
+data_signing_key_file = "$D/data.key"
 TOML
 
 start_node() { setsid $BIN/towa-node $D/towa-node.toml >>$D/node.log 2>&1 < /dev/null & node_pid=$!; }
@@ -118,6 +119,9 @@ towa machine start $f >/dev/null; running $f 3; F=$(fpid)
 kill -9 $api_pid $node_pid; wait 2>/dev/null || true; same "after both died"
 start_node; start_api; sleep 5
 running $f 3; running $g 1; same "after both came back"
+
+# Stage 1d: terminals, files, exec, Leases.
+. "$(dirname "$0")/1d.sh"
 
 log "idle"
 # A quiet session stays up: nothing (a request timeout, say) ends it.

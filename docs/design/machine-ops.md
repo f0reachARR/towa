@@ -29,8 +29,9 @@ towa-api が落ちているあいだも、つなぎ直せるようにするた�
 発行は `POST /v1/machines/{id}/connect` で行う。
 
 - 新しい scope `machines:exec` が要る。exec もファイルも、マシンの root としての操作なので、`machines:read` や `machines:write` だけのトークンでは取れない。
-- Project の役割は member 以上とする。
-- 届かない Machine は `404` で答える。
+- Project の役割は member 以上とする。役割が足りない Machine は、ほかの API と同じく、届かない Machine と同じ `404` で答える。
+- 本文の `ops` で、許す操作を `exec` か `files` に狭められる（省くと両方）。CLI は、使う操作だけを求める。
+- 応答は `{endpoint, token, expires_ms, ops}` である。`endpoint` は、ノードが `Hello` で知らせたデータプレーンの宛先（`data_endpoint`）である。
 - 冪等キーの対象にしない（応答のトークンを記録に残さないため）。
 - 発行をイベント（`machine.connect`）にする。
 
@@ -59,7 +60,8 @@ exec と同じく、towa-guest-agent が ID と出力のバッファを持ち、
 ほかの操作（一覧、消す、移す）は exec でできる。
 
 - **読み**：位置と長さを指定し、流れで受け取る。
-- **書き**：最初のメッセージで、パス、モード、持ち主のユーザーを渡し、続けて中身を流す。towa-guest-agent は同じディレクトリの一時ファイルに書き、fsync してから rename する（途中で切れても、半端なファイルが残らない）。
+- **書き**：最初のメッセージで、パス、モード、持ち主のユーザー、中身の大きさを渡し、続けて中身を流す。towa-guest-agent は同じディレクトリの一時ファイルに書き、fsync してから rename する。届いた大きさが宣言と違えば、置き換えずに一時ファイルを消す。
+  大きさを宣言させるのは、流れの終わりだけでは、全部が届いたかを決められないためである。試験では、書きの途中でクライアントのタスクを止めると、ゲストにはふつうに終わった流れとして届き、届いたぶんだけでファイルを置き換えた。
 - **stat**：大きさ、種類、モード、持ち主、更新の時刻。
 - パスは絶対パスにする。towa-guest-agent は root として操作する（マシンの root への操作として、境界はマシンそのものである）。
 
@@ -72,8 +74,10 @@ towa-node は、マシンごとに同時に開ける流れを 64 本までにす
 
 Lease は「このマシンを使っている」という期限つきの宣言である。
 
-- `POST /v1/machines/{id}/leases`（期限の秒数と、表示用のメモ）、`PUT /v1/leases/{id}`（延長）、`DELETE /v1/leases/{id}`（返す）。Machine の表示に、期限内の Lease を並べる。
-- 期限は読むときに比べる。掃除のタスクは作らない。
+- `POST /v1/machines/{id}/leases`（期限の秒数と、表示用のメモ）、`GET /v1/machines/{id}/leases`（期限内のものの一覧）、`PUT /v1/leases/{id}`（延長）、`DELETE /v1/leases/{id}`（返す）。
+  Machine の表示には入れない。Machine の一覧のたびに Lease を引くことになり、使う側（段階 1f）もまだないためである。
+- 作る、延長する、返すには `machines:write` が、一覧には `machines:read` が要る。期限は 1 秒から 7 日まで。
+- 期限は読むときに比べる。掃除のタスクは作らない。期限の過ぎた Lease は延長できず（`409`）、作り直す。
 - 段階 1d には、Lease を使う側がない。使うのは、使われていないマシンを止める仕組み（段階 1f の suspend）である。
 - 計画にある暗黙の Lease（接続中のセッションと実行中の exec）は、使う側ができる段階 1f で、ノードに問い合わせて数える。観測した状態に流れの数を入れると、exec のたびに状態が変わり、イベントが出続けるためである。
 
@@ -82,7 +86,9 @@ Lease は「このマシンを使っている」という期限つきの宣言�
 CLI（`towa`）は、exec、シェル、ファイルの操作で、towa-api からトークンをもらってから、ノードのデータプレーンに直接つなぐ。
 段階 1c の「API だけを呼ぶ」から変わる。
 
-- `towa exec MACHINE -- ARGV...`、`towa shell MACHINE`（端末を raw にして PTY セッションを開く）、`towa attach MACHINE EXEC_ID --offset N`、`towa file get|put|stat`。
+- `towa exec MACHINE [--tty] -- ARGV...`、`towa shell MACHINE`（端末を raw にして PTY セッションを開く）、`towa attach MACHINE EXEC_ID --offset N [--tty]`、`towa file get|put|stat`、`towa lease create|list|renew|rm`。
+- PTY セッションでは、Ctrl-] でセッションを動かしたまま抜ける。抜けたときと、接続が切れたときは、続きから読むための `towa attach` のコマンド（exec の ID と位置）を表示する。
+- 終了コードは exec のものを返す（シグナルで終わったら 128 + 番号）。
 
 ## 段階 1d でやらないこと
 

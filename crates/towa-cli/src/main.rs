@@ -2,6 +2,10 @@
 //! JSON.
 //!
 //! TOWA_URL and TOWA_TOKEN (or --url and --token) say where and as whom.
+//! exec, shell, attach and file get a token from towa-api, then talk to the
+//! machine's node directly.
+
+mod data;
 
 use std::io::{BufRead, BufReader};
 
@@ -43,6 +47,34 @@ enum Cmd {
     Template(TemplateCmd),
     #[command(subcommand)]
     Machine(MachineCmd),
+    /// Runs a command in a machine; stdin, stdout and stderr are relayed.
+    /// With --tty, in a terminal of its own.
+    Exec {
+        machine: String,
+        #[arg(long, short)]
+        tty: bool,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
+    },
+    /// A shell in a terminal. Ctrl-] leaves it running.
+    Shell {
+        machine: String,
+        #[arg(long, default_value = "/bin/sh")]
+        shell: String,
+    },
+    /// Back to an exec: its output from --offset on.
+    Attach {
+        machine: String,
+        exec: String,
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+        #[arg(long, short)]
+        tty: bool,
+    },
+    #[command(subcommand)]
+    File(FileCmd),
+    #[command(subcommand)]
+    Lease(LeaseCmd),
     /// An operation by ID.
     Operation { id: String },
     /// Events; with --follow, as they come.
@@ -185,6 +217,52 @@ enum TemplateCmd {
 }
 
 #[derive(Subcommand)]
+enum FileCmd {
+    /// A file in a machine, to stdout.
+    Get {
+        machine: String,
+        path: String,
+    },
+    /// Stdin to a file in a machine (replaced whole, or not at all).
+    Put {
+        machine: String,
+        path: String,
+        /// Octal.
+        #[arg(long, default_value = "644")]
+        mode: String,
+        #[arg(long, default_value = "")]
+        user: String,
+    },
+    Stat {
+        machine: String,
+        path: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum LeaseCmd {
+    /// "In use" until it runs out or is released.
+    Create {
+        machine: String,
+        #[arg(long)]
+        ttl_secs: i64,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    List {
+        machine: String,
+    },
+    Renew {
+        id: String,
+        #[arg(long)]
+        ttl_secs: i64,
+    },
+    Rm {
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum MachineCmd {
     Create {
         project: String,
@@ -308,6 +386,27 @@ fn fail(e: impl std::fmt::Display) -> ! {
 
 const MIB: i64 = 1024 * 1024;
 
+impl Client {
+    fn access(&self, machine: &str, ops: &[&str]) -> data::Access {
+        let v = self.post_unkeyed(
+            &format!("/v1/machines/{machine}/connect"),
+            json!({"ops": ops}),
+        );
+        data::Access {
+            machine: machine.to_owned(),
+            endpoint: v["endpoint"].as_str().unwrap_or_default().to_owned(),
+            token: v["token"].as_str().unwrap_or_default().to_owned(),
+        }
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| fail(e))
+}
+
 fn main() {
     let cli = Cli::parse();
     let c = Client {
@@ -370,6 +469,41 @@ fn main() {
         Cmd::Machine(MachineCmd::Start { id }) => c.patch(&format!("/v1/machines/{id}"), json!({"desired_state": "running"})),
         Cmd::Machine(MachineCmd::Stop { id }) => c.patch(&format!("/v1/machines/{id}"), json!({"desired_state": "stopped"})),
         Cmd::Machine(MachineCmd::Rm { id }) => c.delete(&format!("/v1/machines/{id}"), false),
+        Cmd::Exec { machine, tty, argv } => {
+            let a = c.access(&machine, &["exec"]);
+            runtime().block_on(data::run(a, data::start(&machine, argv, tty), tty))
+        }
+        Cmd::Shell { machine, shell } => {
+            if !data::stdin_is_terminal() {
+                fail("shell needs a terminal; use exec for a command");
+            }
+            let a = c.access(&machine, &["exec"]);
+            runtime().block_on(data::run(a, data::start(&machine, vec![shell], true), true))
+        }
+        Cmd::Attach { machine, exec, offset, tty } => {
+            let a = c.access(&machine, &["exec"]);
+            runtime().block_on(data::run(a, data::attach(&machine, &exec, offset, tty), tty))
+        }
+        Cmd::File(FileCmd::Get { machine, path }) => {
+            let a = c.access(&machine, &["files"]);
+            runtime().block_on(data::get(a, path));
+            return;
+        }
+        Cmd::File(FileCmd::Put { machine, path, mode, user }) => {
+            let mode = u32::from_str_radix(&mode, 8).unwrap_or_else(|_| fail("--mode is octal"));
+            let a = c.access(&machine, &["files"]);
+            json!({"size": runtime().block_on(data::put(a, path, mode, user))})
+        }
+        Cmd::File(FileCmd::Stat { machine, path }) => {
+            let a = c.access(&machine, &["files"]);
+            runtime().block_on(data::stat(a, path))
+        }
+        Cmd::Lease(LeaseCmd::Create { machine, ttl_secs, note }) => {
+            c.post_unkeyed(&format!("/v1/machines/{machine}/leases"), json!({"ttl_secs": ttl_secs, "note": note}))
+        }
+        Cmd::Lease(LeaseCmd::List { machine }) => c.get(&format!("/v1/machines/{machine}/leases")),
+        Cmd::Lease(LeaseCmd::Renew { id, ttl_secs }) => c.put(&format!("/v1/leases/{id}"), Some(json!({"ttl_secs": ttl_secs}))),
+        Cmd::Lease(LeaseCmd::Rm { id }) => c.delete(&format!("/v1/leases/{id}"), false),
         Cmd::Operation { id } => c.get(&format!("/v1/operations/{id}")),
         Cmd::Events { after, project, follow } => {
             if follow {

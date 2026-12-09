@@ -2,7 +2,7 @@
 
 段階 1c で作る towa-api の骨格の形を決める。
 対象は、Principal とトークン、Project、Image、Template、Machine の望む状態、冪等キーつきの Operation、制御ループ、Event、最小の CLI である（[計画](../plan.md#1ctowa-api-の骨格)）。
-PTY、データプレーンのトークン、Lease は段階 1d、egress は段階 1e で足す。
+PTY、データプレーンのトークン、Lease は段階 1d（[マシンの中の操作](machine-ops.md)）、egress は段階 1e で足す。
 
 2026-12-09 に次を決めた。
 
@@ -74,7 +74,7 @@ egress の Principal（[ADR 5](../adr/0005-principal-egress.md)）は、作成�
 
 - スコープは親の部分集合、期限は親以前、Project の絞り込みは親の部分集合にする。
 - 持ち主を別の Principal に替えられる（委任）。権限の元は替えられない。
-- マシンでの絞り込みは、段階 1d（データプレーンのトークン）で足す。
+- マシンでの絞り込みは、API のトークンには持たせない。マシンごとの権限は、データプレーンのトークン（段階 1d、[マシンの中の操作](machine-ops.md#データプレーンのトークン)）が担う。
 - 親を取り消すと、子もすべて使えなくなる（使うたびに親をたどって確かめる）。
 
 ### 権限の判定
@@ -91,7 +91,8 @@ egress の Principal（[ADR 5](../adr/0005-principal-egress.md)）は、作成�
 | スコープ | 行えること | 要る役割 |
 | --- | --- | --- |
 | `machines:read` | Machine、Image、Template、Operation、Event を読む | viewer |
-| `machines:write` | Machine の作成、望む状態の変更、削除 | member |
+| `machines:write` | Machine の作成、望む状態の変更、削除。Lease | member |
+| `machines:exec` | データプレーンのトークンの発行（exec、PTY セッション、ファイル） | member |
 | `images:write` | Image の取り込みと削除、Template の作成と削除 | member |
 | `projects:admin` | Project のメンバーの変更 | admin |
 | `tokens:write` | 自分のトークンから狭めたトークンを作る、取り消す | （役割は問わない） |
@@ -199,3 +200,4 @@ Machine の作成は、Image の行に続いて、置くノードの行を更新
 
 - `crates/towa-api/tests`：SQLite と PostgreSQL（`scripts/pg.sh up` で立てる使い捨てのコンテナ）の両方で、同じ試験を回す。相手の towa-node は、本物のライブラリと偽のランタイムで、同じプロセスの中に立てる。towa-api と towa-node は、それぞれ自分の tokio のランタイムで動かし、落とすときはランタイムごと捨てる（プロセスが死んだときと同じく、接続も消える）。
 - `scripts/e2e-test.sh [postgres]`：段階 1c の完了条件。sagit で本物の towa-api、towa-node、CLI を動かし、Firecracker と gVisor のマシンが、towa-api と towa-node をそれぞれ（と両方を同時に）SIGKILL しても同じ pid のまま動き続け、宣言した状態に収束することを確かめる。
+  続けて段階 1d の完了条件（`scripts/e2e/1d.sh`）を確かめる。PTY セッションが towa-api の SIGKILL で切れないこと、抜けたあとと towa-node の SIGKILL で切れたあとに、表示された位置から欠けも重なりもなく読み続けられること、ファイルの往復、exec の終了コード、Lease である。
