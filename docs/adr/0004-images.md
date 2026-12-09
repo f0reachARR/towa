@@ -142,6 +142,7 @@ towa-guest-agent は、Image の中身に頼らずに、次を `/run` の下に�
 [PoC の記録](../design/poc/README.md)の項目 8 で、次を確かめた。
 
 - 同じ ext4 の Image から、Firecracker と gVisor の両方を起動できた。Image をランタイムクラスごとに持つ必要はない。
+- ただし、Firecracker のマシンから commit で作る Image は、テナントがブロックを直接書けたファイルシステムである。gVisor のマシンでは、ホストのカーネルがそれをマウントする。commit の出所で分ける条件（gVisor で使う前に検査するか、使わせないか）を、commit を作る段階 1c で決める。
 - 子が残っているあいだに親の thin のボリュームを消しても、子は壊れなかった。commit を 30 段重ねても、読み書きの一貫した劣化は見えなかった。
 - プレースホルダーは tmpfs にだけ書くので、commit に入らなかった。machine-id、ホスト鍵、CA のファイルは入ったので、上の決定のとおり towa-guest-agent が作り直す。
 - Firecracker のマシンの中で、kanata を通して Docker のビルドができた。キャッシュの Volume を別のビルド用のマシンにつなぎ直すと、すべての手順でキャッシュが効いた（9.9 秒が 0.23 秒）。`docker inspect` の設定と `docker export` の tar から Image を作れた。

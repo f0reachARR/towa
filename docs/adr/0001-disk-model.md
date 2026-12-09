@@ -45,7 +45,7 @@ thin のボリュームの番号は towa-node が自分の状態として払い�
 PoC は `dmsetup` だけで行い、LVM thin pool とは比べていない。番号の払い出しと直列化を towa-node が持つ以上、LVM を挟む利点は小さいと判断した。
 
 - Firecracker：thin のボリュームを、そのままブロックデバイスとして VM に渡す。ドライブは `discard: true`（I/O エンジンは Sync）で設定し、ゲストが消したブロックを pool に返せるようにする。Firecracker の discard は既定で無効で、PoC では有効にしていなかった。
-- gVisor：thin のボリュームをホストでマウントし、rootfs のディレクトリとして runsc に渡す。runsc は `--overlay2=none` で動かし、ゲストの書き込みを thin のボリュームに直接書かせる。既定の `root:self` では、書き込みが rootfs の中のファイルで裏打ちされた tmpfs に入り、中身は checkpoint のメモリの側に含まれる。そのためディスクのスナップショットの意味が Firecracker とずれ、別のディスクの上で戻す前に、そのファイルを消す手順も要る（PoC の[項目 3](../design/poc/03-gvisor-checkpoint.md)）。`none` にしたときの速さへの影響は、段階 1b で測る。
+- gVisor：thin のボリュームをホストでマウントし、rootfs のディレクトリとして runsc に渡す。runsc は `--overlay2=none` で動かし、ゲストの書き込みを thin のボリュームに直接書かせる。既定の `root:self` では、書き込みが rootfs の中のファイルで裏打ちされた tmpfs に入り、中身は checkpoint のメモリの側に含まれる。そのためディスクのスナップショットの意味が Firecracker とずれ、別のディスクの上で戻す前に、そのファイルを消す手順も要る（PoC の[項目 3](../design/poc/03-gvisor-checkpoint.md)）。`none` にしたときの速さは段階 1b で測った。fsync はホストとほぼ同じ速さでディスクに届き、メタデータの多い操作（空のファイルを大量に作るなど）はホストの約 2.8 倍の時間がかかった（PoC の[項目 11](../design/poc/11-gvisor-runtime.md)）。
 - gVisor のボリュームは、ホストで `discard` を付けてマウントするか、towa-node が定期的に `fstrim` をかける。
 - スナップショットと複製は、どちらも thin のスナップショットで、大きさによらず短い時間で終わる（PoC では 40 ms 前後）。親のボリュームを消しても子は壊れず、スナップショットを 30 段重ねても読み書きの一貫した劣化は見えなかった（[項目 8](../design/poc/08-images.md)）。
 - Firecracker の suspend では、最初は Full、以後は Diff のスナップショットを取り、`snapshot-editor` で重ねて一つにまとめる（[項目 2](../design/poc/02-fc-diff-snapshot.md)）。
