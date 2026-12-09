@@ -1,0 +1,1058 @@
+//! The core of towa-node: takes declarations, keeps them, reconciles machines
+//! to them and reports what it sees. The gRPC server is a thin layer on top.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
+
+use prost_types::Timestamp;
+use tokio::sync::{Notify, watch};
+use towa_node_proto::v1::{
+    Capacity, Condition, DesiredState, EgressMode, ErrorDetail, ErrorKind, Event, HelloResponse,
+    Image, ImageState, MachineSpec, MachineStatus, NodeState, NodeStatus, Operation, OperationSpec,
+    OperationState, Phase, Progress, StorageInfo, event, operation, operation_spec,
+};
+
+use crate::events::{EventLog, Subscription};
+use crate::runtime::{Failure, ImageBackend, Observed, Runtime};
+use crate::store::{MachineRecord, Store, StoreError};
+
+pub const MIB: u64 = 1024 * 1024;
+
+pub const COND_RECONCILING: &str = "Reconciling";
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub capacity: Capacity,
+    pub storage_capabilities: Vec<String>,
+    /// How often a machine is looked at again without a new declaration.
+    pub resync: Duration,
+    pub max_backoff: Duration,
+    /// How long finished operations stay in `GetState`.
+    pub operation_retention: Duration,
+    pub event_history: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            capacity: Capacity {
+                vcpus: 4,
+                memory_bytes: 8 * 1024 * MIB,
+                disk_bytes: 100 * 1024 * MIB,
+                machines: 64,
+            },
+            storage_capabilities: vec![],
+            resync: Duration::from_secs(10),
+            max_backoff: Duration::from_secs(60),
+            operation_retention: Duration::from_secs(3600),
+            event_history: 4096,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Node {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    node_id: String,
+    config: Config,
+    runtimes: HashMap<String, Arc<dyn Runtime>>,
+    images: Arc<dyn ImageBackend>,
+    state: Mutex<State>,
+    /// Wakes the reconciler of each machine.
+    wakers: Mutex<HashMap<String, Arc<Notify>>>,
+    /// Wakes operations waiting for machines to go away.
+    machines_changed: Notify,
+    /// Set to stop every task of this node.
+    shutdown: watch::Sender<bool>,
+}
+
+struct State {
+    store: Store,
+    log: EventLog,
+    statuses: HashMap<String, MachineStatus>,
+    /// Images being imported by an unfinished operation.
+    importing: HashSet<String>,
+}
+
+fn err(kind: ErrorKind, message: impl Into<String>) -> ErrorDetail {
+    ErrorDetail::new(kind, message)
+}
+
+fn internal(e: StoreError) -> ErrorDetail {
+    tracing::error!(error = %e, "state store failed");
+    err(ErrorKind::Internal, "the node could not update its state")
+}
+
+fn now() -> Timestamp {
+    Timestamp::from(SystemTime::now())
+}
+
+fn phase_of(observed: Observed) -> Phase {
+    match observed {
+        Observed::Absent => Phase::Absent,
+        Observed::Stopped => Phase::Stopped,
+        Observed::Running => Phase::Running,
+    }
+}
+
+impl Node {
+    /// Opens the node on `store`, adopts what exists and starts reconciling.
+    pub async fn start(
+        mut store: Store,
+        runtimes: Vec<Arc<dyn Runtime>>,
+        images: Arc<dyn ImageBackend>,
+        config: Config,
+    ) -> Result<Node, StoreError> {
+        let node_id = store.node_id()?;
+        let runtimes: HashMap<_, _> = runtimes.into_iter().map(|r| (r.class().name, r)).collect();
+
+        let records = store.machines()?;
+        let mut statuses = HashMap::new();
+        for r in &records {
+            let phase = if r.deleted {
+                Phase::Deleted
+            } else {
+                match runtimes.get(&r.spec.runtime_class) {
+                    Some(rt) => rt
+                        .observe(r.id())
+                        .await
+                        .map(phase_of)
+                        .unwrap_or(Phase::Absent),
+                    None => Phase::Absent,
+                }
+            };
+            statuses.insert(
+                r.id().to_owned(),
+                MachineStatus {
+                    id: r.id().to_owned(),
+                    generation: r.generation(),
+                    // Nothing is known to be reconciled until it is looked at again.
+                    observed_generation: if r.deleted { r.generation() } else { 0 },
+                    phase: phase as i32,
+                    conditions: vec![],
+                    error: None,
+                },
+            );
+        }
+        let unfinished = store.unfinished_operations()?;
+        let importing = unfinished
+            .iter()
+            .filter_map(|op| match op.spec.as_ref()?.kind.as_ref()? {
+                operation_spec::Kind::ImportImage(i) => Some(i.image_id.clone()),
+                _ => None,
+            })
+            .collect();
+        // Statuses rebuilt at start are reported under a fresh revision.
+        let revision = store.write(|tx| Ok(tx.bump()))?;
+        let log = EventLog::new(revision, config.event_history);
+
+        let node = Node {
+            inner: Arc::new(Inner {
+                node_id,
+                config,
+                runtimes,
+                images,
+                state: Mutex::new(State {
+                    store,
+                    log,
+                    statuses,
+                    importing,
+                }),
+                wakers: Mutex::new(HashMap::new()),
+                machines_changed: Notify::new(),
+                shutdown: watch::channel(false).0,
+            }),
+        };
+        for r in records.iter().filter(|r| !r.deleted) {
+            node.spawn_reconciler(r.id());
+        }
+        for op in unfinished {
+            node.spawn_operation(op);
+        }
+        Ok(node)
+    }
+
+    /// Stops every task of this node. Machines keep running.
+    pub fn shutdown(&self) {
+        let _ = self.inner.shutdown.send(true);
+    }
+
+    /// Runs `fut` until it ends or the node shuts down.
+    fn spawn(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut stop = self.inner.shutdown.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = stop.wait_for(|s| *s) => {}
+                _ = fut => {}
+            }
+        });
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.inner.state.lock().unwrap()
+    }
+
+    pub fn node_id(&self) -> &str {
+        &self.inner.node_id
+    }
+
+    pub fn hello(&self) -> HelloResponse {
+        let mut classes: Vec<_> = self.inner.runtimes.values().map(|r| r.class()).collect();
+        classes.sort_by(|a, b| a.name.cmp(&b.name));
+        HelloResponse {
+            node_id: self.inner.node_id.clone(),
+            node_version: env!("CARGO_PKG_VERSION").into(),
+            capabilities: vec!["image.import.oci".into()],
+            runtime_classes: classes,
+            storage: Some(StorageInfo {
+                capabilities: self.inner.config.storage_capabilities.clone(),
+            }),
+            capacity: Some(self.inner.config.capacity),
+        }
+    }
+
+    // ---- declarations ----
+
+    fn validate_shape(&self, spec: &MachineSpec) -> Result<(), ErrorDetail> {
+        let invalid =
+            |field: &str, msg: &str| err(ErrorKind::InvalidSpec, msg).with("field", field);
+        if spec.id.is_empty()
+            || spec.id.len() > 128
+            || spec.id.chars().any(|c| c.is_control() || c == '/')
+        {
+            return Err(invalid(
+                "id",
+                "the id must be 1 to 128 printable characters without '/'",
+            ));
+        }
+        if spec.generation == 0 {
+            return Err(invalid("generation", "the generation starts at 1"));
+        }
+        let desired = spec.desired();
+        if desired == DesiredState::Unspecified {
+            return Err(invalid("desired", "the desired state is missing"));
+        }
+        if desired == DesiredState::Deleted {
+            // Nothing else matters for a deletion.
+            return Ok(());
+        }
+        let Some(rt) = self.inner.runtimes.get(&spec.runtime_class) else {
+            return Err(
+                err(ErrorKind::Unsupported, "the node has no such runtime class")
+                    .with("runtime_class", spec.runtime_class.clone()),
+            );
+        };
+        if desired == DesiredState::Suspended
+            && !rt.class().capabilities.iter().any(|c| c == "suspend")
+        {
+            return Err(
+                err(ErrorKind::Unsupported, "this runtime class cannot suspend")
+                    .with("runtime_class", spec.runtime_class.clone()),
+            );
+        }
+        if spec.image_id.is_empty() {
+            return Err(invalid("image_id", "the image is missing"));
+        }
+        let cap = &self.inner.config.capacity;
+        let Some(res) = spec.resources.as_ref() else {
+            return Err(invalid("resources", "the resources are missing"));
+        };
+        if res.vcpus == 0 || res.vcpus > cap.vcpus {
+            return Err(invalid(
+                "resources.vcpus",
+                "vcpus must be between 1 and the node's total",
+            ));
+        }
+        if res.memory_bytes < 128 * MIB
+            || res.memory_bytes % MIB != 0
+            || res.memory_bytes > cap.memory_bytes
+        {
+            return Err(invalid(
+                "resources.memory_bytes",
+                "memory must be whole MiB, at least 128 MiB and at most the node's total",
+            ));
+        }
+        if res.disk_bytes == 0 || res.disk_bytes % MIB != 0 || res.disk_bytes > cap.disk_bytes {
+            return Err(invalid(
+                "resources.disk_bytes",
+                "the disk must be whole MiB and at most the node's total",
+            ));
+        }
+        let mode = spec.network.as_ref().map(|n| n.mode()).unwrap_or_default();
+        match mode {
+            EgressMode::None => {}
+            EgressMode::Managed => {
+                return Err(err(
+                    ErrorKind::Unsupported,
+                    "managed egress is not available yet",
+                ));
+            }
+            EgressMode::Unspecified => {
+                return Err(invalid("network.mode", "the egress mode is missing"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes a declaration. Rejects only what the declaration and the records
+    /// decide; the rest is reported in the machine's status.
+    pub fn put_machine(&self, spec: MachineSpec) -> Result<u64, ErrorDetail> {
+        self.validate_shape(&spec)?;
+        let mut st = self.state();
+        let existing = st.store.machine(&spec.id).map_err(internal)?;
+        let mut deleted = false;
+        match &existing {
+            None => {
+                if spec.desired() == DesiredState::Deleted {
+                    // Nothing to delete: record the tombstone right away.
+                    deleted = true;
+                } else {
+                    check_image(&st, &spec)?;
+                }
+            }
+            Some(r) => {
+                if spec.generation < r.generation() {
+                    return Err(err(
+                        ErrorKind::StaleGeneration,
+                        "a newer declaration was accepted",
+                    )
+                    .with("accepted_generation", r.generation().to_string()));
+                }
+                if spec.generation == r.generation() {
+                    if r.spec == spec || (r.deleted && spec.desired() == DesiredState::Deleted) {
+                        return Ok(r.generation());
+                    }
+                    return Err(err(
+                        ErrorKind::AlreadyExists,
+                        "a different declaration has this generation",
+                    )
+                    .with("accepted_generation", r.generation().to_string()));
+                }
+                if r.deleted {
+                    if spec.desired() != DesiredState::Deleted {
+                        return Err(err(
+                            ErrorKind::InvalidSpec,
+                            "the machine was deleted; forget it before reusing the id",
+                        ));
+                    }
+                    deleted = true;
+                } else if spec.desired() != DesiredState::Deleted {
+                    for (field, same) in [
+                        ("runtime_class", r.spec.runtime_class == spec.runtime_class),
+                        ("image_id", r.spec.image_id == spec.image_id),
+                    ] {
+                        if !same {
+                            return Err(err(ErrorKind::InvalidSpec, "this field cannot change")
+                                .with("field", field));
+                        }
+                    }
+                }
+            }
+        }
+
+        // A deletion keeps what is needed to find the machine.
+        let mut spec = spec;
+        if spec.desired() == DesiredState::Deleted
+            && let Some(r) = &existing
+        {
+            let (generation, desired) = (spec.generation, spec.desired);
+            spec = MachineSpec {
+                generation,
+                desired,
+                ..r.spec.clone()
+            };
+        }
+        let id = spec.id.clone();
+        let generation = spec.generation;
+        let record = MachineRecord { spec, deleted };
+        let mut status = st.statuses.get(&id).cloned().unwrap_or(MachineStatus {
+            id: id.clone(),
+            phase: Phase::Absent as i32,
+            ..Default::default()
+        });
+        status.generation = generation;
+        if deleted {
+            status.phase = Phase::Deleted as i32;
+            status.observed_generation = generation;
+            status.error = None;
+            status.conditions.clear();
+        }
+        let revision = st
+            .store
+            .write(|tx| {
+                tx.put_machine(&record)?;
+                Ok(tx.bump())
+            })
+            .map_err(internal)?;
+        st.statuses.insert(id.clone(), status.clone());
+        st.log.push(Event {
+            revision,
+            object: Some(event::Object::Machine(status)),
+        });
+        drop(st);
+        if !deleted {
+            self.wake_or_spawn(&id);
+        }
+        self.inner.machines_changed.notify_waiters();
+        Ok(generation)
+    }
+
+    pub fn forget_machine(&self, id: &str) -> Result<(), ErrorDetail> {
+        let mut st = self.state();
+        let Some(r) = st.store.machine(id).map_err(internal)? else {
+            return Ok(());
+        };
+        if !r.deleted {
+            return Err(err(
+                ErrorKind::NotDeleted,
+                "the machine has not been deleted",
+            ));
+        }
+        st.store
+            .write(|tx| {
+                tx.remove_machine(id)?;
+                Ok(())
+            })
+            .map_err(internal)?;
+        st.statuses.remove(id);
+        Ok(())
+    }
+
+    // ---- reporting ----
+
+    pub fn get_state(&self) -> Result<NodeState, ErrorDetail> {
+        let st = self.state();
+        let retention = self.inner.config.operation_retention.as_secs() as i64;
+        let since = now().seconds - retention;
+        let mut operations = st.store.unfinished_operations().map_err(internal)?;
+        operations.extend(
+            st.store
+                .finished_operations_since(since)
+                .map_err(internal)?,
+        );
+        let mut machines: Vec<_> = st.statuses.values().cloned().collect();
+        machines.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(NodeState {
+            revision: st.store.revision().map_err(internal)?,
+            node: Some(node_status(&st)),
+            machines,
+            images: st.store.images().map_err(internal)?,
+            operations,
+        })
+    }
+
+    pub fn subscribe(&self, from_revision: u64) -> Result<Subscription, ErrorDetail> {
+        let st = self.state();
+        let current = st.store.revision().map_err(internal)?;
+        if from_revision > current {
+            return Err(err(
+                ErrorKind::RevisionExpired,
+                "the revision is from another node state",
+            )
+            .with("current_revision", current.to_string()));
+        }
+        st.log.subscribe(from_revision).map_err(|_| {
+            err(ErrorKind::RevisionExpired, "start again from GetState")
+                .with("current_revision", current.to_string())
+        })
+    }
+
+    /// Records a status change and reports it, if anything changed.
+    fn update_status(&self, id: &str, f: impl FnOnce(&mut MachineStatus)) {
+        let mut st = self.state();
+        let Some(old) = st.statuses.get(id).cloned() else {
+            return;
+        };
+        let mut new = old.clone();
+        f(&mut new);
+        if new == old {
+            return;
+        }
+        let revision = match st.store.write(|tx| Ok(tx.bump())) {
+            Ok(r) => r,
+            Err(e) => {
+                internal(e);
+                return;
+            }
+        };
+        st.statuses.insert(id.to_owned(), new.clone());
+        st.log.push(Event {
+            revision,
+            object: Some(event::Object::Machine(new)),
+        });
+    }
+
+    fn emit(st: &mut State, revision: u64, object: event::Object) {
+        st.log.push(Event {
+            revision,
+            object: Some(object),
+        });
+    }
+
+    // ---- reconciling ----
+
+    fn wake_or_spawn(&self, id: &str) {
+        let waker = self.inner.wakers.lock().unwrap().get(id).cloned();
+        match waker {
+            Some(n) => n.notify_one(),
+            None => self.spawn_reconciler(id),
+        }
+    }
+
+    fn wake_all(&self) {
+        for n in self.inner.wakers.lock().unwrap().values() {
+            n.notify_one();
+        }
+    }
+
+    fn spawn_reconciler(&self, id: &str) {
+        let notify = Arc::new(Notify::new());
+        self.inner
+            .wakers
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), notify.clone());
+        let node = self.clone();
+        let id = id.to_owned();
+        self.spawn(async move {
+            node.reconcile_loop(&id, &notify).await;
+            node.inner.wakers.lock().unwrap().remove(&id);
+        });
+    }
+
+    async fn reconcile_loop(&self, id: &str, notify: &Notify) {
+        let mut backoff = Duration::from_millis(200);
+        loop {
+            let record = match self.state().store.machine(id) {
+                Ok(Some(r)) if !r.deleted => r,
+                Ok(_) => return,
+                Err(e) => {
+                    internal(e);
+                    return;
+                }
+            };
+            let generation = record.generation();
+            let wait = match self.reconcile_once(&record).await {
+                Ok(Step::Done) => {
+                    backoff = Duration::from_millis(200);
+                    if record.spec.desired() == DesiredState::Deleted {
+                        if self.finish_deletion(&record) {
+                            return;
+                        }
+                        // A newer declaration came while deleting.
+                        continue;
+                    }
+                    self.update_status(id, |s| {
+                        s.observed_generation = s.observed_generation.max(generation);
+                        if s.generation == generation {
+                            s.error = None;
+                        }
+                        set_condition(s, COND_RECONCILING, false, "Reconciled", "");
+                    });
+                    self.inner.config.resync
+                }
+                Ok(Step::Waiting(reason)) => {
+                    self.update_status(id, |s| {
+                        set_condition(s, COND_RECONCILING, true, reason, "");
+                    });
+                    self.inner.config.resync
+                }
+                Err(f) if f.permanent => {
+                    self.update_status(id, |s| {
+                        s.observed_generation = s.observed_generation.max(generation);
+                        s.error = Some(f.detail.clone());
+                        set_condition(s, COND_RECONCILING, false, "Failed", &f.detail.message);
+                    });
+                    self.inner.config.resync
+                }
+                Err(f) => {
+                    self.update_status(id, |s| {
+                        s.error = Some(f.detail.clone());
+                        set_condition(s, COND_RECONCILING, true, "Retrying", &f.detail.message);
+                    });
+                    let w = backoff;
+                    backoff = (backoff * 2).min(self.inner.config.max_backoff);
+                    w
+                }
+            };
+            // A permanent failure is not retried until the declaration changes,
+            // but the machine is still looked at so its phase stays true.
+            let _ = tokio::time::timeout(wait, notify.notified()).await;
+        }
+    }
+
+    async fn reconcile_once(&self, record: &MachineRecord) -> Result<Step, Failure> {
+        let id = record.id();
+        let Some(rt) = self.inner.runtimes.get(&record.spec.runtime_class).cloned() else {
+            return Err(Failure::permanent(
+                ErrorKind::Unsupported,
+                "the node has no such runtime class",
+            ));
+        };
+        // A permanent failure for this generation stays until the declaration changes.
+        let given_up = self
+            .state()
+            .statuses
+            .get(id)
+            .filter(|s| s.observed_generation == record.generation())
+            .and_then(|s| s.error.clone());
+        if let Some(detail) = given_up {
+            let observed = rt.observe(id).await?;
+            self.update_status(id, |s| s.phase = phase_of(observed) as i32);
+            return Err(Failure {
+                detail,
+                permanent: true,
+            });
+        }
+
+        let mut observed = rt.observe(id).await?;
+        self.update_status(id, |s| s.phase = phase_of(observed) as i32);
+        let desired = record.spec.desired();
+        loop {
+            let action = match (desired, observed) {
+                (DesiredState::Running, Observed::Running)
+                | (DesiredState::Stopped, Observed::Stopped)
+                | (DesiredState::Deleted, Observed::Absent) => return Ok(Step::Done),
+                (DesiredState::Running | DesiredState::Stopped, Observed::Absent) => Action::Create,
+                (DesiredState::Running, Observed::Stopped) => Action::Start,
+                (DesiredState::Stopped | DesiredState::Deleted, Observed::Running) => Action::Stop,
+                (DesiredState::Deleted, Observed::Stopped) => Action::Delete,
+                (DesiredState::Suspended | DesiredState::Unspecified, _) => {
+                    return Err(Failure::permanent(
+                        ErrorKind::Unsupported,
+                        "unsupported desired state",
+                    ));
+                }
+            };
+            match action {
+                Action::Create => {
+                    if let Some(waiting) = self.check_create(&record.spec)? {
+                        return Ok(waiting);
+                    }
+                    rt.create(&record.spec).await?;
+                }
+                Action::Start => {
+                    self.check_start(&record.spec)?;
+                    rt.start(&record.spec).await?;
+                }
+                Action::Stop => rt.stop(id).await?,
+                Action::Delete => rt.delete(id).await?,
+            }
+            observed = rt.observe(id).await?;
+            self.update_status(id, |s| s.phase = phase_of(observed) as i32);
+        }
+    }
+
+    /// Whether the machine's disk can be made now.
+    fn check_create(&self, spec: &MachineSpec) -> Result<Option<Step>, Failure> {
+        let st = self.state();
+        let image = st.store.image(&spec.image_id).map_err(|e| Failure {
+            detail: internal(e),
+            permanent: false,
+        })?;
+        match image {
+            Some(img) if img.state() == ImageState::Ready => {
+                let disk = spec.resources.map(|r| r.disk_bytes).unwrap_or(0);
+                if disk < img.size_bytes {
+                    return Err(Failure::permanent(
+                        ErrorKind::InvalidSpec,
+                        "the disk is smaller than the image",
+                    ));
+                }
+            }
+            Some(_) => {
+                return Err(Failure::permanent(
+                    ErrorKind::ImageNotFound,
+                    "the image is being deleted",
+                ));
+            }
+            None if st.importing.contains(&spec.image_id) => {
+                return Ok(Some(Step::Waiting("ImagePending")));
+            }
+            None => {
+                return Err(Failure::permanent(
+                    ErrorKind::ImageNotFound,
+                    "the node has no such image",
+                ));
+            }
+        }
+        let existing = st
+            .statuses
+            .values()
+            .filter(|s| s.phase() != Phase::Absent && s.phase() != Phase::Deleted)
+            .count() as u32;
+        if existing >= self.inner.config.capacity.machines {
+            return Err(Failure::retry(
+                ErrorKind::NoCapacity,
+                "the node holds as many machines as it can",
+            ));
+        }
+        Ok(None)
+    }
+
+    /// Whether the node has room to run the machine.
+    fn check_start(&self, spec: &MachineSpec) -> Result<(), Failure> {
+        let st = self.state();
+        let used = allocated(&st);
+        let cap = &self.inner.config.capacity;
+        let res = spec.resources.unwrap_or_default();
+        if used.vcpus + res.vcpus > cap.vcpus
+            || used.memory_bytes + res.memory_bytes > cap.memory_bytes
+        {
+            return Err(Failure::retry(
+                ErrorKind::NoCapacity,
+                "not enough vcpus or memory on the node",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Turns the machine into a tombstone, unless a newer declaration came
+    /// in the meantime. Returns whether it did.
+    fn finish_deletion(&self, record: &MachineRecord) -> bool {
+        let mut st = self.state();
+        let id = record.id().to_owned();
+        match st.store.machine(&id) {
+            Ok(Some(cur)) if cur.generation() == record.generation() => {}
+            Ok(_) => return false,
+            Err(e) => {
+                internal(e);
+                return false;
+            }
+        }
+        let tomb = MachineRecord {
+            spec: record.spec.clone(),
+            deleted: true,
+        };
+        let Some(mut status) = st.statuses.get(&id).cloned() else {
+            return false;
+        };
+        status.phase = Phase::Deleted as i32;
+        status.observed_generation = record.generation();
+        status.error = None;
+        status.conditions.clear();
+        let revision = match st.store.write(|tx| {
+            tx.put_machine(&tomb)?;
+            Ok(tx.bump())
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                internal(e);
+                return false;
+            }
+        };
+        st.statuses.insert(id, status.clone());
+        Self::emit(&mut st, revision, event::Object::Machine(status));
+        drop(st);
+        self.inner.machines_changed.notify_waiters();
+        true
+    }
+
+    // ---- operations ----
+
+    pub fn start_operation(
+        &self,
+        id: String,
+        spec: OperationSpec,
+    ) -> Result<Operation, ErrorDetail> {
+        if id.is_empty() || id.len() > 128 {
+            return Err(err(
+                ErrorKind::InvalidSpec,
+                "the operation id must be 1 to 128 characters",
+            ));
+        }
+        let mut st = self.state();
+        if let Some(op) = st.store.operation(&id).map_err(internal)? {
+            if op.spec.as_ref() == Some(&spec) {
+                return Ok(op);
+            }
+            return Err(err(
+                ErrorKind::AlreadyExists,
+                "a different operation has this id",
+            ));
+        }
+        let Some(kind) = spec.kind.as_ref() else {
+            return Err(err(ErrorKind::InvalidSpec, "the operation kind is missing"));
+        };
+        let op = Operation {
+            id: id.clone(),
+            spec: Some(spec.clone()),
+            state: OperationState::Pending as i32,
+            created_at: Some(now()),
+            ..Default::default()
+        };
+        let mut deleting = None;
+        match kind {
+            operation_spec::Kind::ImportImage(imp) => {
+                if imp.image_id.is_empty() {
+                    return Err(err(ErrorKind::InvalidSpec, "the image id is missing"));
+                }
+                let reference = match &imp.source {
+                    Some(towa_node_proto::v1::import_image::Source::Oci(oci)) => &oci.reference,
+                    None => return Err(err(ErrorKind::InvalidSpec, "the source is missing")),
+                };
+                if reference.is_empty() {
+                    return Err(err(
+                        ErrorKind::InvalidSpec,
+                        "the image reference is missing",
+                    ));
+                }
+                if st.store.image(&imp.image_id).map_err(internal)?.is_some()
+                    || st.importing.contains(&imp.image_id)
+                {
+                    return Err(err(
+                        ErrorKind::AlreadyExists,
+                        "the node already has this image id",
+                    ));
+                }
+            }
+            operation_spec::Kind::DeleteImage(del) => {
+                let Some(mut img) = st.store.image(&del.image_id).map_err(internal)? else {
+                    return Err(err(ErrorKind::ImageNotFound, "the node has no such image"));
+                };
+                img.state = ImageState::Deleting as i32;
+                deleting = Some(img);
+            }
+        }
+        let (r_op, r_img) = st
+            .store
+            .write(|tx| {
+                let r_img = match &deleting {
+                    Some(img) => {
+                        tx.put_image(img)?;
+                        Some(tx.bump())
+                    }
+                    None => None,
+                };
+                tx.put_operation(&op)?;
+                Ok((tx.bump(), r_img))
+            })
+            .map_err(internal)?;
+        if let (Some(r), Some(img)) = (r_img, deleting) {
+            Self::emit(&mut st, r, event::Object::Image(img));
+        }
+        if let operation_spec::Kind::ImportImage(imp) = kind {
+            st.importing.insert(imp.image_id.clone());
+        }
+        Self::emit(&mut st, r_op, event::Object::Operation(op.clone()));
+        drop(st);
+        self.spawn_operation(op.clone());
+        Ok(op)
+    }
+
+    /// Writes an operation and reports it.
+    fn save_operation(&self, op: &Operation, image: Option<ImageChange>) {
+        let mut st = self.state();
+        let result = st.store.write(|tx| {
+            let r_img = match &image {
+                Some(ImageChange::Put(img)) => {
+                    tx.put_image(img)?;
+                    Some(tx.bump())
+                }
+                Some(ImageChange::Remove(id)) => {
+                    tx.remove_image(id)?;
+                    Some(tx.bump())
+                }
+                None => None,
+            };
+            tx.put_operation(op)?;
+            Ok((r_img, tx.bump()))
+        });
+        let (r_img, r_op) = match result {
+            Ok(r) => r,
+            Err(e) => {
+                internal(e);
+                return;
+            }
+        };
+        match (r_img, image) {
+            (Some(r), Some(ImageChange::Put(img))) => {
+                Self::emit(&mut st, r, event::Object::Image(img))
+            }
+            (Some(r), Some(ImageChange::Remove(id))) => {
+                Self::emit(&mut st, r, event::Object::ImageRemoved(id))
+            }
+            _ => {}
+        }
+        Self::emit(&mut st, r_op, event::Object::Operation(op.clone()));
+    }
+
+    fn spawn_operation(&self, op: Operation) {
+        let node = self.clone();
+        self.spawn(async move { node.run_operation(op).await });
+    }
+
+    async fn run_operation(&self, mut op: Operation) {
+        let Some(kind) = op.spec.as_ref().and_then(|s| s.kind.clone()) else {
+            return;
+        };
+        op.state = OperationState::Running as i32;
+        self.save_operation(&op, None);
+        match kind {
+            operation_spec::Kind::ImportImage(imp) => {
+                let Some(towa_node_proto::v1::import_image::Source::Oci(oci)) = &imp.source else {
+                    return;
+                };
+                let progress_op = op.clone();
+                let node = self.clone();
+                let progress = move |done: u64, total: u64| {
+                    let mut p = progress_op.clone();
+                    p.progress = Some(Progress {
+                        done,
+                        total,
+                        unit: "bytes".into(),
+                    });
+                    node.save_operation(&p, None);
+                };
+                let result = self
+                    .inner
+                    .images
+                    .import(&imp.image_id, oci, &progress)
+                    .await;
+                op.finished_at = Some(now());
+                let change = match result {
+                    Ok(imported) => {
+                        let img = Image {
+                            id: imp.image_id.clone(),
+                            digest: imported.digest,
+                            size_bytes: imported.size_bytes,
+                            state: ImageState::Ready as i32,
+                            created_at: op.finished_at,
+                        };
+                        op.state = OperationState::Succeeded as i32;
+                        op.result = Some(operation::Result::Image(img.clone()));
+                        Some(ImageChange::Put(img))
+                    }
+                    Err(f) => {
+                        op.state = OperationState::Failed as i32;
+                        op.error = Some(f.detail);
+                        None
+                    }
+                };
+                self.save_operation(&op, change);
+                self.state().importing.remove(&imp.image_id);
+                self.wake_all();
+            }
+            operation_spec::Kind::DeleteImage(del) => {
+                loop {
+                    let changed = self.inner.machines_changed.notified();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
+                    if !self.image_in_use(&del.image_id) {
+                        break;
+                    }
+                    changed.await;
+                }
+                let image = self.state().store.image(&del.image_id).ok().flatten();
+                let result = match &image {
+                    Some(img) => self.inner.images.delete(img).await,
+                    None => Ok(()),
+                };
+                op.finished_at = Some(now());
+                let change = match result {
+                    Ok(()) => {
+                        op.state = OperationState::Succeeded as i32;
+                        image.map(|_| ImageChange::Remove(del.image_id.clone()))
+                    }
+                    Err(f) => {
+                        op.state = OperationState::Failed as i32;
+                        op.error = Some(f.detail);
+                        None
+                    }
+                };
+                self.save_operation(&op, change);
+            }
+        }
+    }
+
+    fn image_in_use(&self, image_id: &str) -> bool {
+        let st = self.state();
+        st.store
+            .machines()
+            .map(|ms| ms.iter().any(|m| !m.deleted && m.spec.image_id == image_id))
+            .unwrap_or(true)
+    }
+}
+
+enum ImageChange {
+    Put(Image),
+    Remove(String),
+}
+
+enum Step {
+    Done,
+    Waiting(&'static str),
+}
+
+enum Action {
+    Create,
+    Start,
+    Stop,
+    Delete,
+}
+
+fn check_image(st: &State, spec: &MachineSpec) -> Result<(), ErrorDetail> {
+    match st.store.image(&spec.image_id).map_err(internal)? {
+        Some(img) if img.state() == ImageState::Ready => Ok(()),
+        None if st.importing.contains(&spec.image_id) => Ok(()),
+        _ => Err(err(ErrorKind::ImageNotFound, "the node has no such image")
+            .with("image_id", spec.image_id.clone())),
+    }
+}
+
+fn allocated(st: &State) -> Capacity {
+    let mut used = Capacity::default();
+    let Ok(records) = st.store.machines() else {
+        return used;
+    };
+    for r in records {
+        let running = st
+            .statuses
+            .get(r.id())
+            .is_some_and(|s| s.phase() == Phase::Running);
+        if running && let Some(res) = r.spec.resources {
+            used.vcpus += res.vcpus;
+            used.memory_bytes += res.memory_bytes;
+            used.disk_bytes += res.disk_bytes;
+        }
+        if st
+            .statuses
+            .get(r.id())
+            .is_some_and(|s| s.phase() != Phase::Absent && s.phase() != Phase::Deleted)
+        {
+            used.machines += 1;
+        }
+    }
+    used
+}
+
+fn node_status(st: &State) -> NodeStatus {
+    NodeStatus {
+        conditions: vec![],
+        allocated: Some(allocated(st)),
+    }
+}
+
+fn set_condition(s: &mut MachineStatus, kind: &str, status: bool, reason: &str, message: &str) {
+    match s.conditions.iter_mut().find(|c| c.r#type == kind) {
+        Some(c) => {
+            if c.status != status {
+                c.last_transition = Some(now());
+            }
+            c.status = status;
+            c.reason = reason.into();
+            c.message = message.into();
+        }
+        None => s.conditions.push(Condition {
+            r#type: kind.into(),
+            status,
+            reason: reason.into(),
+            message: message.into(),
+            last_transition: Some(now()),
+        }),
+    }
+}

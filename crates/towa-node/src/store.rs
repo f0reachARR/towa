@@ -1,0 +1,432 @@
+//! Durable state of towa-node.
+//!
+//! What is kept: the declarations (the latest spec of every machine, with
+//! tombstones for deleted ones), images, operations, allocations, the node id
+//! and the revision counter. What is not kept: phase and conditions. Those are
+//! rebuilt at every start by looking at what actually exists.
+//!
+//! Every change and the revision it is reported under are written in one
+//! transaction, so the revision never goes backwards across a restart.
+
+use std::path::Path;
+
+use prost::Message;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use towa_node_proto::v1::{Image, MachineSpec, Operation};
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("database: {0}")]
+    Db(#[from] rusqlite::Error),
+    #[error("decode: {0}")]
+    Decode(#[from] prost::DecodeError),
+    #[error("unsupported schema version {0}")]
+    Schema(i64),
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS machines (
+  id         TEXT PRIMARY KEY,
+  generation INTEGER NOT NULL,
+  spec       BLOB NOT NULL,
+  deleted    INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS images (
+  id     TEXT PRIMARY KEY,
+  image  BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS operations (
+  id        TEXT PRIMARY KEY,
+  operation BLOB NOT NULL,
+  finished  INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS allocations (
+  kind  TEXT NOT NULL,
+  value INTEGER NOT NULL,
+  owner TEXT NOT NULL,
+  PRIMARY KEY (kind, value)
+);
+"#;
+
+/// A machine as the store keeps it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MachineRecord {
+    pub spec: MachineSpec,
+    /// Deletion has been carried out: only the id and the generation matter.
+    pub deleted: bool,
+}
+
+impl MachineRecord {
+    pub fn id(&self) -> &str {
+        &self.spec.id
+    }
+    pub fn generation(&self) -> u64 {
+        self.spec.generation
+    }
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.execute_batch(SCHEMA)?;
+        let store = Store { conn };
+        match store.meta("schema_version")? {
+            None => store.set_meta("schema_version", &SCHEMA_VERSION.to_string())?,
+            Some(v) => {
+                let v: i64 = v.parse().unwrap_or(-1);
+                if v != SCHEMA_VERSION {
+                    return Err(StoreError::Schema(v));
+                }
+            }
+        }
+        Ok(store)
+    }
+
+    fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// The node id, made at the first start and kept from then on.
+    pub fn node_id(&self) -> Result<String> {
+        if let Some(id) = self.meta("node_id")? {
+            return Ok(id);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        self.set_meta("node_id", &id)?;
+        Ok(id)
+    }
+
+    pub fn revision(&self) -> Result<u64> {
+        Ok(self
+            .meta("revision")?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0))
+    }
+
+    /// Runs `f` in one transaction. Revisions taken with [`Tx::bump`] are
+    /// stored with the changes.
+    pub fn write<T>(&mut self, f: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
+        let start = self.revision()?;
+        let tx = self.conn.transaction()?;
+        let mut w = Tx {
+            tx,
+            revision: start,
+        };
+        let out = f(&mut w)?;
+        let Tx { tx, revision } = w;
+        if revision != start {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('revision', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [revision.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    pub fn machine(&self, id: &str) -> Result<Option<MachineRecord>> {
+        self.conn
+            .query_row(
+                "SELECT spec, deleted FROM machines WHERE id = ?1",
+                [id],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()?
+            .map(|(spec, deleted)| {
+                Ok(MachineRecord {
+                    spec: MachineSpec::decode(spec.as_slice())?,
+                    deleted,
+                })
+            })
+            .transpose()
+    }
+
+    pub fn machines(&self) -> Result<Vec<MachineRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT spec, deleted FROM machines ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?)))?;
+        rows.map(|row| {
+            let (spec, deleted) = row?;
+            Ok(MachineRecord {
+                spec: MachineSpec::decode(spec.as_slice())?,
+                deleted,
+            })
+        })
+        .collect()
+    }
+
+    pub fn image(&self, id: &str) -> Result<Option<Image>> {
+        self.conn
+            .query_row("SELECT image FROM images WHERE id = ?1", [id], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .optional()?
+            .map(|b| Ok(Image::decode(b.as_slice())?))
+            .transpose()
+    }
+
+    pub fn images(&self) -> Result<Vec<Image>> {
+        let mut stmt = self.conn.prepare("SELECT image FROM images ORDER BY id")?;
+        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|b| Ok(Image::decode(b?.as_slice())?)).collect()
+    }
+
+    pub fn operation(&self, id: &str) -> Result<Option<Operation>> {
+        self.conn
+            .query_row(
+                "SELECT operation FROM operations WHERE id = ?1",
+                [id],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()?
+            .map(|b| Ok(Operation::decode(b.as_slice())?))
+            .transpose()
+    }
+
+    /// Operations that have not finished.
+    pub fn unfinished_operations(&self) -> Result<Vec<Operation>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT operation FROM operations WHERE finished = 0 ORDER BY id")?;
+        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|b| Ok(Operation::decode(b?.as_slice())?))
+            .collect()
+    }
+
+    /// Operations that finished at or after `since_unix` (seconds).
+    pub fn finished_operations_since(&self, since_unix: i64) -> Result<Vec<Operation>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT operation FROM operations WHERE finished != 0 ORDER BY id")?;
+        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for b in rows {
+            let op = Operation::decode(b?.as_slice())?;
+            if op
+                .finished_at
+                .as_ref()
+                .is_some_and(|t| t.seconds >= since_unix)
+            {
+                out.push(op);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The values of `kind` already allocated, with their owners.
+    pub fn allocations(&self, kind: &str) -> Result<Vec<(u64, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value, owner FROM allocations WHERE kind = ?1 ORDER BY value")?;
+        let rows = stmt.query_map([kind], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// A write transaction.
+pub struct Tx<'a> {
+    tx: Transaction<'a>,
+    revision: u64,
+}
+
+impl Tx<'_> {
+    /// Takes the next revision.
+    pub fn bump(&mut self) -> u64 {
+        self.revision += 1;
+        self.revision
+    }
+
+    pub fn put_machine(&mut self, record: &MachineRecord) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO machines (id, generation, spec, deleted) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET generation = excluded.generation,
+               spec = excluded.spec, deleted = excluded.deleted",
+            params![
+                record.id(),
+                record.generation() as i64,
+                record.spec.encode_to_vec(),
+                record.deleted
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_machine(&mut self, id: &str) -> Result<()> {
+        self.tx
+            .execute("DELETE FROM machines WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn put_image(&mut self, image: &Image) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO images (id, image) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET image = excluded.image",
+            params![image.id, image.encode_to_vec()],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_image(&mut self, id: &str) -> Result<()> {
+        self.tx.execute("DELETE FROM images WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn put_operation(&mut self, op: &Operation) -> Result<()> {
+        let finished = op.finished_at.is_some();
+        self.tx.execute(
+            "INSERT INTO operations (id, operation, finished) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET operation = excluded.operation,
+               finished = excluded.finished",
+            params![op.id, op.encode_to_vec(), finished],
+        )?;
+        Ok(())
+    }
+
+    /// Records the lowest free value of `kind` in `[min, max]` as owned by
+    /// `owner`. Record first, act second: a value is never handed out twice.
+    pub fn allocate(&mut self, kind: &str, owner: &str, min: u64, max: u64) -> Result<Option<u64>> {
+        let used: Vec<i64> = {
+            let mut stmt = self
+                .tx
+                .prepare("SELECT value FROM allocations WHERE kind = ?1 ORDER BY value")?;
+            stmt.query_map([kind], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut candidate = min;
+        for v in used.into_iter().map(|v| v as u64) {
+            if v < candidate {
+                continue;
+            }
+            if v > candidate {
+                break;
+            }
+            candidate += 1;
+        }
+        if candidate > max {
+            return Ok(None);
+        }
+        self.tx.execute(
+            "INSERT INTO allocations (kind, value, owner) VALUES (?1, ?2, ?3)",
+            params![kind, candidate as i64, owner],
+        )?;
+        Ok(Some(candidate))
+    }
+
+    /// Frees a value. Call only after what it named is confirmed gone.
+    pub fn release(&mut self, kind: &str, value: u64) -> Result<()> {
+        self.tx.execute(
+            "DELETE FROM allocations WHERE kind = ?1 AND value = ?2",
+            params![kind, value as i64],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(id: &str, generation: u64) -> MachineSpec {
+        MachineSpec {
+            id: id.into(),
+            generation,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn revision_and_records_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let node_id;
+        {
+            let mut s = Store::open(&path).unwrap();
+            node_id = s.node_id().unwrap();
+            s.write(|tx| {
+                tx.bump();
+                tx.put_machine(&MachineRecord {
+                    spec: spec("m1", 1),
+                    deleted: false,
+                })?;
+                tx.bump();
+                Ok(())
+            })
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.revision().unwrap(), 2);
+        assert_eq!(s.node_id().unwrap(), node_id);
+        assert_eq!(s.machine("m1").unwrap().unwrap().generation(), 1);
+    }
+
+    #[test]
+    fn failed_write_keeps_nothing() {
+        let mut s = Store::open_in_memory().unwrap();
+        let r: Result<()> = s.write(|tx| {
+            tx.bump();
+            tx.put_machine(&MachineRecord {
+                spec: spec("m1", 1),
+                deleted: false,
+            })?;
+            Err(StoreError::Schema(0))
+        });
+        assert!(r.is_err());
+        assert_eq!(s.revision().unwrap(), 0);
+        assert!(s.machine("m1").unwrap().is_none());
+    }
+
+    #[test]
+    fn allocate_takes_lowest_free_and_reuses_released() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = s.write(|tx| tx.allocate("slot", "a", 1, 3)).unwrap();
+        let b = s.write(|tx| tx.allocate("slot", "b", 1, 3)).unwrap();
+        let c = s.write(|tx| tx.allocate("slot", "c", 1, 3)).unwrap();
+        let d = s.write(|tx| tx.allocate("slot", "d", 1, 3)).unwrap();
+        assert_eq!((a, b, c, d), (Some(1), Some(2), Some(3), None));
+        s.write(|tx| tx.release("slot", 2)).unwrap();
+        assert_eq!(
+            s.write(|tx| tx.allocate("slot", "e", 1, 3)).unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            s.allocations("slot").unwrap(),
+            vec![(1, "a".into()), (2, "e".into()), (3, "c".into())]
+        );
+    }
+}
