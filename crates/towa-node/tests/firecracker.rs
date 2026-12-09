@@ -18,12 +18,13 @@ use std::process::Command;
 use std::sync::Arc;
 
 use common::exec::*;
+use common::exec_cases as cases;
 use common::*;
 use towa_node::runtime::firecracker::{self, Firecracker};
 use towa_node::runtime::thin::ThinPool;
 use towa_node::runtime::thin_images::{LocalFiles, ThinImages};
 use towa_node::runtime::{ImageBackend, Runtime};
-use towa_node_proto::v1::{CloseStdin, exec_exit, exec_request};
+use towa_node_proto::v1::{CloseStdin, ExecStart, exec_exit, exec_request};
 
 const FC_CLASS: &str = "firecracker";
 
@@ -47,29 +48,23 @@ fn sh(cmd: &str) -> String {
 struct Host {
     prefix: String,
     dir: PathBuf,
-    loops: Vec<String>,
 }
 
 impl Host {
     fn new() -> Self {
+        cleanup_dead_runs();
         let prefix = format!("twt{}", std::process::id() % 100_000);
         let dir = PathBuf::from(format!("/var/tmp/towa-fc-test-{prefix}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("jail")).unwrap();
         std::fs::create_dir_all(dir.join("log")).unwrap();
-        let mut host = Host {
-            prefix,
-            dir,
-            loops: vec![],
-        };
+        let host = Host { prefix, dir };
         let d = host.dir.display().to_string();
         sh(&format!(
             "truncate -s 64M {d}/meta.img && truncate -s 16G {d}/data.img"
         ));
         let meta = sh(&format!("losetup -f --show {d}/meta.img"));
-        host.loops.push(meta.clone());
         let data = sh(&format!("losetup -f --show --direct-io=on {d}/data.img"));
-        host.loops.push(data.clone());
         let sectors = 16u64 * 1024 * 1024 * 1024 / 512;
         sh(&format!(
             "dmsetup create {}-pool --table '0 {sectors} thin-pool {meta} {data} 128 0'",
@@ -120,27 +115,54 @@ impl Host {
     }
 }
 
+/// Removes everything a run with this prefix made.
+fn cleanup(p: &str) {
+    let run = |c: &str| {
+        let _ = Command::new("sh").args(["-c", c]).status();
+    };
+    let dir = format!("/var/tmp/towa-fc-test-{p}");
+    run(&format!("pkill -9 -f -- '[-]-id {p}-m' ; sleep 0.5"));
+    run(&format!(
+        "for d in $(dmsetup ls | awk '{{print $1}}' | grep '^{p}-t'); do dmsetup remove --retry $d; done"
+    ));
+    run(&format!("dmsetup remove --retry {p}-pool 2>/dev/null"));
+    run(&format!(
+        "for f in {dir}/meta.img {dir}/data.img; do for l in $(losetup -j $f | cut -d: -f1); do losetup -d $l; done; done 2>/dev/null"
+    ));
+    run(&format!(
+        "for n in $(ip netns list | awk '{{print $1}}' | grep '^{p}-'); do ip netns del $n; done"
+    ));
+    run(&format!(
+        "for c in /sys/fs/cgroup/{p}/*/; do rmdir $c; done 2>/dev/null; rmdir /sys/fs/cgroup/{p} 2>/dev/null"
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cleans up after runs that were killed before their Drop ran.
+fn cleanup_dead_runs() {
+    let Ok(dirs) = std::fs::read_dir("/var/tmp") else {
+        return;
+    };
+    for e in dirs.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(p) = name.strip_prefix("towa-fc-test-") else {
+            continue;
+        };
+        let alive = p
+            .strip_prefix("twt")
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some_and(|n| {
+                n == std::process::id() % 100_000 || Path::new(&format!("/proc/{n}")).exists()
+            });
+        if !alive {
+            cleanup(p);
+        }
+    }
+}
+
 impl Drop for Host {
     fn drop(&mut self) {
-        let p = &self.prefix;
-        let run = |c: &str| {
-            let _ = Command::new("sh").args(["-c", c]).status();
-        };
-        run(&format!("pkill -9 -f -- '[-]-id {p}-m' ; sleep 0.5"));
-        run(&format!(
-            "for d in $(dmsetup ls | awk '{{print $1}}' | grep '^{p}-t'); do dmsetup remove --retry $d; done"
-        ));
-        run(&format!("dmsetup remove --retry {p}-pool"));
-        for l in &self.loops {
-            run(&format!("losetup -d {l}"));
-        }
-        run(&format!(
-            "for n in $(ip netns list | awk '{{print $1}}' | grep '^{p}-'); do ip netns del $n; done"
-        ));
-        run(&format!(
-            "for c in /sys/fs/cgroup/{p}/*/; do rmdir $c; done 2>/dev/null; rmdir /sys/fs/cgroup/{p} 2>/dev/null"
-        ));
-        let _ = std::fs::remove_dir_all(&self.dir);
+        cleanup(&self.prefix);
     }
 }
 
@@ -309,6 +331,77 @@ async fn a_firecracker_machine_lives_its_whole_life() {
     assert!(r.stdout_text().contains("Ubuntu"), "{r:?}");
     assert_eq!(r.exit, Some(exec_exit::Status::Code(0)));
 
+    // The VM runs in its cgroup with the memory ceiling.
+    let fc_pid = sh(&format!("pgrep -f -- '[-]-id {}-m'", h.host.prefix));
+    let cg = format!("/sys/fs/cgroup/{p}/{p}-m1", p = h.host.prefix);
+    assert_eq!(
+        std::fs::read_to_string(format!("{cg}/memory.max"))
+            .unwrap()
+            .trim(),
+        ((512 + 64) * MIB).to_string()
+    );
+    assert!(
+        std::fs::read_to_string(format!("{cg}/cgroup.procs"))
+            .unwrap()
+            .lines()
+            .any(|l| l == fc_pid),
+        "Firecracker {fc_pid} is not in {cg}"
+    );
+
+    // The exec contract, in the VM.
+    cases::all(&mut h.data, "m").await;
+
+    // Users from the Image's passwd.
+    let as_user = |user: &str| {
+        exec_request::Msg::Start(ExecStart {
+            machine_id: "m".into(),
+            argv: vec!["id".into(), "-u".into()],
+            user: user.into(),
+            ..Default::default()
+        })
+    };
+    let mut s = open(&mut h.data, as_user("nobody")).await.unwrap();
+    s.started().await;
+    assert_eq!(s.read_to_exit().await.stdout_text(), "65534\n");
+    let mut s = open(&mut h.data, as_user("")).await.unwrap();
+    s.started().await;
+    assert_eq!(s.read_to_exit().await.stdout_text(), "0\n");
+    let e = open(&mut h.data, as_user("no-such-user"))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.kind(), ErrorKind::SpawnFailed);
+
+    // Orphans are reaped: no zombie stays.
+    let mut s = open(
+        &mut h.data,
+        start("m", &["sh", "-c", "sleep 0.2 >/dev/null 2>&1 & exit 0"]),
+    )
+    .await
+    .unwrap();
+    s.started().await;
+    s.read_to_exit().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut s = open(
+        &mut h.data,
+        start(
+            "m",
+            &[
+                "sh",
+                "-c",
+                "grep -l '^State:.*Z' /proc/[0-9]*/status | wc -l",
+            ],
+        ),
+    )
+    .await
+    .unwrap();
+    s.started().await;
+    assert_eq!(
+        s.read_to_exit().await.stdout_text().trim(),
+        "0",
+        "zombies stay"
+    );
+
     // The disk was grown to disk_bytes.
     let mut s = open(
         &mut h.data,
@@ -359,13 +452,14 @@ async fn a_firecracker_machine_lives_its_whole_life() {
         "a stopped machine's disk is inactive"
     );
 
-    // What was written survives a stop and a start.
+    // What was written survives a stop and a start: Shutdown writes the
+    // filesystem out (no sync here on purpose).
     h.put(fc_spec("m", 3, DesiredState::Running)).await;
     h.wait_machine("m", "running again", |m| reconciled(m, 3, Phase::Running))
         .await;
     let mut s = open(
         &mut h.data,
-        start("m", &["sh", "-c", "echo kept > /root/f && sync"]),
+        start("m", &["sh", "-c", "echo kept > /root/f"]),
     )
     .await
     .unwrap();
@@ -380,6 +474,22 @@ async fn a_firecracker_machine_lives_its_whole_life() {
     h.put(fc_spec("m", 5, DesiredState::Running)).await;
     h.wait_machine("m", "running", |m| reconciled(m, 5, Phase::Running))
         .await;
+    // The clean stop left the filesystem clean: no journal recovery.
+    let mut s = open(
+        &mut h.data,
+        start(
+            "m",
+            &["sh", "-c", "dmesg | grep -c 'recovery complete' || true"],
+        ),
+    )
+    .await
+    .unwrap();
+    s.started().await;
+    assert_eq!(
+        s.read_to_exit().await.stdout_text().trim(),
+        "0",
+        "the filesystem was not unmounted cleanly"
+    );
     let mut s = open(&mut h.data, start("m", &["cat", "/root/f"]))
         .await
         .unwrap();
@@ -387,13 +497,26 @@ async fn a_firecracker_machine_lives_its_whole_life() {
     assert_eq!(s.read_to_exit().await.stdout_text(), "kept\n");
 
     // A VM killed behind towa-node's back is started again.
-    let pid = sh(&format!("pgrep -f -- '[-]-id {}-m'", h.host.prefix));
-    sh(&format!("kill -9 {pid}"));
+    let find = format!("pgrep -f -- '[-]-id {}-m' || true", h.host.prefix);
+    let old = sh(&find);
+    sh(&format!("kill -9 {old}"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let now = sh(&find);
+        if !now.is_empty() && now != old {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "not started again\n{}",
+            h.host.console()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     h.wait_for("restarted after a crash", 60, |s| {
-        machine(s, "m").is_some_and(|m| m.phase() == Phase::Running)
+        machine(s, "m").is_some_and(|m| m.phase() == Phase::Running && m.error.is_none())
     })
     .await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
     let mut s = open(&mut h.data, start("m", &["true"])).await.unwrap();
     s.started().await;
     assert_eq!(
@@ -401,10 +524,22 @@ async fn a_firecracker_machine_lives_its_whole_life() {
         Some(exec_exit::Status::Code(0))
     );
 
+    // A VM that hangs is still stopped, within the stop deadline.
+    let pid = sh(&find);
+    sh(&format!("kill -STOP {pid}"));
+    let t0 = std::time::Instant::now();
+    h.put(fc_spec("m", 6, DesiredState::Stopped)).await;
+    h.wait_machine("m", "a hung VM stopped", |m| {
+        reconciled(m, 6, Phase::Stopped)
+    })
+    .await;
+    eprintln!("stopping a hung VM: {:?}", t0.elapsed());
+    assert!(t0.elapsed() < Duration::from_secs(30));
+
     // Delete, forget, delete the image: nothing of the run stays.
     h.put(MachineSpec {
         id: "m".into(),
-        generation: 6,
+        generation: 7,
         desired: DesiredState::Deleted as i32,
         ..Default::default()
     })

@@ -26,10 +26,13 @@ pub trait Fetch: Send + Sync + 'static {
     ) -> Result<(PathBuf, String)>;
 }
 
-/// For tests and development: a reference `file:///path/to/image.ext4`
-/// names an ext4 file on the node, used as it is.
+/// For tests only (feature `fake`): a reference `file:///path/to/image.ext4`
+/// names an ext4 file on the node, used as it is. Never in a real node: it
+/// would let the node protocol read any file of the host.
+#[cfg(feature = "fake")]
 pub struct LocalFiles;
 
+#[cfg(feature = "fake")]
 #[async_trait]
 impl Fetch for LocalFiles {
     async fn fetch(

@@ -21,6 +21,9 @@ pub const MIB: u64 = 1024 * 1024;
 
 pub const COND_RECONCILING: &str = "Reconciling";
 
+/// The runtime class capability for `EgressMode::Managed` (stage 1e).
+pub const CAP_EGRESS_MANAGED: &str = "egress.managed";
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub capacity: Capacity,
@@ -265,6 +268,21 @@ impl Node {
                     .with("runtime_class", spec.runtime_class.clone()),
             );
         }
+        if spec
+            .network
+            .is_some_and(|n| n.mode() == EgressMode::Managed)
+            && !rt
+                .class()
+                .capabilities
+                .iter()
+                .any(|c| c == CAP_EGRESS_MANAGED)
+        {
+            return Err(err(
+                ErrorKind::Unsupported,
+                "this runtime class has no managed egress",
+            )
+            .with("runtime_class", spec.runtime_class.clone()));
+        }
         if spec.image_id.is_empty() {
             return Err(invalid("image_id", "the image is missing"));
         }
@@ -355,9 +373,13 @@ impl Node {
                     }
                     deleted = true;
                 } else if spec.desired() != DesiredState::Deleted {
+                    // The disk is made at its size once; growing it later
+                    // would mean touching a filesystem the tenant wrote.
+                    let disk = |s: &MachineSpec| s.resources.map(|r| r.disk_bytes);
                     for (field, same) in [
                         ("runtime_class", r.spec.runtime_class == spec.runtime_class),
                         ("image_id", r.spec.image_id == spec.image_id),
+                        ("resources.disk_bytes", disk(&r.spec) == disk(&spec)),
                     ] {
                         if !same {
                             return Err(err(ErrorKind::InvalidSpec, "this field cannot change")

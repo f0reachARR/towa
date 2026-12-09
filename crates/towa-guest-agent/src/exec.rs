@@ -131,16 +131,23 @@ impl Execs {
             None => std::env::var("HOME").unwrap_or_else(|_| "/".into()),
         };
 
+        // A user's home may not exist (nobody's is /nonexistent): start in /.
+        let cwd = if !spec.cwd.is_empty() {
+            spec.cwd.clone()
+        } else if std::path::Path::new(&home).is_dir() {
+            home.clone()
+        } else {
+            "/".into()
+        };
+        if !std::path::Path::new(&cwd).is_dir() {
+            return Err(error(ErrorKind::SpawnFailed, format!("no directory {cwd}")));
+        }
         let mut cmd = Command::new(program);
         cmd.args(&spec.argv[1..])
             .env_clear()
             .env("PATH", DEFAULT_PATH)
             .env("HOME", &home)
-            .current_dir(if spec.cwd.is_empty() {
-                &home
-            } else {
-                &spec.cwd
-            })
+            .current_dir(&cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

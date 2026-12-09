@@ -101,12 +101,23 @@ async fn api(sock: &Path, method: &str, path: &str, body: &Value) -> Result<Stri
         let mut s = UnixStream::connect(sock)
             .await
             .map_err(|e| internal(format!("connecting to {}: {e}", sock.display())))?;
-        let body = serde_json::to_vec(body).expect("JSON values serialize");
-        let head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        );
+        // Firecracker refuses a GET with a body.
+        let (body, head) = if method == "GET" {
+            (
+                Vec::new(),
+                format!(
+                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\r\n"
+                ),
+            )
+        } else {
+            let body = serde_json::to_vec(body).expect("JSON values serialize");
+            let head = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            (body, head)
+        };
         let io = |e: std::io::Error| internal(format!("{method} {path}: {e}"));
         s.write_all(head.as_bytes()).await.map_err(io)?;
         s.write_all(&body).await.map_err(io)?;
@@ -170,6 +181,13 @@ async fn api(sock: &Path, method: &str, path: &str, body: &Value) -> Result<Stri
 /// Opens a connection to the guest's vsock port through Firecracker's
 /// hybrid vsock socket.
 async fn dial_vsock(uds: &Path, port: u32) -> std::io::Result<UnixStream> {
+    // A guest that hangs must not hang its stop: everything has a deadline.
+    tokio::time::timeout(Duration::from_secs(2), dial_vsock_inner(uds, port))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "vsock connect timed out"))?
+}
+
+async fn dial_vsock_inner(uds: &Path, port: u32) -> std::io::Result<UnixStream> {
     let mut s = UnixStream::connect(uds).await?;
     s.write_all(format!("CONNECT {port}\n").as_bytes()).await?;
     // One byte at a time: the guest's first HTTP/2 frame may follow the
@@ -260,12 +278,33 @@ impl Firecracker {
     }
 
     /// The running VM's jail, if one runs.
-    fn running_jail(&self, id: &str) -> Result<Option<(String, i32)>> {
+    /// The jail of a VM that runs: its process exists, and Firecracker does
+    /// not say the instance has not started. A VM left half-started
+    /// (towa-node died between starting jailer and InstanceStart) is not
+    /// running; one whose API does not answer is, so that stopping it kills
+    /// it.
+    async fn running_jail(&self, id: &str) -> Result<Option<(String, i32)>> {
         let Some(slot) = self.slot(id)? else {
             return Ok(None);
         };
         let jail = self.jail_id(slot);
-        Ok(find_process(&jail).map(|pid| (jail, pid)))
+        let Some(pid) = find_process(&jail) else {
+            return Ok(None);
+        };
+        let sock = self.jail_root(&jail).join("run/firecracker.socket");
+        let info = tokio::time::timeout(Duration::from_secs(2), api(&sock, "GET", "/", &json!({})))
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+        let Some(info) = info else {
+            return Ok(Some((jail, pid)));
+        };
+        let state: Value = serde_json::from_str(&info).unwrap_or_default();
+        if state["state"] == "Not started" {
+            Ok(None)
+        } else {
+            Ok(Some((jail, pid)))
+        }
     }
 
     async fn ensure_netns(&self, jail: &str) -> Result<()> {
@@ -526,7 +565,7 @@ impl Runtime for Firecracker {
     }
 
     async fn observe(&self, id: &str) -> Result<Observed> {
-        if self.running_jail(id)?.is_some() {
+        if self.running_jail(id).await?.is_some() {
             return Ok(Observed::Running);
         }
         if self.pool.volume(&thin::machine_owner(id))?.is_some() {
@@ -585,7 +624,7 @@ impl Runtime for Firecracker {
     }
 
     async fn start(&self, spec: &MachineSpec) -> Result<()> {
-        if self.running_jail(&spec.id)?.is_some() {
+        if self.running_jail(&spec.id).await?.is_some() {
             return Ok(());
         }
         self.pool.check_health().await?;
@@ -593,8 +632,8 @@ impl Runtime for Firecracker {
             return Err(internal("start before create"));
         };
         let slot = self.take_slot(&spec.id)?;
-        // Leftovers of a VM that died.
-        self.teardown(&spec.id, slot).await?;
+        // Leftovers of a VM that died, or that never finished starting.
+        self.kill_and_teardown(&spec.id, slot).await?;
         let slot = self.take_slot(&spec.id)?;
         let jail = self.jail_id(slot);
         let uid = self.cfg.uid_base + slot as u32;
@@ -648,17 +687,18 @@ impl Runtime for Firecracker {
     }
 
     async fn delete(&self, id: &str) -> Result<()> {
-        if self.running_jail(id)?.is_some() {
+        if self.running_jail(id).await?.is_some() {
             return Err(internal("delete while running"));
         }
         if let Some(slot) = self.slot(id)? {
-            self.teardown(id, slot).await?;
+            // A half-started VM may still be there.
+            self.kill_and_teardown(id, slot).await?;
         }
         self.pool.remove(&thin::machine_owner(id)).await
     }
 
     async fn guest(&self, id: &str) -> Result<Channel> {
-        let Some((jail, _)) = self.running_jail(id)? else {
+        let Some((jail, _)) = self.running_jail(id).await? else {
             return Err(Failure::retry(
                 ErrorKind::GuestUnreachable,
                 "the machine is not running",

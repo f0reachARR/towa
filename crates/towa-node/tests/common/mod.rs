@@ -3,6 +3,7 @@
 #![allow(dead_code, unused_imports)]
 
 pub mod exec;
+pub mod exec_cases;
 
 pub use std::path::{Path, PathBuf};
 pub use std::sync::Arc;

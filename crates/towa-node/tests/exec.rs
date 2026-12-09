@@ -6,9 +6,10 @@
 mod common;
 
 use common::exec::*;
+use common::exec_cases as cases;
 use common::*;
 use towa_guest_agent::exec as agent_exec;
-use towa_node_proto::v1::{CloseStdin, ExecStart, Signal, exec_exit, exec_request};
+use towa_node_proto::v1::{CloseStdin, exec_exit, exec_request};
 
 async fn running_machine(h: &mut Harness, id: &str) {
     h.import("img").await;
@@ -21,197 +22,56 @@ async fn running_machine(h: &mut Harness, id: &str) {
 async fn exec_runs_a_command_and_reports_its_exit() {
     let mut h = Harness::new().await;
     running_machine(&mut h, "m").await;
-    let mut s = open(
-        &mut h.data,
-        start("m", &["sh", "-c", "echo out; echo err >&2; exit 3"]),
-    )
-    .await
-    .unwrap();
-    assert!(!s.started().await.is_empty());
-    let r = s.read_to_exit().await;
-    assert_eq!(r.stdout_text(), "out\n");
-    assert_eq!(r.stderr_text(), "err\n");
-    assert_contiguous(&r.stdout, 0);
-    assert_contiguous(&r.stderr, 0);
-    assert_eq!(r.exit, Some(exec_exit::Status::Code(3)));
+    cases::exec_runs_a_command_and_reports_its_exit(&mut h.data, "m").await;
 }
 
 #[tokio::test]
 async fn env_and_cwd_reach_the_process() {
     let mut h = Harness::new().await;
     running_machine(&mut h, "m").await;
-    let mut s = open(
-        &mut h.data,
-        exec_request::Msg::Start(ExecStart {
-            machine_id: "m".into(),
-            argv: vec!["sh".into(), "-c".into(), "echo $GREETING; pwd".into()],
-            env: [("GREETING".to_string(), "hi".to_string())].into(),
-            cwd: "/".into(),
-            user: String::new(),
-        }),
-    )
-    .await
-    .unwrap();
-    s.started().await;
-    let r = s.read_to_exit().await;
-    assert_eq!(r.stdout_text(), "hi\n/\n");
-    assert_eq!(r.exit, Some(exec_exit::Status::Code(0)));
+    cases::env_and_cwd_reach_the_process(&mut h.data, "m").await;
 }
 
 #[tokio::test]
 async fn attach_reads_on_from_the_offsets_and_shares_stdin() {
     let mut h = Harness::new().await;
     running_machine(&mut h, "m").await;
-    let mut s = open(&mut h.data, start("m", &["cat"])).await.unwrap();
-    let id = s.started().await;
-    s.stdin("one\n").await;
-    let r = s.read_until(|r| r.stdout_text() == "one\n").await;
-    assert_contiguous(&r.stdout, 0);
-    drop(s);
-
-    // The process runs on without a connection.
-    let mut s = open(&mut h.data, attach("m", &id, 4, 0)).await.unwrap();
-    s.stdin("two\n").await;
-    let r = s.read_until(|r| r.stdout_text() == "two\n").await;
-    assert_contiguous(&r.stdout, 4);
-    s.send(exec_request::Msg::CloseStdin(CloseStdin {})).await;
-    let r = s.read_to_exit().await;
-    assert!(r.stdout.is_empty());
-    assert_eq!(r.exit, Some(exec_exit::Status::Code(0)));
+    cases::attach_reads_on_from_the_offsets_and_shares_stdin(&mut h.data, "m").await;
 }
 
 #[tokio::test]
 async fn output_written_while_nobody_reads_is_kept() {
     let mut h = Harness::new().await;
     running_machine(&mut h, "m").await;
-    let mut s = open(
-        &mut h.data,
-        start("m", &["sh", "-c", "echo early; exec cat"]),
-    )
-    .await
-    .unwrap();
-    let id = s.started().await;
-    drop(s);
-
-    let mut s = open(&mut h.data, attach("m", &id, 0, 0)).await.unwrap();
-    let r = s.read_until(|r| r.stdout_text() == "early\n").await;
-    assert_contiguous(&r.stdout, 0);
-    s.send(exec_request::Msg::CloseStdin(CloseStdin {})).await;
-    assert_eq!(
-        s.read_to_exit().await.exit,
-        Some(exec_exit::Status::Code(0))
-    );
+    cases::output_written_while_nobody_reads_is_kept(&mut h.data, "m").await;
 }
 
 #[tokio::test]
 async fn a_finished_exec_still_gives_its_output_and_exit() {
     let mut h = Harness::new().await;
     running_machine(&mut h, "m").await;
-    let mut s = open(&mut h.data, start("m", &["sh", "-c", "echo done"]))
-        .await
-        .unwrap();
-    let id = s.started().await;
-    s.read_to_exit().await;
-
-    let mut s = open(&mut h.data, attach("m", &id, 0, 0)).await.unwrap();
-    let r = s.read_to_exit().await;
-    assert_eq!(r.stdout_text(), "done\n");
-    assert_eq!(r.exit, Some(exec_exit::Status::Code(0)));
-
-    // From the end: only the exit.
-    let mut s = open(&mut h.data, attach("m", &id, 5, 0)).await.unwrap();
-    let r = s.read_to_exit().await;
-    assert!(r.stdout.is_empty());
-    assert_eq!(r.exit, Some(exec_exit::Status::Code(0)));
-
-    // Past the end: a mistake of the client.
-    let e = open(&mut h.data, attach("m", &id, 6, 0))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(e.kind(), ErrorKind::InvalidArgument);
+    cases::a_finished_exec_still_gives_its_output_and_exit(&mut h.data, "m").await;
 }
 
 #[tokio::test]
 async fn a_signal_reaches_the_process() {
     let mut h = Harness::new().await;
     running_machine(&mut h, "m").await;
-    let mut s = open(&mut h.data, start("m", &["sleep", "30"]))
-        .await
-        .unwrap();
-    s.started().await;
-    s.send(exec_request::Msg::Signal(Signal { number: 15 }))
-        .await;
-    assert_eq!(
-        s.read_to_exit().await.exit,
-        Some(exec_exit::Status::Signal(15))
-    );
+    cases::a_signal_reaches_the_process(&mut h.data, "m").await;
 }
 
 #[tokio::test]
 async fn closing_the_sending_side_does_not_end_the_exec() {
     let mut h = Harness::new().await;
     running_machine(&mut h, "m").await;
-    let mut s = open(
-        &mut h.data,
-        start("m", &["sh", "-c", "sleep 0.2; echo late"]),
-    )
-    .await
-    .unwrap();
-    s.tx = None;
-    s.started().await;
-    let r = s.read_to_exit().await;
-    assert_eq!(r.stdout_text(), "late\n");
-    assert_eq!(r.exit, Some(exec_exit::Status::Code(0)));
+    cases::closing_the_sending_side_does_not_end_the_exec(&mut h.data, "m").await;
 }
 
 #[tokio::test]
 async fn exec_rejects_bad_requests() {
     let mut h = Harness::new().await;
     running_machine(&mut h, "m").await;
-
-    for token in [None, Some("wrong")] {
-        let e = open_with(&mut h.data, token, start("m", &["true"]))
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(e.kind(), ErrorKind::Unauthenticated, "token {token:?}");
-    }
-
-    let e = open(&mut h.data, exec_request::Msg::Stdin(b"x".to_vec()))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(e.kind(), ErrorKind::InvalidArgument);
-
-    let e = open(&mut h.data, start("nope", &["true"]))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(e.kind(), ErrorKind::MachineNotFound);
-
-    let e = open(&mut h.data, attach("m", "no-such-exec", 0, 0))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(e.kind(), ErrorKind::ExecNotFound);
-
-    let e = open(&mut h.data, start("m", &["/no/such/program"]))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(e.kind(), ErrorKind::SpawnFailed);
-
-    let e = open(&mut h.data, start("m", &[])).await.err().unwrap();
-    assert_eq!(e.kind(), ErrorKind::InvalidArgument);
-
-    // A second start on the same stream ends it.
-    let mut s = open(&mut h.data, start("m", &["cat"])).await.unwrap();
-    s.started().await;
-    s.send(start("m", &["true"])).await;
-    let e = s.next().await.err().unwrap();
-    assert_eq!(e.kind(), ErrorKind::InvalidArgument);
-
+    cases::exec_rejects_bad_requests(&mut h.data, "m").await;
     // A machine that is not running.
     h.put(spec("m", 2, DesiredState::Stopped)).await.unwrap();
     h.wait_machine("m", "stopped", |m| reconciled(m, 2, Phase::Stopped))

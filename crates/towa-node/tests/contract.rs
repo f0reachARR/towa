@@ -117,6 +117,14 @@ async fn put_machine_rejects_what_the_records_decide() {
     assert_eq!(e.kind(), ErrorKind::InvalidSpec);
     assert_eq!(e.metadata["field"], "image_id");
 
+    // Managed egress needs a runtime class that offers it.
+    let mut s = spec("m9", 1, DesiredState::Running);
+    s.network = Some(NetworkSpec {
+        mode: EgressMode::Managed as i32,
+    });
+    let e = h.put(s).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported);
+
     // Resources change only while the machine is declared stopped and has
     // stopped; they apply at the next start.
     let mut s = spec("m1", 2, DesiredState::Stopped);
@@ -141,6 +149,18 @@ async fn put_machine_rejects_what_the_records_decide() {
             .vcpus,
         2
     );
+
+    // The disk size never changes, stopped or not.
+    let mut s = spec("m1", 4, DesiredState::Stopped);
+    s.resources.as_mut().unwrap().vcpus = 2;
+    h.put(s.clone()).await.unwrap();
+    h.wait_machine("m1", "stopped", |m| reconciled(m, 4, Phase::Stopped))
+        .await;
+    s.generation = 5;
+    s.resources.as_mut().unwrap().disk_bytes *= 2;
+    let e = h.put(s).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidSpec);
+    assert_eq!(e.metadata["field"], "resources.disk_bytes");
 }
 
 #[tokio::test]
