@@ -169,7 +169,7 @@ impl ThinImages {
     ) -> Result<u64> {
         let owner = thin::image_owner(image_id);
         let file = &fetched.ext4;
-        let size = std::fs::metadata(&file)
+        let size = std::fs::metadata(file)
             .map_err(|e| Failure::retry(ErrorKind::Internal, format!("{}: {e}", file.display())))?
             .len();
         let sectors = thin::sectors_for(size);
