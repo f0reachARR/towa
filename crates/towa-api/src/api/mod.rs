@@ -24,6 +24,17 @@ use crate::ids::sha256_hex;
 #[derive(Clone)]
 pub struct AppState {
     pub db: Db,
+    /// Event streams open now.
+    pub streams: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl AppState {
+    pub fn new(db: Db) -> Self {
+        AppState {
+            db,
+            streams: Default::default(),
+        }
+    }
 }
 
 pub fn router(state: AppState) -> Router {

@@ -81,16 +81,18 @@ pub(crate) fn operation_json(r: &sqlx::any::AnyRow) -> Value {
     })
 }
 
-/// The registry host of an OCI reference, as Docker reads it: the first
-/// component if it looks like a host, else Docker Hub.
-pub fn registry_of(reference: &str) -> String {
-    let reference = reference.strip_prefix("docker://").unwrap_or(reference);
-    match reference.split_once('/') {
-        Some((first, _)) if first.contains('.') || first.contains(':') || first == "localhost" => {
-            first.to_ascii_lowercase()
-        }
-        _ => "docker.io".into(),
-    }
+/// The registry host an OCI reference names, read by the parser towa-node
+/// fetches with (`towa_node_proto::reference`), so that what is checked is
+/// what is fetched. Hosts compare without case; Docker Hub is `docker.io`.
+/// None: towa-node would refuse the reference too.
+pub fn registry_of(reference: &str) -> Option<String> {
+    let r = towa_node_proto::reference::Reference::parse(reference)?;
+    let host = r.registry.to_ascii_lowercase();
+    Some(if host == "registry-1.docker.io" {
+        "docker.io".into()
+    } else {
+        host
+    })
 }
 
 /// The node new things go to. Stage 1c has one node; placement is stage 4.
@@ -157,7 +159,8 @@ async fn import(
     let result: ApiResult<Reply> = async move {
         // The node fetches from where the reference says: only from
         // registries an operator allowed (docs/design/api.md).
-        let host = registry_of(&reference);
+        let host = registry_of(&reference)
+            .ok_or_else(|| ApiError::invalid("reference", "not an image reference"))?;
         let allowed = sqlx::query("SELECT host FROM registries WHERE host = $1")
             .bind(&host)
             .fetch_optional(&mut **tx)
@@ -272,16 +275,23 @@ async fn delete_image(
         };
     let tx = &mut p.tx;
     let result: ApiResult<Reply> = async move {
-        let state: String = sqlx::query("SELECT state FROM images WHERE id = $1")
-            .bind(&id)
-            .fetch_one(&mut **tx)
-            .await?
-            .get(0);
-        if state == "deleting" {
-            return Err(ApiError::precondition("the image is being deleted"));
-        }
-        if state == "importing" {
-            return Err(ApiError::precondition("the image is still being imported"));
+        // The row first: a machine or template made at the same time takes
+        // it too (see `claim_image`), so one of the two waits for the other
+        // and sees what it did.
+        let taken = sqlx::query(
+            "UPDATE images SET state = 'deleting' WHERE id = $1 AND state IN ('ready', 'failed')",
+        )
+        .bind(&id)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        if taken == 0 {
+            let state: String = sqlx::query("SELECT state FROM images WHERE id = $1")
+                .bind(&id)
+                .fetch_one(&mut **tx)
+                .await?
+                .get(0);
+            return Err(ApiError::precondition(format!("the image is {state}")));
         }
         let used: i64 = sqlx::query(
             "SELECT (SELECT COUNT(*) FROM templates WHERE image = $1) + \
@@ -292,12 +302,13 @@ async fn delete_image(
         .await?
         .get(0);
         if used > 0 {
+            // Rolled back with the transaction: the image stays as it was.
             return Err(ApiError::precondition(
                 "templates or machines use this image",
             ));
         }
         let op = new_operation(tx, &project, "delete_image", &id, &json!({})).await?;
-        sqlx::query("UPDATE images SET state = 'deleting', delete_op = $1 WHERE id = $2")
+        sqlx::query("UPDATE images SET delete_op = $1 WHERE id = $2")
             .bind(&op)
             .bind(&id)
             .execute(&mut **tx)
@@ -351,6 +362,24 @@ pub(crate) fn resources(v: Option<&Value>, field: &str) -> ApiResult<(i64, i64, 
     Ok((vcpus, memory, disk))
 }
 
+/// Takes the image's row for a new template or machine, if its state is
+/// one of `states`: an image deletion at the same time takes the row first
+/// or waits for this one (`delete_image`), never both passing.
+pub(crate) async fn claim_image(tx: &mut Tx<'_>, id: &str, states: &[&str]) -> ApiResult<bool> {
+    let sql = match states {
+        ["ready"] => "UPDATE images SET state = state WHERE id = $1 AND state = 'ready'",
+        _ => {
+            "UPDATE images SET state = state WHERE id = $1 AND state IN ('ready', 'importing', 'failed')"
+        }
+    };
+    Ok(sqlx::query(sql)
+        .bind(id)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected()
+        == 1)
+}
+
 pub(crate) fn node_has_class(hello: &Value, class: &str) -> bool {
     hello["runtime_classes"]
         .as_array()
@@ -384,8 +413,8 @@ async fn create_template(
             .fetch_optional(&mut **tx)
             .await?
             .ok_or_else(|| ApiError::invalid("image", "no such image in this project"))?;
-        if image.get::<String, _>("state") == "deleting" {
-            return Err(ApiError::invalid("image", "the image is being deleted"));
+        if !claim_image(tx, &image.get::<String, _>("id"), &["ready", "importing", "failed"]).await? {
+            return Err(ApiError::invalid("image", "the image is being deleted or gone"));
         }
         let node: String = image.get("node");
         let hello: Option<String> = sqlx::query("SELECT hello FROM nodes WHERE id = $1")
@@ -509,20 +538,48 @@ async fn show_operation(
 mod tests {
     use super::registry_of;
 
+    /// What towa-api checks and what towa-node fetches from are one host,
+    /// for references meant to confuse the two.
     #[test]
-    fn registries_are_read_as_docker_does() {
-        assert_eq!(registry_of("ubuntu:24.04"), "docker.io");
-        assert_eq!(registry_of("library/ubuntu"), "docker.io");
-        assert_eq!(registry_of("docker.io/library/ubuntu"), "docker.io");
-        assert_eq!(registry_of("ghcr.io/o/r:1"), "ghcr.io");
-        assert_eq!(
-            registry_of("127.0.0.1:5077/towa/caps:test"),
-            "127.0.0.1:5077"
-        );
-        assert_eq!(registry_of("localhost/x"), "localhost");
-        assert_eq!(
-            registry_of("Registry.Example/x@sha256:00"),
-            "registry.example"
-        );
+    fn the_checked_registry_is_the_fetched_one() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("ubuntu:24.04", Some("docker.io")),
+            ("library/ubuntu", Some("docker.io")),
+            ("docker.io/library/ubuntu", Some("docker.io")),
+            ("ghcr.io/o/r:1", Some("ghcr.io")),
+            ("127.0.0.1:5077/towa/caps:test", Some("127.0.0.1:5077")),
+            ("localhost/x", Some("localhost")),
+            ("localhost:5000/x", Some("localhost:5000")),
+            ("Registry.Example/x@sha256:00", Some("registry.example")),
+            // Not a host: refused on both sides.
+            ("docker://evil.example/x", None),
+            ("evil.example/x@good.example/y", Some("evil.example")),
+            ("good.example@evil.example/x", None),
+            ("user:pw@evil.example/x", None),
+            ("evil.example:/x", None),
+            ("evil.example:99999999/x", None),
+            ("x", Some("docker.io")),
+            ("", None),
+            ("a/../b", None),
+            (" evil.example/x", Some("evil.example")),
+            ("evil.example/x y", None),
+        ];
+        for (r, want) in cases {
+            assert_eq!(registry_of(r).as_deref(), *want, "{r:?}");
+            let fetched = towa_node_proto::reference::Reference::parse(r)
+                .map(|p| p.registry.to_ascii_lowercase());
+            let fetched = fetched.map(|h| {
+                if h == "registry-1.docker.io" {
+                    "docker.io".into()
+                } else {
+                    h
+                }
+            });
+            assert_eq!(
+                fetched.as_deref(),
+                *want,
+                "{r:?}: towa-node reads it otherwise"
+            );
+        }
     }
 }

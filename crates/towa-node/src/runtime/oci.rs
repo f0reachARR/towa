@@ -69,72 +69,18 @@ fn internal(what: impl std::fmt::Display) -> Failure {
 
 // ---- naming an image -------------------------------------------------------
 
-/// Where an image lives. What `docker pull` would make of the same string.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Reference {
-    pub registry: String,
-    pub repository: String,
-    /// A tag or a digest.
-    pub reference: String,
-}
+pub use towa_node_proto::reference::Reference;
 
-impl Reference {
-    pub fn parse(image: &str) -> Option<Self> {
-        let image = image.trim();
-        if image.is_empty()
-            || image.len() > 512
-            || image.contains(|c: char| c.is_whitespace() || c.is_control())
-            || image.contains("..")
-        {
-            return None;
-        }
-        let (first, rest) = image.split_once('/').unwrap_or(("", image));
-        let names_a_registry = first.contains('.') || first.contains(':') || first == "localhost";
-        let (registry, path) = if names_a_registry {
-            (first.to_string(), rest.to_string())
-        } else {
-            ("registry-1.docker.io".to_string(), image.to_string())
-        };
-        let registry = if registry == "docker.io" {
-            "registry-1.docker.io".to_string()
-        } else {
-            registry
-        };
-        // A colon after the last slash is a tag; before it, a port.
-        let (repository, reference) = if let Some((r, d)) = path.split_once('@') {
-            (r.split(':').next().unwrap_or(r).to_string(), d.to_string())
-        } else {
-            match path.rsplit_once(':') {
-                Some((r, t)) if !t.contains('/') => (r.to_string(), t.to_string()),
-                _ => (path.clone(), "latest".to_string()),
-            }
-        };
-        if repository.is_empty() || reference.is_empty() {
-            return None;
-        }
-        let repository = if registry == "registry-1.docker.io" && !repository.contains('/') {
-            format!("library/{repository}")
-        } else {
-            repository
-        };
-        Some(Self {
-            registry,
-            repository,
-            reference,
-        })
-    }
-
-    /// Plain HTTP only to this machine, as Docker treats a local registry.
-    fn base(&self) -> String {
-        let host = self.registry.split(':').next().unwrap_or("");
-        let local = host == "localhost" || host == "127.0.0.1";
-        format!(
-            "{}://{}/v2/{}",
-            if local { "http" } else { "https" },
-            self.registry,
-            self.repository
-        )
-    }
+/// Plain HTTP only to this machine, as Docker treats a local registry.
+fn base(r: &Reference) -> String {
+    let host = r.registry.split(':').next().unwrap_or("");
+    let local = host == "localhost" || host == "127.0.0.1";
+    format!(
+        "{}://{}/v2/{}",
+        if local { "http" } else { "https" },
+        r.registry,
+        r.repository
+    )
 }
 
 // ---- the registry ----------------------------------------------------------
@@ -227,7 +173,7 @@ impl Registry {
                 .connect_timeout(Duration::from_secs(15))
                 .build()
                 .map_err(internal)?,
-            base: r.base(),
+            base: base(r),
             bearer: None,
         })
     }
@@ -928,7 +874,7 @@ mod tests {
         assert_eq!(r.reference, "sha256:abc");
         let r = Reference::parse("localhost:5000/x").unwrap();
         assert_eq!(r.reference, "latest");
-        assert!(r.base().starts_with("http://"));
+        assert!(base(&r).starts_with("http://"));
         assert!(Reference::parse("a/../b").is_none());
         assert!(Reference::parse("").is_none());
     }

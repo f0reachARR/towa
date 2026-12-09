@@ -116,12 +116,7 @@ async fn allow(
     Path(host): Path<String>,
 ) -> ApiResult<StatusCode> {
     caller.require_operator()?;
-    let valid = !host.is_empty()
-        && host.len() <= 253
-        && host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c));
-    if !valid {
+    if !towa_node_proto::reference::is_host(&host) {
         return Err(ApiError::invalid("host", "a host name, with a port if any"));
     }
     let host = host.to_ascii_lowercase();

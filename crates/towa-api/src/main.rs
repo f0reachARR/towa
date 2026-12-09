@@ -79,11 +79,26 @@ async fn serve(cfg: Config) {
             ..Default::default()
         },
     );
+    // Idempotency keys are kept a day (docs/design/api.md).
+    let expiry = {
+        let db = db.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(Duration::from_secs(3600));
+            loop {
+                every.tick().await;
+                match towa_api::db::expire_idempotency(&db).await {
+                    Ok(n) if n > 0 => tracing::info!(n, "idempotency keys expired"),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "expiring idempotency keys"),
+                }
+            }
+        })
+    };
     let listener = tokio::net::TcpListener::bind(cfg.listen)
         .await
         .unwrap_or_else(|e| fail(format!("{}: {e}", cfg.listen)));
     tracing::info!(listen = %cfg.listen, backend = ?db.backend, "towa-api started");
-    let app = router(AppState { db });
+    let app = router(AppState::new(db));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .unwrap_or_else(|e| fail(e));
     tokio::select! {
@@ -92,4 +107,5 @@ async fn serve(cfg: Config) {
         _ = tokio::signal::ctrl_c() => tracing::info!("stopping; the machines keep running"),
     }
     control.abort();
+    expiry.abort();
 }

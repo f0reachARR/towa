@@ -8,7 +8,7 @@ use axum::routing::{get, post};
 use serde_json::{Value, json};
 use sqlx::Row;
 
-use super::images::{node_has_class, owned, resources};
+use super::images::{claim_image, node_has_class, owned, resources};
 use super::{AppState, Begun, Reply, check_name, field, idempotent, opt_field, project};
 use crate::auth::Caller;
 use crate::db::now_ms;
@@ -44,6 +44,9 @@ pub(crate) fn machine_json(r: &sqlx::any::AnyRow) -> Value {
             "generation": r.get::<i64, _>("observed_generation"),
             "error": r.get::<Option<String>, _>("error").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
         },
+        // Why the latest declaration has not reached the node yet (it is
+        // sent again), or why the node refused it (it is not).
+        "declaration_error": r.get::<Option<String>, _>("declaration_error").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
         "forgotten": r.get::<i64, _>("forgotten") != 0,
         "created_ms": r.get::<i64, _>("created_ms"),
         "updated_ms": r.get::<i64, _>("updated_ms"),
@@ -111,7 +114,7 @@ async fn create(
             .bind(&image_id)
             .fetch_one(&mut **tx)
             .await?;
-        if image.get::<String, _>("state") != "ready" {
+        if !claim_image(tx, &image_id, &["ready"]).await? {
             return Err(ApiError::new(StatusCode::CONFLICT, "IMAGE_NOT_FOUND", "the template's image is not ready"));
         }
         if disk < image.get::<i64, _>("size_bytes") {
@@ -146,9 +149,9 @@ async fn create(
         let now = now_ms();
         let r = sqlx::query(
             "INSERT INTO machines (id, project, name, template, image, runtime_class, vcpus, memory_bytes, disk_bytes, \
-             node, desired, generation, egress_principal, phase, observed_generation, error, rejected_generation, \
-             forgotten, created_ms, updated_ms) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, 'pending', 0, NULL, 0, 0, $13, $13)",
+             node, desired, generation, egress_principal, phase, observed_generation, error, declaration_error, \
+             rejected_generation, forgotten, created_ms, updated_ms) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, 'pending', 0, NULL, NULL, 0, 0, $13, $13)",
         )
         .bind(&id)
         .bind(&project)

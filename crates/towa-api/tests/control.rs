@@ -232,6 +232,24 @@ async fn an_import_interrupted_by_a_restart_is_done_once() {
             .count();
         assert_eq!(imports, 1, "{name}");
 
+        // The same import sent again with its key: the same image and
+        // operation, nothing more on the node.
+        let again = api
+            .post(
+                &format!("/v1/projects/{}/images", s.project),
+                "image-2",
+                json!({"reference": "registry.example/other:1"}),
+            )
+            .await;
+        assert_eq!(
+            (
+                again["image"]["id"].as_str(),
+                again["operation"]["id"].as_str()
+            ),
+            (Some(image.as_str()), Some(op.as_str())),
+            "{name}"
+        );
+
         // Images only from allowed registries; failures are reported.
         let (st, v) = api
             .call(
@@ -278,6 +296,105 @@ async fn an_import_interrupted_by_a_restart_is_done_once() {
         })
         .await;
         assert!(!node.images.has(&image), "{name}");
+        api.down().await;
+    }
+}
+
+/// An image deleted while machines and templates are made from it: either
+/// the deletion is refused or the making is, never both done.
+#[tokio::test]
+async fn an_image_is_not_deleted_from_under_a_new_machine() {
+    for (name, db, _d) in common::dbs().await {
+        let node = TestNode::start().await;
+        let mut api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        // The template goes, so only the race holds the image.
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::DELETE,
+                &format!("/v1/templates/{}", s.template),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(st, 204, "{name}");
+        let mut images = vec![];
+        for i in 0..50 {
+            let r = api
+                .post(&format!("/v1/projects/{}/images", s.project), &format!("img-{i}"), json!({"name": format!("i{i}"), "reference": format!("registry.example/r:{i}")}))
+                .await;
+            images.push(r["image"]["id"].as_str().unwrap().to_owned());
+        }
+        for img in &images {
+            api.wait("ready", &format!("/v1/images/{img}"), |v| {
+                v["state"] == "ready"
+            })
+            .await;
+        }
+        let machines = format!("/v1/projects/{}/machines", s.project);
+        let templates = format!("/v1/projects/{}/templates", s.project);
+        let mut both = 0;
+        let res = json!({"vcpus": 1, "memory_bytes": 128 * MIB, "disk_bytes": 128 * MIB});
+        for (i, img) in images.iter().enumerate() {
+            // Machines are made from templates: the template goes first,
+            // then the image, while a machine is made from the template.
+            let pre = if i % 2 == 0 {
+                let t = api.post(&templates, &format!("pre-{i}"), json!({"name": format!("t{i}"), "image": img, "runtime_class": CLASS, "resources": res})).await;
+                t["id"].as_str().unwrap().to_owned()
+            } else {
+                String::new()
+            };
+            let make = async {
+                if i % 2 == 0 {
+                    api.call(
+                        &api.token,
+                        Method::POST,
+                        &machines,
+                        Some(&format!("m-{i}")),
+                        Some(json!({"template": format!("t{i}"), "desired_state": "stopped"})),
+                    )
+                    .await
+                } else {
+                    api.call(&api.token, Method::POST, &templates, Some(&format!("t-{i}")),
+                        Some(json!({"name": format!("t{i}"), "image": img, "runtime_class": CLASS, "resources": res}))).await
+                }
+            };
+            let del = async {
+                if i % 2 == 0 {
+                    let (st, _) = api
+                        .call(
+                            &api.token,
+                            Method::DELETE,
+                            &format!("/v1/templates/{pre}"),
+                            None,
+                            None,
+                        )
+                        .await;
+                    assert_eq!(st, 204);
+                }
+                api.call(
+                    &api.token,
+                    Method::DELETE,
+                    &format!("/v1/images/{img}"),
+                    Some(&format!("d-{i}")),
+                    None,
+                )
+                .await
+            };
+            let ((ms, mv), (ds, dv)) = tokio::join!(make, del);
+            assert!(ms == 201 || ms == 400, "{name}: {ms} {mv}");
+            assert!(ds == 202 || ds == 409, "{name}: {ds} {dv}");
+            assert!(
+                !(ms == 201 && ds == 202),
+                "{name}: image {img} deleted under a new {}",
+                if i % 2 == 0 { "machine" } else { "template" }
+            );
+            if ms == 201 && ds == 409 {
+                both += 1;
+            }
+        }
+        eprintln!("{name}: {both} of 50 made first");
         api.down().await;
     }
 }
@@ -502,6 +619,52 @@ async fn roles_and_scopes_bound_what_a_token_does() {
             (403, Some("PERMISSION_DENIED")),
             "{name}"
         );
+        // A token for a project by name reaches it (kept as its ID).
+        let (st, t) = api
+            .call(
+                &alice_token,
+                Method::POST,
+                "/v1/tokens",
+                None,
+                Some(json!({"scopes": ["machines:read"], "projects": ["p"]})),
+            )
+            .await;
+        assert_eq!(st, 201, "{name}");
+        let (_, list) = api
+            .call(&alice_token, Method::GET, "/v1/tokens", None, None)
+            .await;
+        let shown = list["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == t["id"])
+            .unwrap()
+            .clone();
+        assert_eq!(
+            shown["projects"][0].as_str(),
+            Some(s.project.as_str()),
+            "{name}: {shown}"
+        );
+        let (st, _) = api
+            .call(
+                t["token"].as_str().unwrap(),
+                Method::GET,
+                &machines,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(st, 200, "{name}");
+        let (st, _) = api
+            .call(
+                &alice_token,
+                Method::POST,
+                "/v1/tokens",
+                None,
+                Some(json!({"scopes": ["machines:read"], "projects": ["nope"]})),
+            )
+            .await;
+        assert_eq!(st, 400, "{name}");
         // Operators only: nodes, registries, principals.
         let (st, _) = api
             .call(&alice_token, Method::GET, "/v1/nodes", None, None)

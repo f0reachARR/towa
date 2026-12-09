@@ -129,6 +129,7 @@ CREATE TABLE machines (
     phase TEXT NOT NULL,
     observed_generation BIGINT NOT NULL,
     error TEXT,
+    declaration_error TEXT,
     rejected_generation BIGINT NOT NULL,
     forgotten BIGINT NOT NULL,
     created_ms BIGINT NOT NULL,
@@ -242,6 +243,15 @@ impl Db {
     pub async fn begin(&self) -> Result<Tx<'static>, sqlx::Error> {
         self.pool.begin().await
     }
+}
+
+/// Forgets idempotency keys older than a day.
+pub async fn expire_idempotency(db: &Db) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query("DELETE FROM idempotency WHERE created_ms < $1")
+        .bind(now_ms() - 24 * 3600 * 1000)
+        .execute(&db.pool)
+        .await?
+        .rows_affected())
 }
 
 /// Whether the error is a unique-constraint violation (both databases).

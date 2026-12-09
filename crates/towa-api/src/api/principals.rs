@@ -112,7 +112,27 @@ async fn create_token(
         }
     };
     let scopes = set("scopes")?.ok_or_else(|| ApiError::invalid("scopes", "scopes is required"))?;
-    let projects = set("projects")?;
+    // Kept as IDs, which is what use compares with: a name is turned into
+    // its project's ID, and a project that is not there is refused (a token
+    // for it would reach nothing).
+    let projects = match set("projects")? {
+        None => None,
+        Some(refs) => {
+            let mut ids = BTreeSet::new();
+            for r in refs {
+                let id: Option<String> =
+                    sqlx::query("SELECT id FROM projects WHERE id = $1 OR name = $1")
+                        .bind(&r)
+                        .fetch_optional(&s.db.pool)
+                        .await?
+                        .map(|row| row.get(0));
+                ids.insert(
+                    id.ok_or_else(|| ApiError::invalid("projects", format!("no project {r}")))?,
+                );
+            }
+            Some(ids)
+        }
+    };
     let expires_ms = match body.get("expires_in_secs").and_then(Value::as_i64) {
         Some(n) if n > 0 => Some(now_ms() + n * 1000),
         Some(_) => {

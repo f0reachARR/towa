@@ -119,6 +119,12 @@ kill -9 $api_pid $node_pid; wait 2>/dev/null || true; same "after both died"
 start_node; start_api; sleep 5
 running $f 3; running $g 1; same "after both came back"
 
+log "idle"
+# A quiet session stays up: nothing (a request timeout, say) ends it.
+ended() { grep -c "node session ended" $D/api.log || true; }
+before=$(ended); sleep 40
+[ "$(ended)" = "$before" ] || { echo "FAIL: the node session ended while idle"; grep "node session ended" $D/api.log | tail -3; exit 1; }
+
 log "delete"
 towa machine rm $f >/dev/null; towa machine rm $g >/dev/null
 await "f forgotten" '.forgotten == true' 120 machine show $f

@@ -6,6 +6,8 @@
 //! [`v1::ERROR_DOMAIN`] and whose `reason` is the [`v1::ErrorKind`] name
 //! without its prefix (for example `STALE_GENERATION`).
 
+pub mod reference;
+
 pub mod v1 {
     tonic::include_proto!("towa.node.v1");
 

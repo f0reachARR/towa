@@ -50,6 +50,12 @@ impl TestNode {
         let cfg = NodeConfig {
             resync: Duration::from_millis(50),
             max_backoff: Duration::from_millis(200),
+            capacity: towa_node_proto::v1::Capacity {
+                vcpus: 64,
+                memory_bytes: 64 * 1024 * MIB as u64,
+                disk_bytes: 1024 * 1024 * MIB as u64,
+                machines: 64,
+            },
             ..NodeConfig::default()
         };
         let (runtime, images, dir, addr) = (
@@ -112,6 +118,8 @@ pub struct TestApi {
     pub url: String,
     addr: SocketAddr,
     rt: Option<tokio::runtime::Runtime>,
+    /// Event streams open now.
+    pub streams: Arc<std::sync::atomic::AtomicUsize>,
     pub http: reqwest::Client,
     pub token: String,
 }
@@ -128,6 +136,7 @@ impl TestApi {
             url: format!("http://{addr}"),
             addr,
             rt: None,
+            streams: Default::default(),
             http: reqwest::Client::new(),
             token: token.token,
         };
@@ -139,6 +148,8 @@ impl TestApi {
     /// connections and the control loop, as a process that dies.
     pub async fn up(&mut self) {
         let (db, addr) = (self.db.clone(), self.addr);
+        let state = AppState::new(db.clone());
+        self.streams = state.streams.clone();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -166,7 +177,7 @@ impl TestApi {
             }
             let listener = listener.unwrap();
             let _ = ready_tx.send(());
-            let _ = axum::serve(listener, router(AppState { db })).await;
+            let _ = axum::serve(listener, router(state)).await;
         });
         ready_rx.await.unwrap();
         self.rt = Some(rt);

@@ -127,7 +127,16 @@ async fn stream(
     let only = q.project.clone();
     let mut f = filter(&s.db, &caller, only.as_deref()).await?;
     let db = s.db.clone();
+    let open = s.streams.clone();
     let stream = async_stream(move |tx| async move {
+        struct Open(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for Open {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _open = Open(open);
         let mut cursor = start;
         let mut checked = tokio::time::Instant::now();
         loop {
@@ -160,7 +169,11 @@ async fn stream(
             }
             // Another towa-api process writes without waking this one: read
             // again every second as well.
-            let _ = tokio::time::timeout(Duration::from_secs(1), woken).await;
+            // A client gone ends the task at once, not at the next event.
+            tokio::select! {
+                _ = tokio::time::timeout(Duration::from_secs(1), woken) => {}
+                _ = tx.closed() => return,
+            }
         }
     });
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))

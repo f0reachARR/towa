@@ -351,24 +351,33 @@ async fn machines(
             let phase = phase_name(st.phase());
             let observed = st.observed_generation as i64;
             let error = st.error.as_ref().map(|e| error_json(e).to_string());
-            let changed = m.get::<String, _>("phase") != phase
-                || m.get::<i64, _>("observed_generation") != observed
-                || (m.get::<i64, _>("rejected_generation") != generation
-                    && m.get::<Option<String>, _>("error") != error);
-            if changed {
+            let (old_phase, old_observed, old_error) = (
+                m.get::<String, _>("phase"),
+                m.get::<i64, _>("observed_generation"),
+                m.get::<Option<String>, _>("error"),
+            );
+            if old_phase != phase || old_observed != observed || old_error != error {
                 let mut tx = db.begin().await?;
-                // Unless a newer declaration was rejected: that error stays.
-                sqlx::query(
-                    "UPDATE machines SET phase = $1, observed_generation = $2, \
-                     error = CASE WHEN rejected_generation = generation THEN error ELSE $3 END, updated_ms = $4 WHERE id = $5",
+                // Only from what was read: of two loops on one machine (two
+                // towa-api), one writes and tells.
+                let n = sqlx::query(
+                    "UPDATE machines SET phase = $1, observed_generation = $2, error = $3, updated_ms = $4 \
+                     WHERE id = $5 AND phase = $6 AND observed_generation = $7 AND COALESCE(error, '') = $8",
                 )
                 .bind(phase)
                 .bind(observed)
                 .bind(error.as_deref())
                 .bind(now_ms())
                 .bind(&id)
+                .bind(&old_phase)
+                .bind(old_observed)
+                .bind(old_error.as_deref().unwrap_or(""))
                 .execute(&mut *tx)
-                .await?;
+                .await?
+                .rows_affected();
+                if n == 0 {
+                    continue;
+                }
                 emit(
                     &mut tx,
                     Some(&project),
@@ -390,11 +399,17 @@ async fn machines(
                 .forget_machine(ForgetMachineRequest { id: id.clone() })
                 .await?;
             let mut tx = db.begin().await?;
-            sqlx::query("UPDATE machines SET forgotten = 1, name = NULL, phase = 'deleted', updated_ms = $1 WHERE id = $2")
-                .bind(now_ms())
-                .bind(&id)
-                .execute(&mut *tx)
-                .await?;
+            let n = sqlx::query(
+                "UPDATE machines SET forgotten = 1, name = NULL, phase = 'deleted', updated_ms = $1 WHERE id = $2 AND forgotten = 0",
+            )
+            .bind(now_ms())
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if n == 0 {
+                continue;
+            }
             emit(
                 &mut tx,
                 Some(&project),
@@ -433,16 +448,26 @@ async fn machines(
                 mode: EgressMode::None as i32,
             }),
         };
-        if let Err(status) = client
+        let put = client
             .put_machine(PutMachineRequest { spec: Some(spec) })
-            .await
-        {
+            .await;
+        if put.is_ok() && m.get::<Option<String>, _>("declaration_error").is_some() {
+            sqlx::query(
+                "UPDATE machines SET declaration_error = NULL, updated_ms = $1 WHERE id = $2 AND generation = $3",
+            )
+            .bind(now_ms())
+            .bind(&id)
+            .bind(generation)
+            .execute(&db.pool)
+            .await?;
+        }
+        if let Err(status) = put {
             let Some(e) = ErrorDetail::from_status(&status) else {
                 return Err(status.into());
             };
             let mut tx = db.begin().await?;
             if permanent(e.kind()) {
-                sqlx::query("UPDATE machines SET rejected_generation = $1, error = $2, updated_ms = $3 WHERE id = $4")
+                sqlx::query("UPDATE machines SET rejected_generation = $1, declaration_error = $2, updated_ms = $3 WHERE id = $4")
                     .bind(generation)
                     .bind(error_json(&e).to_string())
                     .bind(now_ms())
@@ -461,13 +486,17 @@ async fn machines(
             } else {
                 // Tried again at the next step; told once per kind of error.
                 let error = error_json(&e).to_string();
-                if m.get::<Option<String>, _>("error").as_deref() != Some(error.as_str()) {
-                    sqlx::query("UPDATE machines SET error = $1, updated_ms = $2 WHERE id = $3")
-                        .bind(&error)
-                        .bind(now_ms())
-                        .bind(&id)
-                        .execute(&mut *tx)
-                        .await?;
+                if m.get::<Option<String>, _>("declaration_error").as_deref()
+                    != Some(error.as_str())
+                {
+                    sqlx::query(
+                        "UPDATE machines SET declaration_error = $1, updated_ms = $2 WHERE id = $3",
+                    )
+                    .bind(&error)
+                    .bind(now_ms())
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
                     emit(
                         &mut tx,
                         Some(&project),

@@ -50,6 +50,54 @@ async fn open(api: &TestApi, token: &str, last: Option<i64>) -> reqwest::Respons
     resp
 }
 
+/// A client gone ends its stream at once, even with nothing to send.
+#[tokio::test]
+async fn a_stream_ends_with_its_client() {
+    for (name, db, _d) in common::dbs().await {
+        let mut api = TestApi::start(db).await;
+        let p = api
+            .post("/v1/projects", "quiet", json!({"name": "quiet"}))
+            .await;
+        let quiet = p["id"].as_str().unwrap().to_owned();
+        let resp = api
+            .http
+            .get(format!(
+                "{}/v1/events/stream?project={quiet}&after=1000000",
+                api.url
+            ))
+            .bearer_auth(&api.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            api.streams.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{name}"
+        );
+        drop(resp);
+        // Events elsewhere, none for this stream.
+        for i in 0..3 {
+            api.post(
+                "/v1/projects",
+                &format!("other{i}"),
+                json!({"name": format!("other{i}")}),
+            )
+            .await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while api.streams.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{name}: the stream outlived its client"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        api.down().await;
+    }
+}
+
 #[tokio::test]
 async fn the_stream_resumes_where_it_stopped() {
     for (name, db, _d) in common::dbs().await {
