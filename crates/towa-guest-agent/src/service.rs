@@ -267,7 +267,12 @@ impl guest_server::Guest for GuestService {
         let mut w = crate::files::Writer::create(&h.path, h.mode, &h.user)?;
         while let Some(m) = input.message().await? {
             match m.msg {
-                Some(write_file_request::Msg::Data(d)) => w.write(&d)?,
+                // A disk write may block; the exec and PTY pumps go on.
+                Some(write_file_request::Msg::Data(d)) => {
+                    w = tokio::task::spawn_blocking(move || w.write(&d).map(|()| w))
+                        .await
+                        .map_err(|e| invalid(&format!("the write stopped: {e}")))??;
+                }
                 Some(write_file_request::Msg::Header(_)) => {
                     return Err(invalid("a header after the first message"));
                 }

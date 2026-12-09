@@ -97,9 +97,9 @@ const DETACH: u8 = 0x1d;
 /// the process with the exec's status.
 pub async fn run(a: Access, first: exec_request::Msg, tty: bool) -> ! {
     // An attach is not answered with a start: its exec is the one named.
-    let (mut exec_id, mut offset) = match &first {
-        exec_request::Msg::Attach(at) => (at.exec_id.clone(), at.stdout_offset),
-        _ => (String::new(), 0),
+    let (mut exec_id, mut offset, mut err_offset) = match &first {
+        exec_request::Msg::Attach(at) => (at.exec_id.clone(), at.stdout_offset, at.stderr_offset),
+        _ => (String::new(), 0, 0),
     };
     let mut c = client(&a).await;
     let (tx, rx) = mpsc::channel(16);
@@ -127,7 +127,12 @@ pub async fn run(a: Access, first: exec_request::Msg, tty: bool) -> ! {
                     }
                     Ok(n) => {
                         let data = &buf[..n];
-                        if tty && data.contains(&DETACH) {
+                        if let Some(at) = data.iter().position(|b| tty && *b == DETACH) {
+                            // What was typed before it still goes.
+                            if at > 0 {
+                                let m = exec_request::Msg::Stdin(data[..at].to_vec());
+                                tx.send(ExecRequest { msg: Some(m) }).await.ok();
+                            }
                             detached.store(true, std::sync::atomic::Ordering::SeqCst);
                             // Ending our side ends the stream; the session
                             // runs on in the machine.
@@ -188,6 +193,7 @@ pub async fn run(a: Access, first: exec_request::Msg, tty: bool) -> ! {
                 }
                 Some(exec_response::Msg::Output(o)) => {
                     let w: &mut dyn Write = if o.stream() == OutputStream::Stderr {
+                        err_offset = o.offset + o.data.len() as u64;
                         &mut stderr
                     } else {
                         offset = o.offset + o.data.len() as u64;
@@ -213,10 +219,14 @@ pub async fn run(a: Access, first: exec_request::Msg, tty: bool) -> ! {
             Err(s) => {
                 drop(raw);
                 if !exec_id.is_empty() {
+                    let rest = if tty {
+                        " --tty".to_owned()
+                    } else {
+                        format!(" --stderr-offset {err_offset}")
+                    };
                     eprintln!(
-                        "towa: disconnected; come back with: towa attach {} {exec_id} --offset {offset}{}",
-                        a.machine,
-                        if tty { " --tty" } else { "" }
+                        "towa: disconnected; come back with: towa attach {} {exec_id} --offset {offset}{rest}",
+                        a.machine
                     );
                 }
                 status(s);
@@ -234,12 +244,18 @@ pub fn start(machine: &str, argv: Vec<String>, tty: bool) -> exec_request::Msg {
     })
 }
 
-pub fn attach(machine: &str, exec_id: &str, offset: u64, tty: bool) -> exec_request::Msg {
+pub fn attach(
+    machine: &str,
+    exec_id: &str,
+    offset: u64,
+    stderr_offset: u64,
+    tty: bool,
+) -> exec_request::Msg {
     exec_request::Msg::Attach(ExecAttach {
         machine_id: machine.into(),
         exec_id: exec_id.into(),
         stdout_offset: offset,
-        stderr_offset: 0,
+        stderr_offset,
         tty: tty.then(term_size),
     })
 }

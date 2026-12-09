@@ -246,8 +246,10 @@ async fn renew_lease(
     .await?;
     let r = sqlx::query("SELECT * FROM leases WHERE id = $1")
         .bind(&id)
-        .fetch_one(&mut *tx)
-        .await?;
+        .fetch_optional(&mut *tx)
+        .await?
+        // Released meanwhile: gone.
+        .ok_or_else(|| ApiError::not_found("lease"))?;
     tx.commit().await?;
     s.db.events.notify_waiters();
     Ok(axum::Json(lease_json(&r)))

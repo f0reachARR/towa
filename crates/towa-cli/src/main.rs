@@ -68,6 +68,9 @@ enum Cmd {
         exec: String,
         #[arg(long, default_value_t = 0)]
         offset: u64,
+        /// Without --tty, where stderr goes on from.
+        #[arg(long, default_value_t = 0)]
+        stderr_offset: u64,
         #[arg(long, short)]
         tty: bool,
     },
@@ -480,9 +483,10 @@ fn main() {
             let a = c.access(&machine, &["exec"]);
             runtime().block_on(data::run(a, data::start(&machine, vec![shell], true), true))
         }
-        Cmd::Attach { machine, exec, offset, tty } => {
+        Cmd::Attach { machine, exec, offset, stderr_offset, tty } => {
             let a = c.access(&machine, &["exec"]);
-            runtime().block_on(data::run(a, data::attach(&machine, &exec, offset, tty), tty))
+            let first = data::attach(&machine, &exec, offset, stderr_offset, tty);
+            runtime().block_on(data::run(a, first, tty))
         }
         Cmd::File(FileCmd::Get { machine, path }) => {
             let a = c.access(&machine, &["files"]);

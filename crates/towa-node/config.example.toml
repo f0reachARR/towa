@@ -5,6 +5,9 @@ state_dir = "/var/lib/towa-node"
 listen = "127.0.0.1:7440"
 # The data plane (exec, PTY sessions, files), for tokens signed by towa-api.
 data_listen = "127.0.0.1:7441"
+# Where clients reach the data plane, as towa-api tells them (default:
+# http://<data_listen>; give it when data_listen is 0.0.0.0).
+# data_endpoint = "http://10.0.0.5:7441"
 # towa-api's public keys (`towa-api keygen` prints one).
 data_public_keys = ["<base64url public key>"]
 # Host-wide names (dm devices, jails, netns, cgroup) start with this.

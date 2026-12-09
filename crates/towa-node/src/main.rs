@@ -35,6 +35,9 @@ struct Config {
     listen: SocketAddr,
     /// The data plane (exec, PTY sessions, files).
     data_listen: SocketAddr,
+    /// Where clients reach the data plane, as towa-api tells them
+    /// (default: http://data_listen; give it when that is 0.0.0.0).
+    data_endpoint: Option<String>,
     /// towa-api's public keys for data plane tokens (`towa-api keygen`
     /// prints one). More than one while keys are changed.
     data_public_keys: Vec<String>,
@@ -225,7 +228,10 @@ async fn main() {
             disk_bytes: cfg.capacity.disk_gib * 1024 * MIB,
             machines: cfg.capacity.machines,
         },
-        data_endpoint: format!("http://{}", cfg.data_listen),
+        data_endpoint: cfg
+            .data_endpoint
+            .clone()
+            .unwrap_or_else(|| format!("http://{}", cfg.data_listen)),
         ..node::Config::default()
     };
     let node = Node::start(store, runtimes, images, node_cfg)

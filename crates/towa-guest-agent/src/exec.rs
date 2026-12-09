@@ -101,33 +101,54 @@ struct Pty {
 
 impl Pty {
     fn open(size: TtySize) -> Result<(Pty, OwnedFd), ErrorDetail> {
-        let (mut m, mut s) = (0, 0);
+        let failed = |what: &str| {
+            error(
+                ErrorKind::SpawnFailed,
+                format!("{what}: {}", std::io::Error::last_os_error()),
+            )
+        };
+        // Both ends close-on-exec from the start (openpty's are not, and a
+        // spawn on another thread in between would inherit them).
+        // SAFETY: posix_openpt returns a new descriptor or -1.
+        let m = unsafe {
+            libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        };
+        if m < 0 {
+            return Err(failed("posix_openpt"));
+        }
+        // SAFETY: m is a new descriptor we own.
+        let master = unsafe { OwnedFd::from_raw_fd(m) };
+        let mut name = [0 as libc::c_char; 128];
+        // SAFETY: grantpt and unlockpt take the master; ptsname_r fills a
+        // buffer of the length given.
+        unsafe {
+            if libc::grantpt(m) != 0 || libc::unlockpt(m) != 0 {
+                return Err(failed("unlockpt"));
+            }
+            if libc::ptsname_r(m, name.as_mut_ptr(), name.len()) != 0 {
+                return Err(failed("ptsname"));
+            }
+        }
+        // SAFETY: name is NUL-terminated by ptsname_r.
+        let s = unsafe {
+            libc::open(
+                name.as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+            )
+        };
+        if s < 0 {
+            return Err(failed("the PTY's terminal"));
+        }
+        // SAFETY: s is a new descriptor we own.
+        let slave = unsafe { OwnedFd::from_raw_fd(s) };
         let ws = libc::winsize {
             ws_row: size.rows,
             ws_col: size.cols,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        // SAFETY: out-pointers to two ints and a valid winsize.
-        let rc =
-            unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), &ws) };
-        if rc != 0 {
-            return Err(error(
-                ErrorKind::SpawnFailed,
-                format!("openpty: {}", std::io::Error::last_os_error()),
-            ));
-        }
-        // SAFETY: openpty gave us these two descriptors.
-        let (master, slave) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
-        for fd in [&master, &slave] {
-            // SAFETY: fcntl on a descriptor we own.
-            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-        }
-        // SAFETY: as above.
-        unsafe {
-            let fl = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
-            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
-        }
+        // SAFETY: TIOCSWINSZ reads a winsize.
+        unsafe { libc::ioctl(m, libc::TIOCSWINSZ, &ws) };
         // SAFETY: the descriptor is owned by the AsyncFd from here on and
         // never duplicated or closed elsewhere while registered.
         let master = unsafe { AsyncFd::register(master) }
@@ -143,6 +164,13 @@ impl Pty {
 
     /// Sets the terminal's size; the foreground process gets SIGWINCH.
     fn resize(&self, size: TtySize) {
+        let mut current = self.size.lock().unwrap();
+        self.set_size(size, &mut current);
+    }
+
+    /// Under the size's lock, so a redraw and a client's resize do not
+    /// interleave.
+    fn set_size(&self, size: TtySize, current: &mut TtySize) {
         let ws = libc::winsize {
             ws_row: size.rows,
             ws_col: size.cols,
@@ -151,7 +179,7 @@ impl Pty {
         };
         // SAFETY: TIOCSWINSZ reads a winsize.
         unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
-        *self.size.lock().unwrap() = size;
+        *current = size;
     }
 
     async fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -553,7 +581,11 @@ impl Exec {
         };
         p.resize(other);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        p.resize(size);
+        // Unless a client set a size meanwhile: the last one sent wins.
+        let mut current = p.size.lock().unwrap();
+        if *current == other {
+            p.set_size(size, &mut current);
+        }
     }
 
     /// Sends `signal` to the process and what it started.

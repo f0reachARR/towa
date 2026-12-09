@@ -66,6 +66,8 @@ pub struct Writer {
     mode: u32,
     owner: Option<(u32, u32)>,
     size: u64,
+    /// Renamed into place: nothing to remove.
+    done: bool,
 }
 
 impl Writer {
@@ -103,6 +105,7 @@ impl Writer {
             mode: if mode == 0 { 0o644 } else { mode & 0o7777 },
             owner,
             size: 0,
+            done: false,
         })
     }
 
@@ -117,18 +120,21 @@ impl Writer {
         Ok(())
     }
 
-    /// Mode, owner, fsync, then the rename. Returns the size.
+    /// Owner, mode, fsync, then the rename. Returns the size. If any step
+    /// fails, the temporary file goes (on drop).
     pub fn finish(mut self) -> Result<u64, ErrorDetail> {
         let f = self.file.take().expect("open until finished");
-        f.set_permissions(std::fs::Permissions::from_mode(self.mode))
-            .map_err(|e| io_error(&self.tmp, e))?;
+        // The owner first: chown clears the setuid and setgid bits.
         if let Some((uid, gid)) = self.owner {
             std::os::unix::fs::fchown(&f, Some(uid), Some(gid))
                 .map_err(|e| io_error(&self.tmp, e))?;
         }
+        f.set_permissions(std::fs::Permissions::from_mode(self.mode))
+            .map_err(|e| io_error(&self.tmp, e))?;
         f.sync_all().map_err(|e| io_error(&self.tmp, e))?;
         drop(f);
         std::fs::rename(&self.tmp, &self.path).map_err(|e| io_error(&self.path, e))?;
+        self.done = true;
         // The rename itself, durable.
         if let Some(dir) = self.path.parent()
             && let Ok(d) = std::fs::File::open(dir)
@@ -142,7 +148,7 @@ impl Writer {
 impl Drop for Writer {
     /// A write that did not finish leaves nothing.
     fn drop(&mut self) {
-        if self.file.is_some() {
+        if !self.done {
             let _ = std::fs::remove_file(&self.tmp);
         }
     }
@@ -174,6 +180,26 @@ pub fn stat(path: &str) -> Result<FileInfo, ErrorDetail> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A finish that fails (here the rename: the target became a directory)
+    /// leaves no temporary file behind.
+    #[test]
+    fn a_failed_finish_leaves_nothing() {
+        let dir = std::env::temp_dir().join(format!("towa-files-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("t");
+        let mut w = Writer::create(target.to_str().unwrap(), 0o644, "").unwrap();
+        w.write(b"data").unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep"), b"").unwrap();
+        assert!(w.finish().is_err());
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("t")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn written_whole_read_in_parts_and_never_half() {

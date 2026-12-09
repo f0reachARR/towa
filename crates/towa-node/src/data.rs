@@ -150,6 +150,18 @@ impl DataService {
     }
 }
 
+/// How long a stream may stay open before its first message (which names
+/// the machine, so the token can be checked): streams not yet checked are
+/// not counted against a machine's limit.
+const FIRST_MESSAGE: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn first_message<T>(input: &mut Streaming<T>) -> Result<Option<T>, Status> {
+    match tokio::time::timeout(FIRST_MESSAGE, input.message()).await {
+        Err(_) => Err(invalid("no first message within 10 s")),
+        Ok(r) => r,
+    }
+}
+
 fn invalid(message: &str) -> Status {
     ErrorDetail::new(ErrorKind::InvalidArgument, message).into()
 }
@@ -259,7 +271,7 @@ impl data_server::Data for DataService {
     ) -> Result<Response<ExecStream>, Status> {
         let metadata = req.metadata().clone();
         let mut input = req.into_inner();
-        let first = input.message().await?.and_then(|m| m.msg);
+        let first = first_message(&mut input).await?.and_then(|m| m.msg);
         let (machine_id, tty) = match &first {
             Some(exec_request::Msg::Start(s)) => (s.machine_id.clone(), s.tty.is_some()),
             Some(exec_request::Msg::Attach(a)) => (a.machine_id.clone(), a.tty.is_some()),
@@ -388,7 +400,8 @@ impl data_server::Data for DataService {
     ) -> Result<Response<WriteFileResponse>, Status> {
         let metadata = req.metadata().clone();
         let mut input = req.into_inner();
-        let Some(write_file_request::Msg::Header(h)) = input.message().await?.and_then(|m| m.msg)
+        let Some(write_file_request::Msg::Header(h)) =
+            first_message(&mut input).await?.and_then(|m| m.msg)
         else {
             return Err(invalid("the first message must be the header"));
         };
