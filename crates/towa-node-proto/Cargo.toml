@@ -1,0 +1,19 @@
+[package]
+name = "towa-node-proto"
+description = "The towa node protocol (generated from proto/towa/node)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+prost = "0.14.6"
+prost-types = "0.14.6"
+tonic = "0.14.9"
+tonic-prost = "0.14.9"
+
+[build-dependencies]
+tonic-prost-build = "0.14.9"
