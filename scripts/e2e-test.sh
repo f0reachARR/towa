@@ -9,14 +9,14 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 HOST=${TOWA_TEST_HOST:-sagit}
 "$root/images/guest/initramfs/build.sh" "$root/target/initramfs.cpio.gz" >/dev/null
-cargo build -q --release -p towa-node -p towa-api -p towa-cli --manifest-path "$root/Cargo.toml"
+cargo build -q --release -p towa-node -p towa-api -p towa-cli -p towa-broker --manifest-path "$root/Cargo.toml"
 ssh "$HOST" mkdir -p towa-test
-rsync -a "$root/target/release/towa-node" "$root/target/release/towa-api" "$root/target/release/towa" \
+rsync -a "$root/target/release/towa-node" "$root/target/release/towa-api" "$root/target/release/towa" "$root/target/release/towa-broker" \
   "$root/target/initramfs.cpio.gz" "$root/target/x86_64-unknown-linux-musl/release/towa-guest-agent" \
-  "$root/scripts/e2e/1c.sh" "$root/scripts/e2e/1d.sh" "$root/scripts/e2e/1e.sh" "$root/scripts/e2e/1f.sh" "$root/scripts/e2e/1g.sh" \
+  "$root/scripts/e2e/1c.sh" "$root/scripts/e2e/1d.sh" "$root/scripts/e2e/1e.sh" "$root/scripts/e2e/1f.sh" "$root/scripts/e2e/1g.sh" "$root/scripts/e2e/2a.sh" \
   "$root/scripts/fc-test/registry.sh" "$root/scripts/pg.sh" "$HOST:towa-test/"
 stage=${TOWA_E2E:-1c}
-if [ "$stage" = 1e ] || [ "$stage" = 1f ] || [ "$stage" = 1g ]; then
+if [ "$stage" = 1e ] || [ "$stage" = 1f ] || [ "$stage" = 1g ] || [ "$stage" = 2a ]; then
   kanata_dir=${TOWA_KANATA_DIR:-$root/../kanata}
   cargo build -q --release -p kanata --manifest-path "$kanata_dir/Cargo.toml"
   rsync -a "$kanata_dir/target/release/kanata" "$HOST:towa-test/kanata"

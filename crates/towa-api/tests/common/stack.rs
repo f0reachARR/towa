@@ -24,6 +24,17 @@ pub fn signing_key() -> ed25519_dalek::SigningKey {
 }
 pub const MIB: i64 = 1024 * 1024;
 
+/// The egress secret source that points at towa-broker in these tests.
+pub const BROKER_SOURCE: &str = "towa";
+
+/// The broker towa-api seals values for in these tests; `resolve` opens them with the same.
+pub fn test_broker() -> towa_api::broker::Broker {
+    towa_api::broker::Broker {
+        source: BROKER_SOURCE.into(),
+        vault: towa_api::vault::Vault::from_keys(&[[7; towa_api::vault::KEY_LEN]]).unwrap(),
+    }
+}
+
 pub struct TestNode {
     pub dir: tempfile::TempDir,
     pub runtime: Arc<FakeRuntime>,
@@ -196,7 +207,8 @@ impl TestApi {
             .with_egress(towa_api::egress::Settings {
                 env_refs: vec!["KANATA_SECRET_".into()],
                 ..Default::default()
-            });
+            })
+            .with_broker(test_broker());
         self.streams = state.streams.clone();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

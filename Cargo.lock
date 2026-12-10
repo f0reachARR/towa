@@ -1873,7 +1873,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -2678,6 +2680,7 @@ dependencies = [
  "socket2",
  "sync_wrapper",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tower",
@@ -2748,6 +2751,7 @@ dependencies = [
  "hex",
  "kanata-policy",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -2760,6 +2764,29 @@ dependencies = [
  "tonic",
  "towa-node",
  "towa-node-proto",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "towa-broker"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "hyper-util",
+ "prost",
+ "prost-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "towa-api",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]

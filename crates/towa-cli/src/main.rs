@@ -439,6 +439,34 @@ impl EgressArgs {
     }
 }
 
+fn field_file(s: &str) -> Result<(String, std::path::PathBuf), String> {
+    s.split_once('=')
+        .map(|(n, f)| (n.to_owned(), f.into()))
+        .ok_or_else(|| "NAME=FILE".into())
+}
+
+/// A secret from a file or standard input, without the newline an editor or `echo` adds.
+fn read_secret(path: Option<&std::path::Path>) -> String {
+    use std::io::Read;
+    let mut text = String::new();
+    let r = match path {
+        Some(p) => std::fs::File::open(p).and_then(|mut f| f.read_to_string(&mut text)),
+        None => std::io::stdin().read_to_string(&mut text),
+    };
+    if let Err(e) = r {
+        let from = path.map_or("standard input".into(), |p| p.display().to_string());
+        eprintln!("towa: {from}: {e}");
+        std::process::exit(1);
+    }
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    text
+}
+
 fn slot_credential(s: &str) -> Result<(String, String), String> {
     s.split_once('=')
         .map(|(a, b)| (a.to_owned(), b.to_owned()))
@@ -554,6 +582,24 @@ enum CredentialCmd {
         #[arg(long)]
         slot: String,
         /// Shared with this project; personal without.
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Registers your own value as your own Credential; towa-broker holds it (stage 2a).
+    /// The value is read from standard input, or from files: never from the command line.
+    Store {
+        /// <ruleset>.<slot> it is for.
+        #[arg(long)]
+        slot: String,
+        /// The value from this file (one trailing newline dropped).
+        #[arg(long, conflicts_with = "fields")]
+        value_file: Option<std::path::PathBuf>,
+        /// For a slot with fields: NAME=FILE (again for each field).
+        #[arg(long = "field", value_parser = field_file)]
+        fields: Vec<(String, std::path::PathBuf)>,
+        /// Shared with this project (its admins); personal without.
         #[arg(long)]
         project: Option<String>,
         #[arg(long, default_value = "")]
@@ -837,6 +883,20 @@ fn main() {
             json!({"owner": owner, "source": source, "ref": reference, "slot": slot,
                    "project": project, "description": description}),
         ),
+        Cmd::Credential(CredentialCmd::Store { slot, value_file, fields, project, description }) => {
+            let mut body = json!({"slot": slot, "project": project, "description": description});
+            if fields.is_empty() {
+                body["value"] = json!(read_secret(value_file.as_deref()));
+            } else {
+                body["fields"] = Value::Object(
+                    fields
+                        .iter()
+                        .map(|(n, f)| (n.clone(), json!(read_secret(Some(f)))))
+                        .collect(),
+                );
+            }
+            c.post("/v1/credentials", body)
+        }
         Cmd::Credential(CredentialCmd::List) => c.get("/v1/credentials"),
         Cmd::Credential(CredentialCmd::Show { id }) => c.get(&format!("/v1/credentials/{id}")),
         Cmd::Credential(CredentialCmd::Revoke { id }) => c.delete(&format!("/v1/credentials/{id}"), false),

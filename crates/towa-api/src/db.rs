@@ -253,6 +253,14 @@ CREATE TABLE image_tags (
 );
 CREATE INDEX image_tags_image ON image_tags (image);
 "#,
+    // Stage 2a: values towa-broker holds, sealed (docs/adr/0006-machine-authority-and-broker.md).
+    r#"
+CREATE TABLE credential_values (
+    credential TEXT PRIMARY KEY,
+    sealed TEXT NOT NULL,
+    created_ms BIGINT NOT NULL
+);
+"#,
 ];
 
 pub fn now_ms() -> i64 {
@@ -266,6 +274,16 @@ impl Db {
     /// Connects and brings the schema up to date. `url` is `sqlite://PATH`
     /// (add `?mode=rwc` to create the file) or `postgres://...`.
     pub async fn connect(url: &str) -> anyhow::Result<Db> {
+        Db::open(url, true).await
+    }
+
+    /// Connects without changing the schema, which must be at least this build's: for
+    /// processes beside towa-api (towa-broker), which leave the schema to it.
+    pub async fn connect_existing(url: &str) -> anyhow::Result<Db> {
+        Db::open(url, false).await
+    }
+
+    async fn open(url: &str, migrate: bool) -> anyhow::Result<Db> {
         install_default_drivers();
         let backend = if url.starts_with("sqlite:") {
             Backend::Sqlite
@@ -293,7 +311,20 @@ impl Db {
             backend,
             events: Arc::new(tokio::sync::Notify::new()),
         };
-        db.migrate().await?;
+        if migrate {
+            db.migrate().await?;
+        } else {
+            let current: i64 = sqlx::query("SELECT COUNT(*) FROM schema_version")
+                .fetch_one(&db.pool)
+                .await
+                .map_err(|e| anyhow::anyhow!("the database has no schema yet ({e}): start towa-api first"))?
+                .get(0);
+            anyhow::ensure!(
+                current as usize >= MIGRATIONS.len(),
+                "the database's schema is version {current}; this build needs {}: start a towa-api of the same build first",
+                MIGRATIONS.len()
+            );
+        }
         Ok(db)
     }
 

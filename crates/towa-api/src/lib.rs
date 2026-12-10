@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod broker;
 pub mod control;
 pub mod db;
 pub mod egress;
@@ -10,3 +11,4 @@ pub mod events;
 pub mod ids;
 pub mod names;
 pub mod states;
+pub mod vault;

@@ -34,6 +34,8 @@ pub struct AppState {
     pub signing_key: Option<std::sync::Arc<ed25519_dalek::SigningKey>>,
     /// What egress validation needs of the nodes' kanata.
     pub egress: std::sync::Arc<crate::egress::Settings>,
+    /// Where Credentials with a value keep it; without it, none can be made.
+    pub broker: Option<std::sync::Arc<crate::broker::Broker>>,
 }
 
 impl AppState {
@@ -43,7 +45,13 @@ impl AppState {
             streams: Default::default(),
             signing_key: None,
             egress: Default::default(),
+            broker: None,
         }
+    }
+
+    pub fn with_broker(mut self, broker: crate::broker::Broker) -> Self {
+        self.broker = Some(std::sync::Arc::new(broker));
+        self
     }
 
     pub fn with_egress(mut self, settings: crate::egress::Settings) -> Self {

@@ -258,6 +258,9 @@ async fn create_credential(
     OriginalUri(uri): OriginalUri,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
+    if body.get("value").is_some() || body.get("fields").is_some() {
+        return create_held_credential(s, caller, headers, method, uri, body).await;
+    }
     caller.require_operator()?;
     let owner_ref = field(&body, "owner")?.to_owned();
     let project_ref = opt_field(&body, "project")?.map(str::to_owned);
@@ -265,6 +268,12 @@ async fn create_credential(
         .unwrap_or_default()
         .to_owned();
     let source = field(&body, "source")?.to_owned();
+    if s.broker.as_ref().is_some_and(|b| b.source == source) {
+        return Err(ApiError::invalid(
+            "source",
+            "a Credential of towa-broker's source is made with its value, not a ref",
+        ));
+    }
     let reference = field(&body, "ref")?.to_owned();
     let slot = field(&body, "slot")?.to_owned();
     let Some((ruleset, slot_name)) = slot.split_once('.') else {
@@ -327,6 +336,191 @@ async fn create_credential(
             EventKind::CredentialCreated,
             &id,
             json!({"owner": owner, "slot": slot, "shared": project.is_some()}),
+            &caller.actor(),
+        )
+        .await?;
+        let r = sqlx::query("SELECT * FROM credentials WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&mut **tx)
+            .await?;
+        Ok(Reply(StatusCode::CREATED, credential_json(&r)))
+    }
+    .await;
+    p.finish(result).await
+}
+
+/// The fields of a value as sent, checked against the slot it is for: `value` for a slot
+/// with one placeholder, `fields` with exactly the slot's fields otherwise.
+fn held_value(body: &Value, slot: &Value) -> ApiResult<BTreeMap<String, String>> {
+    let want: Option<Vec<String>> = slot
+        .get("fields")
+        .and_then(Value::as_object)
+        .map(|f| f.keys().cloned().collect());
+    let out: BTreeMap<String, String> = match (&want, body.get("value"), body.get("fields")) {
+        (None, Some(Value::String(v)), None) => {
+            BTreeMap::from([(crate::broker::VALUE_FIELD.to_owned(), v.clone())])
+        }
+        (None, _, _) => {
+            return Err(ApiError::invalid(
+                "value",
+                "this slot has one placeholder: send value, a string",
+            ));
+        }
+        (Some(want), None, Some(Value::Object(got))) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in got {
+                let Some(v) = v.as_str() else {
+                    return Err(ApiError::invalid("fields", "every field is a string"));
+                };
+                out.insert(k.clone(), v.to_owned());
+            }
+            if out.keys().ne(want.iter().collect::<std::collections::BTreeSet<_>>()) {
+                return Err(ApiError::invalid(
+                    "fields",
+                    format!("this slot's fields are {}", want.join(", ")),
+                ));
+            }
+            out
+        }
+        (Some(want), _, _) => {
+            return Err(ApiError::invalid(
+                "fields",
+                format!("this slot has fields: send fields with {}", want.join(", ")),
+            ));
+        }
+    };
+    if out.values().map(String::len).sum::<usize>() > crate::broker::MAX_VALUE_BYTES {
+        return Err(ApiError::invalid(
+            "value",
+            format!("at most {} bytes", crate::broker::MAX_VALUE_BYTES),
+        ));
+    }
+    Ok(out)
+}
+
+/// Registers a Credential whose value towa-broker holds (ADR 6): its owner sends their own
+/// value (`credentials:write`), so no one can name another's. Sharing it with a project
+/// takes that project's admin.
+async fn create_held_credential(
+    s: AppState,
+    caller: Caller,
+    headers: HeaderMap,
+    method: Method,
+    uri: axum::http::Uri,
+    body: Value,
+) -> ApiResult<Reply> {
+    let Some(broker) = s.broker.clone() else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            Kind::Unsupported,
+            "towa-broker is not configured: Credentials refer to values elsewhere (source, ref)",
+        ));
+    };
+    caller.require_scope(Scope::CredentialsWrite)?;
+    for f in ["source", "ref"] {
+        if body.get(f).is_some() {
+            return Err(ApiError::invalid(f, "a Credential with a value has no source or ref"));
+        }
+    }
+    let owner = match opt_field(&body, "owner")? {
+        None => caller.authority.clone(),
+        Some(o) => {
+            let id: String = sqlx::query("SELECT id FROM principals WHERE id = $1 OR name = $1")
+                .bind(o)
+                .fetch_optional(&s.db.pool)
+                .await?
+                .ok_or_else(|| ApiError::invalid("owner", "no such principal"))?
+                .get(0);
+            if id != caller.authority {
+                // Only an operator registers a value as someone else's.
+                caller.require_operator()?;
+            }
+            id
+        }
+    };
+    let project: Option<String> = match opt_field(&body, "project")? {
+        None => None,
+        Some(p) => {
+            let id: String = sqlx::query("SELECT id FROM projects WHERE id = $1 OR name = $1")
+                .bind(p)
+                .fetch_optional(&s.db.pool)
+                .await?
+                .ok_or_else(|| ApiError::not_found("project"))?
+                .get(0);
+            caller.require(&s.db, &id, Scope::ProjectsAdmin).await?;
+            Some(id)
+        }
+    };
+    let description = opt_field(&body, "description")?
+        .unwrap_or_default()
+        .to_owned();
+    let slot = field(&body, "slot")?.to_owned();
+    let Some((ruleset, slot_name)) = slot.split_once('.') else {
+        return Err(ApiError::invalid("slot", "<ruleset>.<slot>"));
+    };
+    let (ruleset, slot_name) = (ruleset.to_owned(), slot_name.to_owned());
+    // What is kept for a replay: the request without the value.
+    let mut keyed = body.clone();
+    for f in ["value", "fields"] {
+        if let Some(v) = keyed.get_mut(f) {
+            *v = json!(hex::encode(sha2::Digest::finalize(
+                <sha2::Sha256 as sha2::Digest>::new_with_prefix(v.to_string())
+            )));
+        }
+    }
+    let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &keyed).await? {
+        Begun::Replay(r) => return Ok(r),
+        Begun::Fresh(p) => p,
+    };
+    let tx = &mut p.tx;
+    let result: ApiResult<Reply> = async move {
+        bump(tx).await?;
+        let w = World::load(tx).await?;
+        if !w.of(ResourceKind::SecretSources).contains_key(&broker.source) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                Kind::Unsupported,
+                format!(
+                    "towa-broker's egress secret source {} is not registered",
+                    broker.source
+                ),
+            ));
+        }
+        let Some(slot_body) = w
+            .of(ResourceKind::Rulesets)
+            .get(&ruleset)
+            .and_then(|r| r["slots"].get(&slot_name))
+        else {
+            return Err(ApiError::invalid("slot", "no such slot in the egress rulesets"));
+        };
+        let value = held_value(&body, slot_body)?;
+        let id = new_id("crd");
+        sqlx::query(
+            "INSERT INTO credentials (id, owner, project, description, source, ref, slot, revoked, created_ms) \
+             VALUES ($1, $2, $3, $4, $5, $1, $6, 0, $7)",
+        )
+        .bind(&id)
+        .bind(&owner)
+        .bind(project.as_deref())
+        .bind(&description)
+        .bind(&broker.source)
+        .bind(&slot)
+        .bind(now_ms())
+        .execute(&mut **tx)
+        .await?;
+        let plain = serde_json::to_vec(&value).map_err(ApiError::internal)?;
+        sqlx::query("INSERT INTO credential_values (credential, sealed, created_ms) VALUES ($1, $2, $3)")
+            .bind(&id)
+            .bind(broker.vault.seal(&id, &plain))
+            .bind(now_ms())
+            .execute(&mut **tx)
+            .await?;
+        emit(
+            tx,
+            project.as_deref(),
+            EventKind::CredentialCreated,
+            &id,
+            json!({"owner": owner, "slot": slot, "shared": project.is_some(), "held": true}),
             &caller.actor(),
         )
         .await?;
@@ -413,6 +607,11 @@ async fn revoke_credential(
         return Ok(StatusCode::NO_CONTENT);
     }
     sqlx::query("UPDATE credentials SET revoked = 1 WHERE id = $1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    // A value towa held goes with it: nothing can bring it back.
+    sqlx::query("DELETE FROM credential_values WHERE credential = $1")
         .bind(&id)
         .execute(&mut *tx)
         .await?;

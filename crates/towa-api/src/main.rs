@@ -29,6 +29,8 @@ struct Config {
     /// the same as their kanata settings say.
     #[serde(default)]
     egress: towa_api::egress::Settings,
+    /// Where Credentials with a value keep it (ADR 6); without it, none can be made.
+    broker: Option<towa_api::broker::Settings>,
 }
 
 fn default_resync() -> u64 {
@@ -42,7 +44,7 @@ fn fail(what: impl std::fmt::Display) -> ! {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: towa-api serve CONFIG.toml | towa-api bootstrap CONFIG.toml NAME | towa-api keygen KEYFILE"
+        "usage: towa-api serve CONFIG.toml | towa-api bootstrap CONFIG.toml NAME | towa-api keygen KEYFILE | towa-api credential-keygen KEYFILE"
     );
     std::process::exit(2);
 }
@@ -72,6 +74,7 @@ async fn main() {
             println!("{}", token.token);
         }
         ["keygen", path] => keygen(path),
+        ["credential-keygen", path] => credential_keygen(path),
         _ => usage(),
     }
 }
@@ -100,6 +103,20 @@ fn keygen(path: &str) {
         "{}",
         towa_node_proto::data_token::public_key_string(&key.verifying_key())
     );
+}
+
+/// A new key that seals the values towa-broker holds, in `path` (made, never overwritten,
+/// 0600). towa-api and towa-broker both read it.
+fn credential_keygen(path: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap_or_else(|e| fail(format!("{path}: {e}")));
+    writeln!(f, "{}", towa_api::vault::new_key()).unwrap_or_else(|e| fail(format!("{path}: {e}")));
 }
 
 fn signing_key(path: &std::path::Path) -> ed25519_dalek::SigningKey {
@@ -154,6 +171,9 @@ async fn serve(cfg: Config) {
     match &cfg.data_signing_key_file {
         Some(p) => state = state.with_signing_key(signing_key(p)),
         None => tracing::warn!("no data_signing_key_file: machines cannot be connected to"),
+    }
+    if let Some(b) = &cfg.broker {
+        state = state.with_broker(b.open().unwrap_or_else(|e| fail(e)));
     }
     let app = router(state);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
