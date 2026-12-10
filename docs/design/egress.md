@@ -129,24 +129,35 @@ towa-node は kanata の `GET /v1/denials` をそのまま中継し、カーソ�
 
 ## API の資源
 
-| 資源 | 持つもの | 書く権限 |
-| --- | --- | --- |
-| EgressSecretSource | kanata の secret source の JSON | `egress:admin`（運用者） |
-| EgressRuleset | kanata の ruleset の JSON | `egress:admin`（運用者） |
-| EgressProfile | kanata の profile の JSON（slot の割り当ては持たない） | `egress:admin`（運用者） |
-| Credential | 持ち主の Principal、secret source と `ref`、使える `<ruleset>.<slot>`、Project で共有するか | `credentials:write`（持ち主） |
-| Machine の egress の欄 | profile、追加の ruleset、slot ごとの Credential | `machines:write` |
-| 期限つきの許可 | allow だけの ruleset（宛先とポート）と期限（省くとマシンの削除まで） | `egress:grant`（Project の admin） |
+| 資源 | パス | 持つもの | 書く権限 |
+| --- | --- | --- | --- |
+| EgressSecretSource | `/v1/egress/secret-sources/{name}` | kanata の secret source の JSON | 運用者（`operator`） |
+| EgressRuleset | `/v1/egress/rulesets/{name}` | kanata の ruleset の JSON | 運用者 |
+| EgressProfile | `/v1/egress/profiles/{name}` | kanata の profile の JSON（slot の割り当ては持たない） | 運用者 |
+| Credential | `/v1/credentials` | 持ち主の Principal、secret source と `ref`、使える `<ruleset>.<slot>`、Project で共有するか | 登録は運用者、取り消しは持ち主（`credentials:write`）か運用者 |
+| Machine の egress の欄 | `/v1/machines/{id}/egress` | profile、追加の ruleset、slot ごとの Credential | `machines:write` |
+| 期限つきの許可 | `/v1/machines/{id}/egress/grants`、`/v1/grants/{id}` | allow だけの ruleset（宛先とポート）と期限（省くとマシンの削除まで） | `egress:grant`（Project の admin） |
 
-- Project は既定の profile を一つ持てる。マシンの作成で profile を省くと、その名前をマシンの欄に書く（後から既定が変わっても追従しない）。
-- Credential の結びつけの検査は ADR 5 のとおりである（egress の Principal 自身のものか Project の共有のもの、ruleset がマシンに入っていること、slot ごとに一つ）。
-- Credential を取り消すと、使っているマシンの割り当てを外した egress の設定を配り、`credential.revoked` と、マシンごとの `machine.egress_changed` のイベントを出す。
+- 運用者の資源は、名前ごとに全体を書く（PUT）。CLI の `towa egress put` は、手元の JSON か TOML のファイルを送る。
+- Credential の登録を運用者に限ったのは、段階 1 では `ref` が kanata の読める値を直接指すためである。持ち主が自分で書けると、他人の `ref` を指す Credential を作り、その値を許された宛先へ自分のマシンから送れてしまう。broker（段階 2）で、使うたびに結びつきを確かめるようになったら見直す。
+- Project は既定の profile を一つ持てる（`PATCH /v1/projects/{id}` の `default_profile`）。マシンの作成で profile を省くと、その名前をマシンの欄に書く（後から既定が変わっても追従しない）。
+- Template と Machine の `network` は `none`（既定）か `egress` である。`egress` は、ノードが kanata を持ち、runtime class が `egress.managed` を申告しているときだけ選べる。
+- Credential の結びつけの検査は ADR 5 のとおりである（egress の Principal 自身のものか Project の共有のもの、Credential の slot と結びつける slot が同じこと、ruleset がマシンに入っていること、slot ごとに一つ）。
+- 組み立ての時点でも、Credential が使えるかを確かめ直す。取り消された Credential、無効になった持ち主の Credential、持ち主が Project を抜けた個人の Credential は、マシンの欄に残っていても配らない。
+- Credential を取り消すと、使っているマシンの欄から割り当てを外し、egress の版を上げ、`credential.revoked` と、マシンごとの `machine.egress_changed` のイベントを出す。
+- egress の設定を変える書き込み（運用者の資源、Credential の取り消し、マシンの欄、許可、egress のマシンの作成と忘却、Project の所属の変更）は、トランザクションの最初で egress の版を一つ上げる。制御ループは、版を読んでから行を読み、ノードの申告した版が古ければ組み立て直して送る。ノードの `egress`（`version`、`applied_version`、`error`）と、towa-api の版（`latest_version`）は `GET /v1/nodes/{id}` で読める。
+
+### 段階 1e で作っていないもの
+
+- ADR 5 の「egress の Principal の個人の Credential を持つマシンは、egress の Principal だけが操作できる」。今は Project の権限に従う。
+- Principal の無効化と Project からの脱退で割り当てが外れたときのイベント。割り当ては組み立てで外れるが、`machine.egress_changed` は出ない。
+- `GET /machines/{id}/egress` の kanata の `effective` と `reach`。今は、マシンの欄と、ノードに送る割り当て（`effective`）を返す。
 
 ## 決めたこと
 
 2026-12-10 に、[egress の設定がマシンにどう効くか](egress-config.md#決めていないこと) の未決の事項と kanata の動かし方を次のように決めた。
 
 - **kanata の動かし方**：towa-node とは別のサービス（上の「kanata の動かし方」）。
-- **ruleset を誰が書けるか**：当面は運用者だけ（`egress:admin`）。Project 固有のシークレットなどを後で入れるときに、見直すことがある。
+- **ruleset を誰が書けるか**：当面は運用者だけ（`operator`）。Project 固有のシークレットなどを後で入れるときに、見直すことがある。
 - **コードで持つか、画面で持つか**：towa の API が唯一の正である。運用者は手元のファイルを CLI で API に送ってよいが、towa はリポジトリと同期しない。画面からの編集は作らない。
 - **期限つきの許可の上限**：上限を設けず、期限を省くとマシンの削除まで続く。
