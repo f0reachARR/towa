@@ -297,7 +297,7 @@ egress の段階（1e）を suspend の段階（1f）より前に置くのは、
 - towa-mcp（AI がマシンを操作するための MCP 変換）。
 - Webhook によるイベントの配信。
 - 拒否、イベント、期限つきの許可、再試行による承認の流れ。
-- towa-broker（Credential を使うときに確かめる secret source、利用者ごとの OAuth のトークン）。
+- towa-broker（Credential を使うときに確かめる secret source、利用者ごとの OAuth のトークン）。towa-broker が値を持ち、利用者が自分の Credential を自分で登録できるようにする（段階 1 では運用者だけが登録する）。
 - assertion を受けたサービスが、マシンの egress の Principal を引ける API。
 
 ### 段階 3：資源を広げる

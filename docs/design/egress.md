@@ -140,7 +140,7 @@ towa-node は kanata の `GET /v1/denials` をそのまま中継し、カーソ�
 | 期限つきの許可 | `/v1/machines/{id}/egress/grants`、`/v1/grants/{id}` | allow だけの ruleset（宛先とポート）と期限（省くとマシンの削除まで） | `egress:grant`（Project の admin） |
 
 - 運用者の資源は、名前ごとに全体を書く（PUT）。CLI の `towa egress put` は、手元の JSON か TOML のファイルを送る。
-- Credential の登録を運用者に限ったのは、段階 1 では `ref` が kanata の読める値を直接指すためである。持ち主が自分で書けると、他人の `ref` を指す Credential を作り、その値を許された宛先へ自分のマシンから送れてしまう。broker（段階 2）で、使うたびに結びつきを確かめるようになったら見直す。
+- Credential の登録を運用者に限ったのは、段階 1 では `ref` が kanata の読める値を直接指すためである。持ち主が自分で書けると、他人の `ref` を指す Credential を作り、その値を許された宛先へ自分のマシンから送れてしまう。broker（段階 2）では、towa-broker が値そのものを持つようにし、利用者が自分の値（API で送る値や、OAuth で得たトークン）を自分の Credential として登録できるようにする（2026-12-10 に決めた）。利用者が送れるのは自分の値だけで、他人の値を指す `ref` がなくなるためである。
 - Project は既定の profile を一つ持てる（`PATCH /v1/projects/{id}` の `default_profile`）。マシンの作成で profile を省くと、その名前をマシンの欄に書く（後から既定が変わっても追従しない）。
 - Template と Machine の `network` は `none`（既定）か `egress` である。`egress` は、ノードが kanata を持ち、runtime class が `egress.managed` を申告しているときだけ選べる。
 - Credential の結びつけの検査は ADR 5 のとおりである（egress の Principal 自身のものか Project の共有のもの、Credential の slot と結びつける slot が同じこと、ruleset がマシンに入っていること、slot ごとに一つ）。
