@@ -167,7 +167,7 @@ fn grow_root(dev: &str, mnt: &str) -> io::Result<Option<(u64, u64)>> {
     let mut bytes: u64 = 0;
     // SAFETY: BLKGETSIZE64 writes a u64.
     check(
-        unsafe { libc::ioctl(d.as_raw_fd(), BLKGETSIZE64, &mut bytes) },
+        unsafe { libc::ioctl(d.as_raw_fd(), BLKGETSIZE64 as _, &mut bytes) },
         "BLKGETSIZE64",
     )?;
     let want = bytes / block;
@@ -177,7 +177,7 @@ fn grow_root(dev: &str, mnt: &str) -> io::Result<Option<(u64, u64)>> {
     let root = std::fs::File::open(mnt)?;
     // SAFETY: EXT4_IOC_RESIZE_FS reads a u64.
     check(
-        unsafe { libc::ioctl(root.as_raw_fd(), EXT4_IOC_RESIZE_FS, &want) },
+        unsafe { libc::ioctl(root.as_raw_fd(), EXT4_IOC_RESIZE_FS as _, &want) },
         "EXT4_IOC_RESIZE_FS",
     )?;
     Ok(Some((blocks, want)))
