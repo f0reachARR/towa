@@ -10,6 +10,8 @@ towa-api から見ると、どちらも `Hello` で申告される不透明な�
 - 同じ Image から起動する。Image を class ごとに持つ必要はない（[ADR 4](../adr/0004-images.md)）。
 - exec の契約（[プロトコル](protocols.md#マシンの中の操作はデータプレーンに分ける)）、止めると開いている流れが `GUEST_UNREACHABLE` で終わること、towa-node が落ちても動き続け、次の towa-node が引き取ることは同じである。
 - ディスクは dm-thin のボリュームで、ゲストの書き込みはそこに直接届く（gVisor は `overlay2=none`。[ADR 1](../adr/0001-disk-model.md)）。
+- ディスクが Image より大きいとき、Firecracker ではゲストが起動のときにファイルシステムを広げ、gVisor ではホストがマシンを作るときに広げる（段階 1g。[ADR 4](../adr/0004-images.md)）。
+- Firecracker のマシンから commit した Image（`guest_written`）は、gVisor では使えない。gVisor のマシンから commit した Image は、どちらでも使える。
 - setuid のファイル（sudo など）とファイルの capability は、どちらでも効く。
 - 段階 1b では、どちらもネットワークを持たない（`lo` だけ）。
 

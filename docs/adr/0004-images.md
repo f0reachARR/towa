@@ -150,6 +150,14 @@ towa-guest-agent は、Image の中身に頼らずに、次を `/run` の下に�
 
 ## 改訂の記録
 
+2026-12-10、段階 1g の実装で次を決めた。
+
+- **ゲストがブロックを書いたディスクの扱い**（段階 0 の結果に残していた条件）：Firecracker のマシンから commit した Image と、その子孫には、ゲストがディスクのブロックを直接書いた印（`guest_written`）を付ける。印のある Image は、ホストのカーネルがディスクをマウントする runtime class（gVisor）では使わせない（ノードと towa-api が `UNSUPPORTED` で断る）。テナントが細工した ext4 をホストのカーネルが読むと、ファイルシステムの実装の欠陥がホストへの攻撃の入口になるためである。gVisor のマシンから commit した Image は、ゲストの書き込みがホストのカーネルを通っているので印を付けず、どちらの class でも使える。runtime class は、ゲストがブロックを書くことを capability `disk.guest_blocks` で申告する。
+- **ディスクを Image より大きくするとき**：Firecracker では、ホストの `e2fsck` と `resize2fs` をやめ、towa-guest-agent が起動のときに、ゲストのカーネルでルートの ext4 をオンラインで広げる（`EXT4_IOC_RESIZE_FS`）。ホストの道具（ユーザー空間で動くが、ファイルシステムを解釈する）にも、ゲストが書いたファイルシステムを読ませないためである。gVisor は、印のない Image だけを使うので、ホストで広げたままにする。
+- **マシンに固有の状態**：towa-guest-agent は、前回このディスクで動いたマシンの ID を `/var/lib/towa/machine-id` に記録する。towa-node が `Hello` で渡すマシンの ID と違えば、`/etc/machine-id`（と `/var/lib/dbus/machine-id`）を新しい値にし、SSH のホスト鍵を消して `ssh-keygen -A` で作り直し（Image に `ssh-keygen` があるとき）、systemd の乱数の種を消し、前のマシンの egress の CA を信頼ストアから外してから、ID を記録する。空の `/etc/machine-id` は、systemd が起動のときに作る印なので、そのままにする。kanata の CA は、まだ信頼ストアのファイルに書いている（上の決定の `/run` のバンドルは、まだ作っていない）ので、このときに外す。
+- **タグ**：Image の名前（作るときに付け、付け替えない）とは別に、Project の中のタグ（`image_tags`）を置き、別の Image に付け替えられるようにした。Template は Image の代わりにタグを指すことができ、そのときはマシンを作るたびに、その時点でタグが指す Image を使う。commit は、Image ができあがったときにタグを付け替える（失敗した commit はタグを動かさない）。
+- **出どころ**：commit で作った Image は、親の Image、元のマシンとその世代、作った Principal を記録する。
+
 - 2026-12-09：gVisor の towa-guest-agent の置き場所とソケットのパスを、段階 1b の実装に合わせた。
 
 2026-12-08、設計レビューの指摘を受けて次を直した。

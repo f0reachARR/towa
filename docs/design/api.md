@@ -141,9 +141,19 @@ Principal とトークンの作成は、冪等キーの対象にしない。
 - ノードが報告する最後の復元の結果は `last_restore` に置き、変わるたびに `machine.restored` か `machine.cold_booted` を出す。
 - `idle_suspend_secs`（60 秒から 30 日。`null` で切る）を持つマシンは、動いていて、Lease がなく、最後に動き始めたとき、`connect` したとき、Lease を外したとき、最後の Lease が切れたときのうち遅いものから、その時間が経つと suspend される（`machine.auto_suspended`）。既定では切ってある。towa-api だけが持つ値なので、変えても `generation` は上がらない。制御ループは、選んだときと同じ条件を付けた一つの UPDATE で望む状態を変えるので、その間に Lease が作られたり、望む状態が変わったりすれば、そちらが勝つ。
 
+### commit とタグ（段階 1g）
+
+- `POST /v1/machines/{id}/commit`（`{"name"?, "tag"?}`）は、stopped のマシン（望む状態が `stopped` で、ノードがその世代で stopped と報告している）のディスクから Image を作る。ほかは `409`。トークンには `images:write` と、マシンの中身を読むことになるので `machines:exec` の両方が要る。
+- commit が終わるまで（Image が `ready` か `failed` になるまで）、そのマシンの望む状態と `restore_policy` は変えられない（`409`）。commit を受けた UPDATE が `machines.committing` を数え、望む状態を変える UPDATE が同じ行の `committing = 0` を条件にするので、PostgreSQL の READ COMMITTED でもどちらかが先に決まる。ノードの側でも、commit の操作が終わるまで、そのマシンを起動も削除もしない。
+- Image は、親の Image（`parent`）、元のマシン（`source_machine`）、作った Principal（`created_by`）、ゲストがブロックを書いたか（`guest_written`）を持つ。`guest_written` の Image は、capability `disk.guest_blocks` を申告しない runtime class の Template とマシンには使えない（`400`、`UNSUPPORTED`。[ADR 4](../adr/0004-images.md)）。
+- タグは Project の中の名前で、`PUT /v1/projects/{p}/image-tags/{tag}`（`{"image"}`、`ready` の Image だけ）で付け替え、`DELETE` で外す。commit の `tag` は、Image が `ready` になったときに付け替える。
+- Template は `image` の代わりに `image_tag` を持てる。マシンを作るたびに、その時点でタグが指す Image を写し取る。タグがなくなっていれば `409`（`IMAGE_NOT_FOUND`）。
+- Image の削除は、タグが指しているあいだ、タグに従わない Template が参照しているあいだ、消し終えていないマシンが使っているあいだは断る。タグに従う Template は、作ったときの Image を引き止めない。
+- イベント：`image.committing`、`image.tagged`、`image.untagged`。commit の完了は取り込みと同じ `image.ready` か `image.failed` である。
+
 ## Operation
 
-段階 1c の操作は、Image の取り込みと削除である。
+段階 1c の操作は、Image の取り込みと削除である。段階 1g で commit（`commit_image`）を足した。
 Machine の作成は操作にせず、冪等キーつきの資源の作成にする。
 操作の ID は towa-api が決め、ノードの `StartOperation` にも同じ ID を使う（送り直しても二重にならない）。
 段階 1c の操作は取り消せない（ノードのプロトコルに取り消しがまだない）。

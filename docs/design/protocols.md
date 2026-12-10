@@ -63,6 +63,7 @@ Checkpoint の作成、フォーク、Image の取り込み、commit は、ADR 3
 操作は、towa-api が決めた ID（冪等キーを兼ねる）と種類と引数を持ち、`StartOperation` を同じ ID で送り直しても二重に行わない。
 進み具合と結果は `Watch` で報告する。
 段階 1a の操作は、OCI イメージからの Image の取り込みと、Image の削除だけである。
+段階 1g で `CommitImage`（stopped のマシンのディスクから Image を作る）を足した。マシンの宣言がその世代で `STOPPED` で、phase も `STOPPED` に寄せ終えていなければ `MACHINE_NOT_STOPPED` で断る。操作が終わるまで、ノードはそのマシンを起動も削除もしない（condition の理由は `Committing`）。ノードは capability `image.commit` を申告する。commit した Image は、元のマシンの runtime class が `disk.guest_blocks` を申告していれば（Firecracker）、またはその親が `guest_written` なら、`Image.guest_written` になる。`disk.guest_blocks` を申告しない class のマシンには、`guest_written` の Image を断る（`UNSUPPORTED`）。
 取り込み元を指定できる者は、ノードに任意の URL へ GET させられる（registry が返す `WWW-Authenticate` の realm とリダイレクトを含む）。towa-node は取り込み元を絞らないので、許す registry を絞るのは towa-api の責任とする。
 取り込みは、イメージの設定の `User` を `Image.user` に記録する。`Env` と `WorkingDir` はまだ使わない。
 `Env` は後で渡せるようにする（2026-12-09 に決定）。経路はゲストのプロトコルの `Configure` の `env` で、exec の `env` がそれに重なる。そのときに、Image の `Env` を取り込みで記録するか、towa-api の宣言から渡すかを決める。
@@ -144,6 +145,7 @@ exec のメッセージはノードの `Data.Exec` と同じ形にするが、�
 共有すると、上位層に見せる契約とゲストとの契約が一緒にしか変えられなくなるためである。
 
 - 接続はいつ切れてもよいものとして扱う。Firecracker は restore のときに vsock の接続をすべて閉じ、ゲストの待ち受けだけが残る（Firecracker の文書の「Vsock device reset」）。towa-node は restore のたびにつなぎ直し、`Hello` からやり直す。
+- `Hello` の `machine_id` が、ディスクに記録された前回のマシンの ID と違えば、towa-guest-agent は応答する前にマシンに固有の状態を作り直す（段階 1g、capability `identity`。[ADR 4](../adr/0004-images.md)）。towa-node は、起動の待ち合わせの `Hello` でマシンの ID を渡し、それより前にマシンの中で何も動かさない。ID を渡さない `Hello` は何もしない。作り直しは要求とは別のタスクで行うので、towa-node が待ちきれずに `Hello` を送り直しても、二重には行わない。
 - `NotifyRestored`（段階 1f）は、復元の直後に、`Configure` より前に呼ぶ。towa-guest-agent は時計をホストの時刻に合わせる（50 ms 以内ならそのまま）。gVisor のように時計を変えられないゲストでは、2 秒以内のずれなら成功にする。
 - gVisor は、ホストに bind したソケット（towa-guest-agent の待ち受け）を持つサンドボックスを checkpoint できない。そこで towa-node は runsc の `--save-restore-exec-argv` で、checkpoint の直前と restore の直後に、サンドボックスの中で `towa-guest-agent --save-restore` を動かす。これはサンドボックスの中のソケットで PID 1 のエージェントに伝え、エージェントは checkpoint の前にホストへのソケットとその接続をすべて閉じ（exec のプロセスと出力は残る）、restore のあとで開き直す。checkpoint に失敗したときは、towa-node が同じ合図を送り、届かなくてもエージェントは 60 秒で開き直す。
 - exec のプロセスは、接続が切れても動き続ける。towa-guest-agent は exec ごとに ID と出力のバッファを持ち、`attach` で出力の位置を指定して続きを読めるようにする。求めた位置がもうバッファにないときは、残っている最も古い位置から送り、受け手は位置のずれで欠けを知る。PTY セッション（段階 1d）も同じ形にする。
