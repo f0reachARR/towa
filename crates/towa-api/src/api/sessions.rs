@@ -42,6 +42,14 @@ async fn connect(
     if m.get::<i64, _>("forgotten") != 0 {
         return Err(ApiError::not_found("machine"));
     }
+    // A suspended machine is resumed by asking for it, not by connecting (ADR 3).
+    if crate::states::Desired::parse(&m.get::<String, _>("desired"))
+        == Some(crate::states::Desired::Suspended)
+    {
+        return Err(ApiError::precondition(
+            "the machine is suspended: set desired_state to running first",
+        ));
+    }
     let ops: Vec<Op> = match body.as_ref().and_then(|b| b.get("ops")) {
         None | Some(Value::Null) => Op::ALL.to_vec(),
         Some(v) => serde_json::from_value::<Vec<String>>(v.clone())
@@ -79,6 +87,12 @@ async fn connect(
     let token = data_token::sign(&key, &claims);
     let project: String = m.get("project");
     let mut tx = s.db.begin().await?;
+    // A connect is use: the idle time starts again.
+    sqlx::query("UPDATE machines SET active_ms = $1 WHERE id = $2 AND active_ms < $1")
+        .bind(now)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
     emit(
         &mut tx,
         Some(&project),
@@ -264,6 +278,12 @@ async fn release_lease(
     let mut tx = s.db.begin().await?;
     sqlx::query("DELETE FROM leases WHERE id = $1")
         .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    // The machine's idle time starts now, not when the lease would have run out.
+    sqlx::query("UPDATE machines SET active_ms = $1 WHERE id = $2 AND active_ms < $1")
+        .bind(now_ms())
+        .bind(r.get::<String, _>("machine"))
         .execute(&mut *tx)
         .await?;
     emit(

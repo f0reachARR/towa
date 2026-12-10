@@ -17,7 +17,7 @@ use crate::egress::Network;
 use crate::error::{ApiError, ApiResult, Kind};
 use crate::events::{EventKind, emit};
 use crate::ids::new_id;
-use crate::states::{Desired, ImageState, Phase};
+use crate::states::{Desired, ImageState, Phase, RestorePolicy};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -54,6 +54,11 @@ pub(crate) fn machine_json(r: &sqlx::any::AnyRow) -> Value {
         // Why the latest declaration has not reached the node yet (it is
         // sent again), or why the node refused it (it is not).
         "declaration_error": r.get::<Option<String>, _>("declaration_error").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+        "restore_policy": r.get::<String, _>("restore_policy"),
+        // Suspended when idle this long with no lease (null: never).
+        "idle_suspend_secs": r.get::<Option<i64>, _>("idle_suspend_ms").map(|ms| ms / 1000),
+        // The node's last restore of it: from its image, or afresh (cold_boot).
+        "last_restore": r.get::<Option<String>, _>("last_restore").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
         "forgotten": r.get::<i64, _>("forgotten") != 0,
         "created_ms": r.get::<i64, _>("created_ms"),
         "updated_ms": r.get::<i64, _>("updated_ms"),
@@ -61,19 +66,44 @@ pub(crate) fn machine_json(r: &sqlx::any::AnyRow) -> Value {
 }
 
 fn desired(v: &str) -> ApiResult<Desired> {
-    match Desired::parse(v) {
-        Some(Desired::Suspended) => Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            Kind::Unsupported,
-            "suspend comes in stage 1f",
-        )
-        .with("field", "desired_state")),
-        Some(d) => Ok(d),
-        None => Err(ApiError::invalid(
-            "desired_state",
-            "running, stopped or deleted",
-        )),
+    Desired::parse(v).ok_or_else(|| ApiError::invalid("desired_state", Desired::choices()))
+}
+
+fn restore_policy(body: &Value) -> ApiResult<Option<RestorePolicy>> {
+    opt_field(body, "restore_policy")?
+        .map(|v| {
+            RestorePolicy::parse(v)
+                .ok_or_else(|| ApiError::invalid("restore_policy", RestorePolicy::choices()))
+        })
+        .transpose()
+}
+
+/// `idle_suspend_secs`: absent (None), null to turn it off (Some(None)), or at least a minute.
+fn idle_suspend(body: &Value) -> ApiResult<Option<Option<i64>>> {
+    match body.get("idle_suspend_secs") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(v) => match v.as_i64() {
+            Some(n) if (60..=30 * 86_400).contains(&n) => Ok(Some(Some(n * 1000))),
+            _ => Err(ApiError::invalid(
+                "idle_suspend_secs",
+                "null, or a whole number of seconds from 60 to 30 days",
+            )),
+        },
     }
+}
+
+/// Whether the node's runtime class reports `suspend`.
+pub(crate) fn class_suspends(hello: &Value, class: &str) -> bool {
+    hello["runtime_classes"].as_array().is_some_and(|a| {
+        a.iter().any(|c| {
+            c["name"] == class
+                && c["capabilities"].as_array().is_some_and(|caps| {
+                    caps.iter()
+                        .any(|x| x == towa_node_proto::capability::CLASS_SUSPEND)
+                })
+        })
+    })
 }
 
 async fn create(
@@ -94,12 +124,14 @@ async fn create(
     let want = match opt_field(&body, "desired_state")? {
         None => Desired::Running,
         Some(d) => match desired(d)? {
-            Desired::Deleted => {
+            Desired::Deleted | Desired::Suspended => {
                 return Err(ApiError::invalid("desired_state", "running or stopped"));
             }
             d => d,
         },
     };
+    let policy = restore_policy(&body)?.unwrap_or(RestorePolicy::Require);
+    let idle = idle_suspend(&body)?.flatten();
     let overrides = body
         .get("resources")
         .map(|r| resources(Some(r), "resources"))
@@ -159,6 +191,10 @@ async fn create(
         if egress && !node_has_egress(&hello, &class) {
             return Err(ApiError::new(StatusCode::CONFLICT, Kind::Unsupported, format!("the node no longer has egress for {class}")));
         }
+        if idle.is_some() && !class_suspends(&hello, &class) {
+            return Err(ApiError::new(StatusCode::CONFLICT, Kind::Unsupported, format!("{class} cannot suspend"))
+                .with("field", "idle_suspend_secs"));
+        }
         // What the node holds for machines not yet forgotten, against what
         // it said it has.
         let used = sqlx::query(
@@ -195,8 +231,8 @@ async fn create(
         let r = sqlx::query(
             "INSERT INTO machines (id, project, name, template, image, runtime_class, vcpus, memory_bytes, disk_bytes, \
              node, desired, generation, egress_principal, phase, observed_generation, error, declaration_error, \
-             rejected_generation, forgotten, created_ms, updated_ms, network, egress) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $16, 0, NULL, NULL, 0, 0, $13, $13, $14, $15)",
+             rejected_generation, forgotten, created_ms, updated_ms, network, egress, restore_policy, idle_suspend_ms, active_ms) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $16, 0, NULL, NULL, 0, 0, $13, $13, $14, $15, $17, $18, $13)",
         )
         .bind(&id)
         .bind(&project)
@@ -215,6 +251,8 @@ async fn create(
         .bind(network.as_str())
         .bind(fields.as_ref().map(|f| serde_json::to_string(f).expect("JSON")))
         .bind(Phase::Pending.as_str())
+        .bind(policy.as_str())
+        .bind(idle)
         .execute(&mut **tx)
         .await;
         if let Err(e) = r {
@@ -224,7 +262,8 @@ async fn create(
             return Err(e.into());
         }
         emit(tx, Some(&project), EventKind::MachineCreated, &id,
-             json!({"desired_state": want, "generation": 1, "network": network, "egress": fields, "egress_version": version}),
+             json!({"desired_state": want, "generation": 1, "network": network, "egress": fields, "egress_version": version,
+                    "restore_policy": policy, "idle_suspend_ms": idle}),
              &caller.actor()).await?;
         let m = sqlx::query("SELECT * FROM machines WHERE id = $1").bind(&id).fetch_one(&mut **tx).await?;
         Ok(Reply(StatusCode::CREATED, machine_json(&m)))
@@ -259,14 +298,24 @@ async fn show(
     Ok(axum::Json(machine_json(&r)))
 }
 
-/// A new desired state: the generation goes up by one, unless it is already
-/// the desired state. `If-Match: <generation>` makes the change conditional.
-async fn set_desired(
+/// What a PATCH changes; absent fields stay.
+#[derive(Default)]
+struct Change {
+    desired: Option<Desired>,
+    restore_policy: Option<RestorePolicy>,
+    /// Some(None) turns it off.
+    idle_suspend_ms: Option<Option<i64>>,
+}
+
+/// A new desired state or restore policy: the generation goes up by one (both are part of the
+/// node's declaration), unless nothing changes. `If-Match: <generation>` makes the change
+/// conditional. `idle_suspend_secs` is towa-api's own and changes no generation.
+async fn apply(
     s: &AppState,
     caller: &Caller,
     headers: &HeaderMap,
     id: &str,
-    want: Desired,
+    change: Change,
 ) -> ApiResult<Value> {
     let r = owned(s, caller, Table::Machines, id, Scope::MachinesWrite).await?;
     let project: String = r.get("project");
@@ -281,11 +330,15 @@ async fn set_desired(
         ),
     };
     let mut tx = s.db.begin().await?;
-    let cur = sqlx::query("SELECT desired, generation FROM machines WHERE id = $1")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-    let (cur_desired, generation): (String, i64) = (cur.get(0), cur.get(1));
+    let cur = sqlx::query(
+        "SELECT m.desired, m.generation, m.restore_policy, m.runtime_class, n.hello \
+         FROM machines m JOIN nodes n ON n.id = m.node WHERE m.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let (cur_desired, generation, cur_policy): (String, i64, String) =
+        (cur.get(0), cur.get(1), cur.get(2));
     if let Some(g) = if_match
         && g != generation
     {
@@ -297,17 +350,38 @@ async fn set_desired(
         .with("generation", generation));
     }
     let cur_desired = Desired::parse(&cur_desired);
+    let cur_policy = RestorePolicy::parse(&cur_policy).unwrap_or(RestorePolicy::Require);
+    let want = change.desired.or(cur_desired).unwrap_or(Desired::Running);
+    let policy = change.restore_policy.unwrap_or(cur_policy);
     if cur_desired == Some(Desired::Deleted) && want != Desired::Deleted {
         return Err(ApiError::precondition("the machine is being deleted"));
     }
-    if cur_desired != Some(want) {
+    let hello: Value = cur
+        .get::<Option<String>, _>(4)
+        .and_then(|h| serde_json::from_str(&h).ok())
+        .unwrap_or(Value::Null);
+    let class: String = cur.get(3);
+    let wants_suspend = (want == Desired::Suspended && cur_desired != Some(want))
+        || matches!(change.idle_suspend_ms, Some(Some(_)));
+    if wants_suspend && !class_suspends(&hello, &class) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            Kind::Unsupported,
+            format!("{class} cannot suspend"),
+        ));
+    }
+    let now = now_ms();
+    if cur_desired != Some(want) || policy != cur_policy {
         let changed = sqlx::query(
-            "UPDATE machines SET desired = $1, generation = generation + 1, updated_ms = $2 WHERE id = $3 AND generation = $4",
+            "UPDATE machines SET desired = $1, restore_policy = $2, generation = generation + 1, updated_ms = $3, \
+             active_ms = CASE WHEN $1 = $6 THEN $3 ELSE active_ms END WHERE id = $4 AND generation = $5",
         )
         .bind(want.as_str())
-        .bind(now_ms())
+        .bind(policy.as_str())
+        .bind(now)
         .bind(id)
         .bind(generation)
+        .bind(Desired::Running.as_str())
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -323,9 +397,20 @@ async fn set_desired(
             Some(&project),
             EventKind::MachineDesired,
             id,
-            json!({"desired_state": want, "generation": generation + 1}),
+            json!({"desired_state": want, "restore_policy": policy, "generation": generation + 1}),
             &caller.actor(),
         )
+        .await?;
+    }
+    if let Some(idle) = change.idle_suspend_ms {
+        // Counted from now: turning it on does not suspend a machine at once.
+        sqlx::query(
+            "UPDATE machines SET idle_suspend_ms = $1, active_ms = $2, updated_ms = $2 WHERE id = $3",
+        )
+        .bind(idle)
+        .bind(now)
+        .bind(id)
+        .execute(&mut *tx)
         .await?;
     }
     let m = sqlx::query("SELECT * FROM machines WHERE id = $1")
@@ -345,15 +430,24 @@ async fn change(
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<axum::Json<Value>> {
     if let Some(obj) = body.as_object()
-        && let Some(k) = obj.keys().find(|k| *k != "desired_state")
+        && let Some(k) = obj.keys().find(|k| {
+            !["desired_state", "restore_policy", "idle_suspend_secs"].contains(&k.as_str())
+        })
     {
         // The node refuses to change the rest of a machine once made.
-        return Err(ApiError::invalid(k, "only desired_state can change"));
+        return Err(ApiError::invalid(
+            k,
+            "only desired_state, restore_policy and idle_suspend_secs can change",
+        ));
     }
-    let want = desired(field(&body, "desired_state")?)?;
-    Ok(axum::Json(
-        set_desired(&s, &caller, &headers, &id, want).await?,
-    ))
+    let change = Change {
+        desired: opt_field(&body, "desired_state")?
+            .map(desired)
+            .transpose()?,
+        restore_policy: restore_policy(&body)?,
+        idle_suspend_ms: idle_suspend(&body)?,
+    };
+    Ok(axum::Json(apply(&s, &caller, &headers, &id, change).await?))
 }
 
 async fn delete(
@@ -362,6 +456,10 @@ async fn delete(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Reply> {
-    let m = set_desired(&s, &caller, &headers, &id, Desired::Deleted).await?;
+    let change = Change {
+        desired: Some(Desired::Deleted),
+        ..Default::default()
+    };
+    let m = apply(&s, &caller, &headers, &id, change).await?;
     Ok(Reply(StatusCode::ACCEPTED, m))
 }

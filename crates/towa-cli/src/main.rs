@@ -297,6 +297,8 @@ enum MachineCmd {
         stopped: bool,
         #[command(flatten)]
         egress: EgressArgs,
+        #[command(flatten)]
+        suspend: SuspendArgs,
     },
     List {
         project: String,
@@ -309,6 +311,19 @@ enum MachineCmd {
     },
     Stop {
         id: String,
+    },
+    /// Suspends a running machine: it comes back as it ran with `start`.
+    Suspend {
+        id: String,
+    },
+    /// Changes the restore policy or the idle suspend.
+    SetSuspend {
+        id: String,
+        #[command(flatten)]
+        suspend: SuspendArgs,
+        /// Never suspended for being idle.
+        #[arg(long, conflicts_with = "idle_suspend_secs")]
+        no_idle_suspend: bool,
     },
     Rm {
         id: String,
@@ -323,6 +338,36 @@ enum MachineCmd {
         #[command(flatten)]
         egress: EgressArgs,
     },
+}
+
+#[derive(clap::Args)]
+struct SuspendArgs {
+    /// What the node does when the image cannot be restored (another runtime version).
+    #[arg(long, value_enum)]
+    restore_policy: Option<RestorePolicy>,
+    /// Suspended after this long idle with no lease (at least 60).
+    #[arg(long)]
+    idle_suspend_secs: Option<u64>,
+}
+
+impl SuspendArgs {
+    fn fill(&self, v: &mut Value) {
+        if let Some(p) = self.restore_policy {
+            v["restore_policy"] = json!(spelled(p));
+        }
+        if let Some(s) = self.idle_suspend_secs {
+            v["idle_suspend_secs"] = json!(s);
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum RestorePolicy {
+    /// The restore fails and the image stays.
+    Require,
+    /// The machine boots afresh from its disk.
+    #[value(name = "cold_boot")]
+    ColdBoot,
 }
 
 #[derive(clap::Args)]
@@ -401,6 +446,7 @@ enum Role {
 enum Desired {
     Running,
     Stopped,
+    Suspended,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -706,15 +752,26 @@ fn main() {
         Cmd::Template(TemplateCmd::List { project }) => c.get(&format!("/v1/projects/{project}/templates")),
         Cmd::Template(TemplateCmd::Show { id }) => c.get(&format!("/v1/templates/{id}")),
         Cmd::Template(TemplateCmd::Rm { id }) => c.delete(&format!("/v1/templates/{id}"), false),
-        Cmd::Machine(MachineCmd::Create { project, template, name, stopped, egress }) => c.post(
-            &format!("/v1/projects/{project}/machines"),
-            json!({"template": template, "name": name, "desired_state": spelled(if stopped { Desired::Stopped } else { Desired::Running }),
-                   "egress": egress.json()}),
-        ),
+        Cmd::Machine(MachineCmd::Create { project, template, name, stopped, egress, suspend }) => {
+            let mut body = json!({"template": template, "name": name,
+                                  "desired_state": spelled(if stopped { Desired::Stopped } else { Desired::Running }),
+                                  "egress": egress.json()});
+            suspend.fill(&mut body);
+            c.post(&format!("/v1/projects/{project}/machines"), body)
+        }
         Cmd::Machine(MachineCmd::List { project }) => c.get(&format!("/v1/projects/{project}/machines")),
         Cmd::Machine(MachineCmd::Show { id }) => c.get(&format!("/v1/machines/{id}")),
         Cmd::Machine(MachineCmd::Start { id }) => c.patch(&format!("/v1/machines/{id}"), json!({"desired_state": spelled(Desired::Running)})),
         Cmd::Machine(MachineCmd::Stop { id }) => c.patch(&format!("/v1/machines/{id}"), json!({"desired_state": spelled(Desired::Stopped)})),
+        Cmd::Machine(MachineCmd::Suspend { id }) => c.patch(&format!("/v1/machines/{id}"), json!({"desired_state": spelled(Desired::Suspended)})),
+        Cmd::Machine(MachineCmd::SetSuspend { id, suspend, no_idle_suspend }) => {
+            let mut body = json!({});
+            suspend.fill(&mut body);
+            if no_idle_suspend {
+                body["idle_suspend_secs"] = Value::Null;
+            }
+            c.patch(&format!("/v1/machines/{id}"), body)
+        }
         Cmd::Machine(MachineCmd::Rm { id }) => c.delete(&format!("/v1/machines/{id}"), false),
         Cmd::Machine(MachineCmd::Egress { id }) => c.get(&format!("/v1/machines/{id}/egress")),
         Cmd::Machine(MachineCmd::SetEgress { id, egress }) => {

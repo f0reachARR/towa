@@ -228,6 +228,13 @@ CREATE TABLE grants (
 CREATE INDEX grants_machine ON grants (machine);
 INSERT INTO counters (id, n) VALUES ('egress', 0);
 "#,
+    // Stage 1f: suspend (docs/design/api.md).
+    r#"
+ALTER TABLE machines ADD COLUMN restore_policy TEXT NOT NULL DEFAULT 'require';
+ALTER TABLE machines ADD COLUMN idle_suspend_ms BIGINT;
+ALTER TABLE machines ADD COLUMN active_ms BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE machines ADD COLUMN last_restore TEXT;
+"#,
 ];
 
 pub fn now_ms() -> i64 {

@@ -74,9 +74,97 @@ pub fn spawn(db: Db, cfg: Config) -> tokio::task::JoinHandle<()> {
                 }
                 Err(e) => tracing::warn!(error = %e, "listing nodes"),
             }
+            let idle_alive = loops.get("idle").is_some_and(|h| !h.is_finished());
+            if !idle_alive {
+                let (db, cfg) = (db.clone(), cfg.clone());
+                loops.insert("idle".into(), tokio::spawn(idle_loop(db, cfg)));
+            }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     })
+}
+
+/// Suspends machines left idle (ADR 3): running, with `idle_suspend_secs`, no lease running,
+/// and nothing for that long since the later of the last start, connect or lease release
+/// (`active_ms`) and the last lease's end. Each in its own transaction, under the same
+/// conditions it was picked by: a lease taken or a change made meanwhile wins.
+async fn idle_loop(db: Db, cfg: Config) {
+    loop {
+        if let Err(e) = suspend_idle(&db).await {
+            tracing::warn!(error = %e, "suspending idle machines");
+        }
+        tokio::time::sleep(cfg.resync).await;
+    }
+}
+
+/// The idle condition on `machines` (`m`) at `$1` (now), with `$2` the desired state and `$3`
+/// the phase `running`, as a literal for `concat!`.
+macro_rules! idle {
+    () => {
+        "m.desired = $2 AND m.phase = $3 AND m.forgotten = 0 \
+         AND m.idle_suspend_ms IS NOT NULL AND m.active_ms + m.idle_suspend_ms <= $1 \
+         AND COALESCE((SELECT MAX(l.expires_ms) FROM leases l WHERE l.machine = m.id), 0) \
+         + m.idle_suspend_ms <= $1"
+    };
+}
+
+pub async fn suspend_idle(db: &Db) -> anyhow::Result<usize> {
+    let now = now_ms();
+    let rows = sqlx::query(concat!(
+        "SELECT m.id, m.project, m.generation, m.idle_suspend_ms FROM machines m WHERE ",
+        idle!()
+    ))
+    .bind(now)
+    .bind(states::Desired::Running.as_str())
+    .bind(states::Phase::Running.as_str())
+    .fetch_all(&db.pool)
+    .await?;
+    let mut done = 0;
+    for r in rows {
+        let (id, project, generation, idle): (String, String, i64, i64) =
+            (r.get(0), r.get(1), r.get(2), r.get(3));
+        let mut tx = db.begin().await?;
+        let n = sqlx::query(concat!(
+            "UPDATE machines SET desired = $4, generation = generation + 1, updated_ms = $1 \
+             WHERE id = $5 AND generation = $6 AND id IN (SELECT m.id FROM machines m WHERE ",
+            idle!(),
+            ")"
+        ))
+        .bind(now)
+        .bind(states::Desired::Running.as_str())
+        .bind(states::Phase::Running.as_str())
+        .bind(states::Desired::Suspended.as_str())
+        .bind(&id)
+        .bind(generation)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if n == 0 {
+            continue;
+        }
+        emit(
+            &mut tx,
+            Some(&project),
+            EventKind::MachineAutoSuspended,
+            &id,
+            json!({"generation": generation + 1, "idle_suspend_ms": idle}),
+            &Actor::default(),
+        )
+        .await?;
+        emit(
+            &mut tx,
+            Some(&project),
+            EventKind::MachineDesired,
+            &id,
+            json!({"desired_state": states::Desired::Suspended, "generation": generation + 1}),
+            &Actor::default(),
+        )
+        .await?;
+        tx.commit().await?;
+        db.events.notify_waiters();
+        done += 1;
+    }
+    Ok(done)
 }
 
 struct Loops(HashMap<String, tokio::task::JoinHandle<()>>);
@@ -472,6 +560,41 @@ async fn machines(
             }
         }
 
+        // The node's last restore, told once.
+        if let Some(r) = status.and_then(|s| s.last_restore.as_ref()) {
+            let seen = json!({
+                "generation": r.generation,
+                "cold_boot": r.cold_boot,
+                "reason": r.reason,
+                "at_ms": r.at.as_ref().map(|t| t.seconds * 1000 + t.nanos as i64 / 1_000_000),
+            })
+            .to_string();
+            let old: Option<String> = m.get("last_restore");
+            if old.as_deref() != Some(seen.as_str()) {
+                let mut tx = db.begin().await?;
+                let n = sqlx::query(
+                    "UPDATE machines SET last_restore = $1 WHERE id = $2 AND COALESCE(last_restore, '') = $3",
+                )
+                .bind(&seen)
+                .bind(&id)
+                .bind(old.as_deref().unwrap_or(""))
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if n == 1 {
+                    let kind = if r.cold_boot {
+                        EventKind::MachineColdBooted
+                    } else {
+                        EventKind::MachineRestored
+                    };
+                    let data: Value = serde_json::from_str(&seen).expect("JSON");
+                    emit(&mut tx, Some(&project), kind, &id, data, &Actor::default()).await?;
+                    tx.commit().await?;
+                    db.events.notify_waiters();
+                }
+            }
+        }
+
         // Deleted on the node: forget it there, then here.
         if desired == states::Desired::Deleted
             && status.is_some_and(|s| s.phase() == Phase::Deleted)
@@ -545,8 +668,9 @@ async fn machines(
                     EgressMode::None
                 } as i32,
             }),
-            // Set from the machine's restore policy in stage 1f's migration.
-            restore_policy: 0,
+            restore_policy: states::RestorePolicy::parse(&m.get::<String, _>("restore_policy"))
+                .unwrap_or(states::RestorePolicy::Require)
+                .proto() as i32,
         };
         let put = client
             .put_machine(PutMachineRequest { spec: Some(spec) })

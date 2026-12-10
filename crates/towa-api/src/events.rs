@@ -29,6 +29,10 @@ crate::str_enum! {
         LeaseCreated = "lease.created",
         LeaseReleased = "lease.released",
         LeaseRenewed = "lease.renewed",
+        /// No lease held it and it was idle for its `idle_suspend_secs` (stage 1f).
+        MachineAutoSuspended = "machine.auto_suspended",
+        /// Its image could not be restored, and its restore policy let it boot afresh.
+        MachineColdBooted = "machine.cold_booted",
         MachineConnect = "machine.connect",
         MachineCreated = "machine.created",
         MachineDeclarationFailed = "machine.declaration_failed",
@@ -40,6 +44,8 @@ crate::str_enum! {
         MachineEgressGranted = "machine.egress_granted",
         MachineObserved = "machine.observed",
         MachineRejected = "machine.rejected",
+        /// Back from suspended, as it ran.
+        MachineRestored = "machine.restored",
         NodeCreated = "node.created",
         NodeEgressDenied = "node.egress_denied",
         NodeMismatch = "node.mismatch",

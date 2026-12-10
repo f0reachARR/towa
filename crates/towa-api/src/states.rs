@@ -1,11 +1,31 @@
 //! A machine's desired state and the phase its node reports, as kept in the database.
 
 crate::str_enum! {
+    /// What the node does when a suspended machine's image cannot be restored (another runtime
+    /// version, say): `restore_policy`.
+    pub enum RestorePolicy {
+        /// The restore fails and the image stays.
+        Require = "require",
+        /// The machine boots afresh from its disk; `machine.cold_booted` says so.
+        ColdBoot = "cold_boot",
+    }
+}
+
+impl RestorePolicy {
+    pub fn proto(self) -> towa_node_proto::v1::RestorePolicy {
+        match self {
+            RestorePolicy::Require => towa_node_proto::v1::RestorePolicy::Require,
+            RestorePolicy::ColdBoot => towa_node_proto::v1::RestorePolicy::ColdBoot,
+        }
+    }
+}
+
+crate::str_enum! {
     /// What a machine is asked to be (`desired_state`).
     pub enum Desired {
         Running = "running",
         Stopped = "stopped",
-        /// Recognized, refused until stage 1f.
+        /// Stage 1f: on a runtime class that reports `suspend`.
         Suspended = "suspended",
         Deleted = "deleted",
     }
