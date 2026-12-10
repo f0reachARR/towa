@@ -25,7 +25,7 @@ pub struct GuestService {
     /// processes are stopped, and before a checkpoint, which cannot keep connections to the host.
     cut: watch::Sender<u64>,
     /// One Hello at a time makes the machine's identity.
-    identity: tokio::sync::Mutex<()>,
+    identity: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl GuestService {
@@ -34,7 +34,7 @@ impl GuestService {
             execs,
             init: None,
             cut: watch::Sender::new(0),
-            identity: tokio::sync::Mutex::new(()),
+            identity: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -116,29 +116,39 @@ impl guest_server::Guest for GuestService {
             .map(|s| s.trim().to_owned())
             .unwrap_or_default();
         let previous = {
-            let _one = self.identity.lock().await;
-            let root = std::path::Path::new("/");
-            let previous = crate::identity::previous(root);
+            // In a task of its own, which holds the lock: a Hello whose caller gives up (towa-node
+            // waits a few seconds, and new SSH host keys can take longer) does not cut it short,
+            // and the next Hello waits for it, then finds it done.
+            let lock = self.identity.clone();
             // Only as the machine's init: an agent run by hand (tests) has no disk of its own.
-            if self.init.is_some() {
-                let m = machine.clone();
-                let made = tokio::task::spawn_blocking(move || {
-                    crate::identity::ensure(std::path::Path::new("/"), &m)
+            let init = self.init.is_some();
+            let m = machine.clone();
+            let (previous, made) = tokio::spawn(async move {
+                let _one = lock.lock_owned().await;
+                tokio::task::spawn_blocking(move || {
+                    let root = std::path::Path::new("/");
+                    let previous = crate::identity::previous(root);
+                    let made = if init {
+                        crate::identity::ensure(root, &m)
+                    } else {
+                        Ok(None)
+                    };
+                    (previous, made)
                 })
                 .await
-                .map_err(|e| Status::internal(e.to_string()))?;
-                match made {
-                    Ok(Some(done)) => {
-                        crate::say!(
-                            "towa-guest-agent: first boot of {machine} on this disk (it was {previous:?}): {done:?}"
-                        )
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        return Err(Status::internal(format!(
-                            "making the machine's identity: {e}"
-                        )));
-                    }
+            })
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .map_err(|e| Status::internal(e.to_string()))?;
+            match made {
+                Ok(Some(done)) => crate::say!(
+                    "towa-guest-agent: first boot of {machine} on this disk (it was {previous:?}): {done:?}"
+                ),
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(Status::internal(format!(
+                        "making the machine's identity: {e}"
+                    )));
                 }
             }
             previous
