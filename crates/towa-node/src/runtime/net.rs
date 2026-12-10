@@ -108,11 +108,18 @@ async fn uplink(ns: &str, prefix: &str, addr: Address) -> Result<()> {
     .await?;
     let src = addr.source().to_string();
     let rules = format!(
-        "table ip towa {{ chain post {{ type nat hook postrouting priority srcnat; policy accept; \
-         ip saddr {GUEST_NET} oifname \"{UPLINK}\" snat to {src}; }} }}"
+        // Replaced whole: a netns kept across a stop and start has the table already.
+        "table ip towa\n\
+         delete table ip towa\n\
+         table ip towa {{\n\
+         \x20 chain post {{ type nat hook postrouting priority srcnat; policy accept;\n\
+         \x20   ip saddr {GUEST_NET} oifname \"{UPLINK}\" snat to {src}\n\
+         \x20 }}\n\
+         }}\n"
     );
-    run("ip", &["netns", "exec", ns, "nft", &rules]).await?;
-    Ok(())
+    nft_load(Some(ns), rules.as_bytes())
+        .await
+        .map_err(unhealthy)
 }
 
 /// A Firecracker machine's network: the uplink, and a tap owned by the jailed user.
@@ -238,7 +245,6 @@ pub async fn load_host_rules(
     kanata_ports: &[u16],
     table: &str,
 ) -> std::result::Result<Vec<String>, String> {
-    use tokio::io::AsyncWriteExt;
     let out = tokio::process::Command::new(kanata)
         .args(["nft-rules", "-s"])
         .arg(settings)
@@ -253,32 +259,47 @@ pub async fn load_host_rules(
         ));
     }
     let ours = towa_rules(table, prefix, kanata_ports);
-    for rules in [out.stdout, ours.into_bytes()] {
-        let mut nft = tokio::process::Command::new("nft")
-            .args(["-f", "-"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("nft: {e}"))?;
-        let mut stdin = nft.stdin.take().expect("piped");
-        stdin
-            .write_all(&rules)
-            .await
-            .map_err(|e| format!("nft: {e}"))?;
-        drop(stdin);
-        let done = nft
-            .wait_with_output()
-            .await
-            .map_err(|e| format!("nft: {e}"))?;
-        if !done.status.success() {
-            return Err(format!(
-                "nft: {}",
-                String::from_utf8_lossy(&done.stderr).trim()
-            ));
-        }
-    }
+    nft_load(None, &out.stdout).await?;
+    nft_load(None, ours.as_bytes()).await?;
     Ok(vec!["inet kanata".into(), format!("inet {table}")])
+}
+
+/// Loads a ruleset with `nft -f -` (in a netns when given). On the command line nft takes
+/// commands (`add table ...`), not a ruleset in the file syntax.
+async fn nft_load(ns: Option<&str>, rules: &[u8]) -> std::result::Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = match ns {
+        Some(ns) => {
+            let mut c = tokio::process::Command::new("ip");
+            c.args(["netns", "exec", ns, "nft"]);
+            c
+        }
+        None => tokio::process::Command::new("nft"),
+    };
+    let mut nft = cmd
+        .args(["-f", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("nft: {e}"))?;
+    let mut stdin = nft.stdin.take().expect("piped");
+    stdin
+        .write_all(rules)
+        .await
+        .map_err(|e| format!("nft: {e}"))?;
+    drop(stdin);
+    let done = nft
+        .wait_with_output()
+        .await
+        .map_err(|e| format!("nft: {e}"))?;
+    if !done.status.success() {
+        return Err(format!(
+            "nft: {}",
+            String::from_utf8_lossy(&done.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 /// Whether a table is loaded.

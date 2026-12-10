@@ -1978,7 +1978,9 @@ fn egress_config(
             "rulesets": {"web": {
                 "slots": {"token": {"placeholder": "tok_{id}", "hints": {"env": ["TOKEN"]}}},
                 "allow": [{"hosts": ["echo.test"], "allow_private": true}],
-                "inject": [{"slot": "token", "hosts": ["echo.test"], "header": "authorization"}],
+                // Plain HTTP to the echo upstream: inject rules default to 443 over TLS.
+                "inject": [{"slot": "token", "hosts": ["echo.test"], "ports": [80],
+                            "plaintext": true, "header": "authorization"}],
             }},
             "profiles": {"web": {"rulesets": ["web"]}},
         })
