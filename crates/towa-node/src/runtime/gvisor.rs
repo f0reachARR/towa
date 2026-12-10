@@ -742,7 +742,7 @@ impl Runtime for Gvisor {
     }
 
     async fn create(&self, spec: &MachineSpec) -> Result<()> {
-        disk::create_machine_disk(&self.pool, spec).await
+        disk::create_machine_disk(&self.pool, spec, disk::Grow::OnHost).await
     }
 
     async fn start(&self, spec: &MachineSpec, net: Option<&super::Net>) -> Result<()> {

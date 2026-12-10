@@ -185,6 +185,32 @@ impl ImageBackend for ThinImages {
         })
     }
 
+    async fn commit(&self, image_id: &str, machine_id: &str) -> Result<Imported> {
+        let owner = thin::image_owner(image_id);
+        let made = |sectors: u64| Imported {
+            digest: format!("commit:{machine_id}"),
+            size_bytes: sectors * 512,
+            user: String::new(),
+        };
+        // Done before towa-node went down: the machine may not have stayed as it was since
+        // (it could not start while committing, but this is not taken again on faith).
+        if let Some((_, sectors)) = self.pool.volume(&owner)? {
+            return Ok(made(sectors));
+        }
+        let Some((disk, sectors)) = self.pool.volume(&thin::machine_owner(machine_id))? else {
+            return Err(Failure::permanent(
+                ErrorKind::MachineNotStopped,
+                "the machine has no disk on the node",
+            ));
+        };
+        self.pool.check_health().await?;
+        // A snapshot is taken only of an inactive origin (PoC item 5).
+        self.pool.deactivate(disk).await?;
+        let thin_id = self.pool.make(&owner, Some(disk)).await?;
+        self.pool.complete(&owner, thin_id, sectors)?;
+        Ok(made(sectors))
+    }
+
     async fn delete(&self, image: &Image) -> Result<()> {
         self.pool.remove(&thin::image_owner(&image.id)).await
     }

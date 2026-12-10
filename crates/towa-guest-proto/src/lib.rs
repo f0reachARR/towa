@@ -18,6 +18,9 @@ pub mod capability {
     /// NotifyRestored sets the clock, and in a gVisor sandbox the agent lets go of its host
     /// socket around a checkpoint (`--save-restore`) (stage 1f).
     pub const RESTORE: &str = "restore";
+    /// Hello with a machine id the disk has not run as makes the machine's own identity anew
+    /// (machine-id, SSH host keys, ...) before anything else runs (stage 1g, ADR 4).
+    pub const IDENTITY: &str = "identity";
 }
 
 /// What runsc tells `towa-guest-agent --save-restore` in a gVisor sandbox, and what that tells

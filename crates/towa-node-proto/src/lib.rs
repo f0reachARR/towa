@@ -37,6 +37,8 @@ pub mod condition {
         EgressPending,
         /// The machine's image is not ready on the node yet.
         ImagePending,
+        /// An image is being committed from the machine's disk: it neither starts nor goes.
+        Committing,
     }
 
     impl Reason {
@@ -47,6 +49,7 @@ pub mod condition {
                 Reason::Retrying => "Retrying",
                 Reason::EgressPending => "EgressPending",
                 Reason::ImagePending => "ImagePending",
+                Reason::Committing => "Committing",
             }
         }
     }
@@ -67,6 +70,12 @@ pub mod capability {
     pub const CLASS_EGRESS_MANAGED: &str = "egress.managed";
     /// A runtime class: machines can be suspended.
     pub const CLASS_SUSPEND: &str = "suspend";
+    /// A runtime class whose guests write their disks' blocks themselves (Firecracker): images
+    /// committed from its machines are `guest_written`, and only classes with this capability
+    /// use such images. A class without it has the host's kernel mount disks (gVisor).
+    pub const CLASS_GUEST_BLOCKS: &str = "disk.guest_blocks";
+    /// The node: images can be committed from stopped machines (stage 1g).
+    pub const IMAGE_COMMIT: &str = "image.commit";
 }
 
 pub mod v1 {
@@ -89,7 +98,8 @@ pub mod v1 {
                 | ErrorKind::MachineNotRunning
                 | ErrorKind::SpawnFailed
                 | ErrorKind::NotDeleted
-                | ErrorKind::RestoreIncompatible => Code::FailedPrecondition,
+                | ErrorKind::RestoreIncompatible
+                | ErrorKind::MachineNotStopped => Code::FailedPrecondition,
                 ErrorKind::InvalidSpec | ErrorKind::InvalidArgument => Code::InvalidArgument,
                 ErrorKind::Unauthenticated => Code::Unauthenticated,
                 ErrorKind::NoCapacity => Code::ResourceExhausted,

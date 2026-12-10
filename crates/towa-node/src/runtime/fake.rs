@@ -52,6 +52,8 @@ pub struct FakeRuntime {
     fail_suspend: Mutex<Vec<Failure>>,
     /// The class does not report `suspend`.
     no_suspend: std::sync::atomic::AtomicBool,
+    /// The class reports `disk.guest_blocks`, as Firecracker does.
+    guest_blocks: std::sync::atomic::AtomicBool,
     /// The next restore fails once the machine ran: its image is gone.
     lose_restore: std::sync::atomic::AtomicBool,
 }
@@ -108,6 +110,12 @@ impl FakeRuntime {
     /// The next restore fails after the machine ran, which takes its image.
     pub fn lose_next_restore(&self) {
         self.lose_restore
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The class reports `disk.guest_blocks` (its guests write their disks' blocks).
+    pub fn set_guest_blocks(&self) {
+        self.guest_blocks
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -229,11 +237,14 @@ impl Runtime for FakeRuntime {
             capabilities: [
                 crate::node::CAP_EGRESS_MANAGED,
                 towa_node_proto::capability::CLASS_SUSPEND,
+                towa_node_proto::capability::CLASS_GUEST_BLOCKS,
             ]
             .into_iter()
             .filter(|c| {
-                *c != towa_node_proto::capability::CLASS_SUSPEND
-                    || !self.no_suspend.load(std::sync::atomic::Ordering::SeqCst)
+                (*c != towa_node_proto::capability::CLASS_SUSPEND
+                    || !self.no_suspend.load(std::sync::atomic::Ordering::SeqCst))
+                    && (*c != towa_node_proto::capability::CLASS_GUEST_BLOCKS
+                        || self.guest_blocks.load(std::sync::atomic::Ordering::SeqCst))
             })
             .map(str::to_owned)
             .collect(),
@@ -514,6 +525,19 @@ impl ImageBackend for FakeImages {
             .insert(image_id.into(), source.reference.clone());
         Ok(Imported {
             digest: format!("fake:{}", source.reference),
+            size_bytes: 100,
+            user: String::new(),
+        })
+    }
+
+    async fn commit(&self, image_id: &str, machine_id: &str) -> Result<Imported> {
+        let _g = self.gate.lock().await;
+        self.images
+            .lock()
+            .unwrap()
+            .insert(image_id.into(), format!("machine:{machine_id}"));
+        Ok(Imported {
+            digest: format!("commit:{machine_id}"),
             size_bytes: 100,
             user: String::new(),
         })

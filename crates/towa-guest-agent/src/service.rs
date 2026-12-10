@@ -24,6 +24,8 @@ pub struct GuestService {
     /// Bumped to end the open exec streams (the processes go on): by Shutdown, before the
     /// processes are stopped, and before a checkpoint, which cannot keep connections to the host.
     cut: watch::Sender<u64>,
+    /// One Hello at a time makes the machine's identity.
+    identity: tokio::sync::Mutex<()>,
 }
 
 impl GuestService {
@@ -32,6 +34,7 @@ impl GuestService {
             execs,
             init: None,
             cut: watch::Sender::new(0),
+            identity: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -100,19 +103,50 @@ fn tty_size(t: &Tty) -> exec::TtySize {
 /// What this agent can do, for towa-node to check before asking.
 pub const CAPABILITIES: &[&str] = {
     use towa_guest_proto::capability::*;
-    &[EXEC, EXEC_TTY, FILES, CONFIGURE, EGRESS, RESTORE]
+    &[EXEC, EXEC_TTY, FILES, CONFIGURE, EGRESS, RESTORE, IDENTITY]
 };
 
 #[tonic::async_trait]
 impl guest_server::Guest for GuestService {
-    async fn hello(&self, _req: Request<HelloRequest>) -> Result<Response<HelloResponse>, Status> {
+    /// With a machine id the disk has not run as, the machine's identity is made first
+    /// (`identity`); towa-node says Hello with the id before anything else runs in a machine.
+    async fn hello(&self, req: Request<HelloRequest>) -> Result<Response<HelloResponse>, Status> {
+        let machine = req.into_inner().machine_id;
         let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
             .map(|s| s.trim().to_owned())
             .unwrap_or_default();
+        let previous = {
+            let _one = self.identity.lock().await;
+            let root = std::path::Path::new("/");
+            let previous = crate::identity::previous(root);
+            // Only as the machine's init: an agent run by hand (tests) has no disk of its own.
+            if self.init.is_some() {
+                let m = machine.clone();
+                let made = tokio::task::spawn_blocking(move || {
+                    crate::identity::ensure(std::path::Path::new("/"), &m)
+                })
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+                match made {
+                    Ok(Some(done)) => {
+                        crate::say!(
+                            "towa-guest-agent: first boot of {machine} on this disk (it was {previous:?}): {done:?}"
+                        )
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Err(Status::internal(format!(
+                            "making the machine's identity: {e}"
+                        )));
+                    }
+                }
+            }
+            previous
+        };
         Ok(Response::new(HelloResponse {
             agent_version: env!("CARGO_PKG_VERSION").into(),
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
-            previous_machine_id: String::new(),
+            previous_machine_id: previous,
             boot_id,
         }))
     }

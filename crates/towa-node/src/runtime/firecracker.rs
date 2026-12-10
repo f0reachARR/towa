@@ -713,6 +713,7 @@ impl Runtime for Firecracker {
             capabilities: vec![
                 crate::node::CAP_EGRESS_MANAGED.into(),
                 towa_node_proto::capability::CLASS_SUSPEND.into(),
+                towa_node_proto::capability::CLASS_GUEST_BLOCKS.into(),
             ],
             fingerprint: self.fingerprint.clone(),
         }
@@ -750,7 +751,7 @@ impl Runtime for Firecracker {
     }
 
     async fn create(&self, spec: &MachineSpec) -> Result<()> {
-        disk::create_machine_disk(&self.pool, spec).await
+        disk::create_machine_disk(&self.pool, spec, disk::Grow::InGuest).await
     }
 
     async fn start(&self, spec: &MachineSpec, net: Option<&super::Net>) -> Result<()> {

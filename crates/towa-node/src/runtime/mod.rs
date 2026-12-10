@@ -219,6 +219,11 @@ pub trait ImageBackend: Send + Sync + 'static {
         progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<Imported>;
 
+    /// Makes `image_id` from the disk of the stopped machine `machine_id` (nothing may run on it
+    /// meanwhile). Idempotent: an image already made is not made again. The digest and size
+    /// only; the rest is the caller's.
+    async fn commit(&self, image_id: &str, machine_id: &str) -> Result<Imported>;
+
     /// Removes an image no machine uses any more. Idempotent.
     async fn delete(&self, image: &Image) -> Result<()>;
 }

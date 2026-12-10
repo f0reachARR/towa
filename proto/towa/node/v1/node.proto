@@ -202,6 +202,10 @@ message Image {
   google.protobuf.Timestamp created_at = 5;
   // exec の既定のユーザー（OCI のイメージの設定の User）。空なら root。
   string user = 6;
+  // ゲストがディスクのブロックを直接書いたことがある（capability "disk.guest_blocks" の
+  // runtime class のマシンから commit した、またはその子孫）。この capability を申告しない
+  // runtime class（ホストのカーネルがディスクをマウントする）では使えない（UNSUPPORTED）。
+  bool guest_written = 7;
 }
 
 enum ImageState {
@@ -222,8 +226,18 @@ message OperationSpec {
   oneof kind {
     ImportImage import_image = 1;
     DeleteImage delete_image = 2;
-    // 3: CreateCheckpoint（段階 1f / 3）、4: ForkMachine（段階 3）、5: CommitImage（段階 1g）
+    // 3: CreateCheckpoint（段階 3）、4: ForkMachine（段階 3）
+    CommitImage commit_image = 5;
   }
+}
+
+// stopped のマシンのディスクから Image を作る（段階 1g）。マシンの宣言が generation のまま
+// STOPPED で、phase も STOPPED に寄せ終えていなければ断る（MACHINE_NOT_STOPPED）。
+// 終わるまで、そのマシンは起動も削除もしない（待つ）。
+message CommitImage {
+  string image_id = 1;
+  string machine_id = 2;
+  uint64 generation = 3;
 }
 
 message ImportImage {
@@ -389,4 +403,6 @@ enum ErrorKind {
   ERROR_KIND_UNAUTHENTICATED = 20;   // Data のトークンがない、または違う。
   // suspend のイメージを、この runtime class では戻せない（指紋が違う）。restore_policy が REQUIRE のとき。
   ERROR_KIND_RESTORE_INCOMPATIBLE = 21;
+  // commit するマシンが stopped でない（段階 1g）。
+  ERROR_KIND_MACHINE_NOT_STOPPED = 22;
 }

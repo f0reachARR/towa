@@ -205,6 +205,34 @@ pub fn install_ca(root: &Path, pem: &[u8]) -> Result<usize, String> {
     Ok(n)
 }
 
+/// Takes out what `install_ca` added: the block from every bundle and the anchor.
+pub fn remove_ca(root: &Path) -> Result<(), String> {
+    let anchor = root.join(ANCHOR.trim_start_matches('/'));
+    match std::fs::remove_file(&anchor) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io(ANCHOR, e)),
+    }
+    for b in BUNDLES {
+        let path = root.join(b.trim_start_matches('/'));
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let old = std::fs::read_to_string(&path).map_err(|e| io(b, e))?;
+        let text = without_block(&old);
+        if text == old {
+            continue;
+        }
+        let tmp = path.with_extension("towa-tmp");
+        std::fs::write(&tmp, text).map_err(|e| io(b, e))?;
+        std::fs::rename(&tmp, &path).map_err(|e| io(b, e))?;
+    }
+    Ok(())
+}
+
 // ---- kanata's endpoints for the client ----
 
 /// `GET http://<host><path>` through the network the client has, as kanata sees the client.

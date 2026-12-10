@@ -46,9 +46,21 @@ pub(crate) async fn run_within(cmd: &str, args: &[&str], within: Duration) -> Re
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Makes the machine's disk: a snapshot of its Image, grown to `disk_bytes`
-/// (filesystem included) before the tenant has written anything. Idempotent.
-pub async fn create_machine_disk(pool: &ThinPool, spec: &MachineSpec) -> Result<()> {
+/// How a machine's filesystem comes to fill a disk bigger than its image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grow {
+    /// The host grows it (`e2fsck`, `resize2fs`) before the tenant has written anything: for a
+    /// class whose disks the host's kernel mounts anyway (gVisor), never given an image a guest
+    /// wrote (`Image.guest_written`).
+    OnHost,
+    /// The guest's agent grows it online at boot: the host never reads a filesystem whose
+    /// blocks a guest may have written (Firecracker).
+    InGuest,
+}
+
+/// Makes the machine's disk: a snapshot of its Image, of `disk_bytes`, its filesystem grown
+/// as `grow` says. Idempotent.
+pub async fn create_machine_disk(pool: &ThinPool, spec: &MachineSpec, grow: Grow) -> Result<()> {
     let owner = thin::machine_owner(&spec.id);
     if pool.volume(&owner)?.is_some() {
         return Ok(());
@@ -72,7 +84,7 @@ pub async fn create_machine_disk(pool: &ThinPool, spec: &MachineSpec) -> Result<
         ));
     }
     let thin_id = pool.make(&owner, Some(image)).await?;
-    if sectors > image_sectors {
+    if sectors > image_sectors && grow == Grow::OnHost {
         let dev = pool.activate(thin_id, sectors).await?;
         let dev_s = dev.to_string_lossy().into_owned();
         let fsck = Command::new("e2fsck")

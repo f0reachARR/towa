@@ -127,8 +127,10 @@ struct State {
     store: Store,
     log: EventLog,
     statuses: HashMap<String, MachineStatus>,
-    /// Images being imported by an unfinished operation.
+    /// Images being imported or committed by an unfinished operation.
     importing: HashSet<String>,
+    /// Images being committed by an unfinished operation, and the machine each is from.
+    committing: HashMap<String, String>,
     /// Room taken by a create or start in progress.
     reserved: HashMap<String, Reservation>,
 }
@@ -208,6 +210,16 @@ impl Node {
             .iter()
             .filter_map(|op| match op.spec.as_ref()?.kind.as_ref()? {
                 operation_spec::Kind::ImportImage(i) => Some(i.image_id.clone()),
+                operation_spec::Kind::CommitImage(c) => Some(c.image_id.clone()),
+                _ => None,
+            })
+            .collect();
+        let committing = unfinished
+            .iter()
+            .filter_map(|op| match op.spec.as_ref()?.kind.as_ref()? {
+                operation_spec::Kind::CommitImage(c) => {
+                    Some((c.image_id.clone(), c.machine_id.clone()))
+                }
                 _ => None,
             })
             .collect();
@@ -227,6 +239,7 @@ impl Node {
                     log,
                     statuses,
                     importing,
+                    committing,
                     reserved: HashMap::new(),
                 }),
                 wakers: Mutex::new(HashMap::new()),
@@ -290,6 +303,7 @@ impl Node {
             node_version: env!("CARGO_PKG_VERSION").into(),
             capabilities: [
                 capability::IMAGE_IMPORT_OCI,
+                capability::IMAGE_COMMIT,
                 capability::DATA_EXEC_TTY,
                 capability::DATA_FILES,
             ]
@@ -429,6 +443,7 @@ impl Node {
                     deleted = true;
                 } else {
                     check_image(&st, &spec)?;
+                    self.check_image_class(&st, &spec)?;
                 }
             }
             Some(r) => {
@@ -870,6 +885,10 @@ impl Node {
                     ));
                 }
             };
+            // The disk is being committed: nothing touches it until that is done.
+            if self.state().committing.values().any(|m| m == id) {
+                return Ok(Step::Waiting(condition::Reason::Committing));
+            }
             if !matches!(action, Action::Create) {
                 self.inner.egress_checked.lock().unwrap().remove(id);
                 self.inner.clock_checked.lock().unwrap().remove(id);
@@ -1340,6 +1359,12 @@ impl Node {
         })?;
         match image {
             Some(img) if img.state() == ImageState::Ready => {
+                // A machine that waited for its image (being committed) learns only now.
+                self.check_image_class(&st, spec)
+                    .map_err(|detail| Failure {
+                        detail,
+                        permanent: true,
+                    })?;
                 let disk = spec.resources.map(|r| r.disk_bytes).unwrap_or(0);
                 if disk < img.size_bytes {
                     return Err(Failure::permanent(
@@ -1471,6 +1496,7 @@ impl Node {
             ..Default::default()
         };
         let mut deleting = None;
+        let mut committing = None;
         match kind {
             operation_spec::Kind::ImportImage(imp) => {
                 if imp.image_id.is_empty() {
@@ -1494,6 +1520,44 @@ impl Node {
                         "the node already has this image id",
                     ));
                 }
+            }
+            operation_spec::Kind::CommitImage(c) => {
+                if c.image_id.is_empty() || c.machine_id.is_empty() {
+                    return Err(err(
+                        ErrorKind::InvalidSpec,
+                        "the image id and the machine id are needed",
+                    ));
+                }
+                if st.store.image(&c.image_id).map_err(internal)?.is_some()
+                    || st.importing.contains(&c.image_id)
+                {
+                    return Err(err(
+                        ErrorKind::AlreadyExists,
+                        "the node already has this image id",
+                    ));
+                }
+                let record = st
+                    .store
+                    .machine(&c.machine_id)
+                    .map_err(internal)?
+                    .filter(|r| !r.deleted)
+                    .ok_or_else(|| {
+                        err(ErrorKind::MachineNotFound, "the node has no such machine")
+                    })?;
+                let status = st.statuses.get(&c.machine_id);
+                let stopped = record.generation() == c.generation
+                    && record.spec.desired() == DesiredState::Stopped
+                    && status.is_some_and(|s| {
+                        s.phase() == Phase::Stopped && s.observed_generation == c.generation
+                    });
+                if !stopped {
+                    return Err(err(
+                        ErrorKind::MachineNotStopped,
+                        "the machine is not stopped at this generation",
+                    )
+                    .with("accepted_generation", record.generation().to_string()));
+                }
+                committing = Some((c.image_id.clone(), c.machine_id.clone()));
             }
             operation_spec::Kind::DeleteImage(del) => {
                 let Some(mut img) = st.store.image(&del.image_id).map_err(internal)? else {
@@ -1522,6 +1586,10 @@ impl Node {
         }
         if let operation_spec::Kind::ImportImage(imp) = kind {
             st.importing.insert(imp.image_id.clone());
+        }
+        if let Some((image, machine)) = committing {
+            st.importing.insert(image.clone());
+            st.committing.insert(image, machine);
         }
         Self::emit(&mut st, r_op, event::Object::Operation(op.clone()));
         drop(st);
@@ -1608,6 +1676,7 @@ impl Node {
                             state: ImageState::Ready as i32,
                             created_at: op.finished_at,
                             user: imported.user,
+                            guest_written: false,
                         };
                         op.state = OperationState::Succeeded as i32;
                         op.result = Some(operation::Result::Image(img.clone()));
@@ -1621,6 +1690,55 @@ impl Node {
                 };
                 self.save_operation(&op, change);
                 self.state().importing.remove(&imp.image_id);
+                self.wake_all();
+            }
+            operation_spec::Kind::CommitImage(c) => {
+                let (parent, class) = {
+                    let st = self.state();
+                    let record = st.store.machine(&c.machine_id).ok().flatten();
+                    let parent = record
+                        .as_ref()
+                        .and_then(|r| st.store.image(&r.spec.image_id).ok().flatten());
+                    (parent, record.map(|r| r.spec.runtime_class))
+                };
+                let guest_blocks = class
+                    .and_then(|c| self.inner.runtimes.get(&c).map(|rt| rt.class()))
+                    .is_some_and(|c| {
+                        c.capabilities
+                            .iter()
+                            .any(|x| x == towa_node_proto::capability::CLASS_GUEST_BLOCKS)
+                    });
+                let result = self.inner.images.commit(&c.image_id, &c.machine_id).await;
+                op.finished_at = Some(now());
+                let change = match result {
+                    Ok(made) => {
+                        let img = Image {
+                            id: c.image_id.clone(),
+                            digest: made.digest,
+                            size_bytes: made.size_bytes,
+                            state: ImageState::Ready as i32,
+                            created_at: op.finished_at,
+                            // What the machine ran as by default, it still does.
+                            user: parent.as_ref().map(|p| p.user.clone()).unwrap_or_default(),
+                            guest_written: guest_blocks
+                                || parent.as_ref().is_some_and(|p| p.guest_written),
+                        };
+                        op.state = OperationState::Succeeded as i32;
+                        op.result = Some(operation::Result::Image(img.clone()));
+                        Some(ImageChange::Put(img))
+                    }
+                    Err(f) => {
+                        op.state = OperationState::Failed as i32;
+                        op.error = Some(f.detail);
+                        None
+                    }
+                };
+                self.save_operation(&op, change);
+                {
+                    let mut st = self.state();
+                    st.importing.remove(&c.image_id);
+                    st.committing.remove(&c.image_id);
+                }
                 self.wake_all();
             }
             operation_spec::Kind::DeleteImage(del) => {
@@ -1682,6 +1800,35 @@ enum Action {
     Suspend,
     Restore,
     Discard,
+}
+
+impl Node {
+    /// A runtime class whose disks the host's kernel mounts takes no image a guest wrote.
+    fn check_image_class(&self, st: &State, spec: &MachineSpec) -> Result<(), ErrorDetail> {
+        let guest_written = st
+            .store
+            .image(&spec.image_id)
+            .map_err(internal)?
+            .is_some_and(|i| i.guest_written);
+        let takes = self
+            .inner
+            .runtimes
+            .get(&spec.runtime_class)
+            .is_some_and(|rt| {
+                rt.class()
+                    .capabilities
+                    .iter()
+                    .any(|c| c == towa_node_proto::capability::CLASS_GUEST_BLOCKS)
+            });
+        if guest_written && !takes {
+            return Err(err(
+                ErrorKind::Unsupported,
+                "the image was committed from a machine that wrote its disk's blocks itself; this runtime class mounts disks on the host and does not take it",
+            )
+            .with("image_id", spec.image_id.clone()));
+        }
+        Ok(())
+    }
 }
 
 fn check_image(st: &State, spec: &MachineSpec) -> Result<(), ErrorDetail> {

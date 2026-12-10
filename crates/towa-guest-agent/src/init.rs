@@ -80,6 +80,15 @@ pub fn boot() -> io::Result<()> {
         std::thread::sleep(Duration::from_millis(10));
     }
     mount("/dev/vda", "/newroot", "ext4", 0, "")?;
+    // The disk may be bigger than its filesystem (made from a smaller image): grown here, by
+    // the guest's kernel, so that the host never reads a filesystem a guest wrote.
+    match grow_root("/dev/vda", "/newroot") {
+        Ok(Some((from, to))) => {
+            crate::say!("towa-guest-agent: grew the root filesystem from {from} to {to} blocks")
+        }
+        Ok(None) => {}
+        Err(e) => crate::say!("towa-guest-agent: growing the root filesystem: {e}"),
+    }
     for d in ["dev", "proc", "sys"] {
         mount(
             &format!("/{d}"),
@@ -127,6 +136,53 @@ pub fn boot() -> io::Result<()> {
 /// Forks the agent and reaps every process that ends up with PID 1, for
 /// ever. The agent is started again if it dies; its execs are then gone.
 /// Returns only in the child, which runs the agent.
+/// The filesystem's size in blocks and its block size, from the ext4 superblock of `dev`.
+fn ext4_blocks(dev: &str) -> io::Result<(u64, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(dev)?;
+    let mut sb = [0u8; 1024];
+    f.seek(SeekFrom::Start(1024))?;
+    f.read_exact(&mut sb)?;
+    let u32_at = |o: usize| u32::from_le_bytes(sb[o..o + 4].try_into().unwrap()) as u64;
+    if u16::from_le_bytes([sb[0x38], sb[0x39]]) != 0xEF53 {
+        return Err(io::Error::other("not an ext4 filesystem"));
+    }
+    let block = 1024u64 << u32_at(0x18);
+    let mut blocks = u32_at(0x04);
+    // INCOMPAT_64BIT: the high half counts.
+    if u32_at(0x60) & 0x80 != 0 {
+        blocks |= u32_at(0x150) << 32;
+    }
+    Ok((blocks, block))
+}
+
+/// Grows the ext4 filesystem mounted at `mnt` from `dev` to the device's size, online
+/// (`EXT4_IOC_RESIZE_FS`). Returns (from, to) in blocks if it grew.
+fn grow_root(dev: &str, mnt: &str) -> io::Result<Option<(u64, u64)>> {
+    use std::os::fd::AsRawFd;
+    const BLKGETSIZE64: libc::c_ulong = 0x8008_1272;
+    const EXT4_IOC_RESIZE_FS: libc::c_ulong = 0x4008_6610;
+    let (blocks, block) = ext4_blocks(dev)?;
+    let d = std::fs::File::open(dev)?;
+    let mut bytes: u64 = 0;
+    // SAFETY: BLKGETSIZE64 writes a u64.
+    check(
+        unsafe { libc::ioctl(d.as_raw_fd(), BLKGETSIZE64, &mut bytes) },
+        "BLKGETSIZE64",
+    )?;
+    let want = bytes / block;
+    if want <= blocks {
+        return Ok(None);
+    }
+    let root = std::fs::File::open(mnt)?;
+    // SAFETY: EXT4_IOC_RESIZE_FS reads a u64.
+    check(
+        unsafe { libc::ioctl(root.as_raw_fd(), EXT4_IOC_RESIZE_FS, &want) },
+        "EXT4_IOC_RESIZE_FS",
+    )?;
+    Ok(Some((blocks, want)))
+}
+
 pub fn supervise() {
     let mut backoff = Duration::from_millis(100);
     loop {
