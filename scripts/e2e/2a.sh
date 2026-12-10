@@ -228,6 +228,8 @@ for m in $f $g; do
   in_machine $m 'cat /proc/1/environ /proc/self/environ | tr "\0" "\n"' | grep -q "$SECRET" \
     && fail "$m: the value is in the guest"
 done
+grep -qa "$SECRET" $D/api.log $D/broker.log $D/node.log $D/kanata.log $D/kanata/requests.jsonl \
+  && fail "the value is in a log"
 log "$h: not bound, nothing put in"
 seen=$(in_machine $h 'curl -sS -m 10 -H "authorization: Bearer tok_guess" http://echo.test/ 2>&1')
 echo "$seen" | grep -q "$SECRET" && fail "h: the value went out: $seen"

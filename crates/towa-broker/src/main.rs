@@ -32,6 +32,10 @@ struct Tls {
     client_ca: PathBuf,
 }
 
+/// The two kinds of `listen`.
+const UNIX: &str = "unix:";
+const TCP: &str = "tcp:";
+
 fn default_ttl() -> u64 {
     60
 }
@@ -39,6 +43,32 @@ fn default_ttl() -> u64 {
 fn fail(what: impl std::fmt::Display) -> ! {
     eprintln!("towa-broker: {what}");
     std::process::exit(1);
+}
+
+/// A private key's file: readable by its owner only, like the credential keys.
+fn read_private(p: &PathBuf) -> Vec<u8> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(p).unwrap_or_else(|e| fail(format!("{}: {e}", p.display())));
+    if meta.permissions().mode() & 0o077 != 0 {
+        fail(format!("{}: readable by others (chmod 600)", p.display()));
+    }
+    read(p)
+}
+
+/// A socket only this uid can reach, made so from the start (not chmodded after a window in
+/// which others could connect). A socket a live towa-broker answers on is not taken over.
+fn bind_private(socket: &str) -> tokio::net::UnixListener {
+    if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+        fail(format!("{socket}: another towa-broker listens there"));
+    }
+    let _ = std::fs::remove_file(socket);
+    // SAFETY: umask changes only this process's mask, and it is set back at once.
+    let old = unsafe { libc::umask(0o177) };
+    let bound = std::os::unix::net::UnixListener::bind(socket);
+    unsafe { libc::umask(old) };
+    let l = bound.unwrap_or_else(|e| fail(format!("{socket}: {e}")));
+    l.set_nonblocking(true).unwrap_or_else(|e| fail(e));
+    tokio::net::UnixListener::from_std(l).unwrap_or_else(|e| fail(e))
 }
 
 fn read(p: &PathBuf) -> Vec<u8> {
@@ -64,25 +94,20 @@ async fn main() {
         .unwrap_or_else(|e| fail(e));
     let service = Service::new(db, broker, Duration::from_secs(cfg.ttl_secs)).server();
     let mut server = tonic::transport::Server::builder();
-    let served = if let Some(socket) = cfg.listen.strip_prefix("unix:") {
+    let mut socket_file = None;
+    let served = if let Some(socket) = cfg.listen.strip_prefix(UNIX) {
         if cfg.tls.is_some() {
             fail("[tls] is for tcp: listeners");
         }
-        let _ = std::fs::remove_file(socket);
-        let listener = tokio::net::UnixListener::bind(socket)
-            .unwrap_or_else(|e| fail(format!("{socket}: {e}")));
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
-                .unwrap_or_else(|e| fail(format!("{socket}: {e}")));
-        }
+        let listener = bind_private(socket);
+        socket_file = Some(socket.to_owned());
         tracing::info!(listen = %cfg.listen, "towa-broker started");
         tokio::spawn(
             server
                 .add_service(service)
                 .serve_with_incoming(UnixListenerStream::new(listener)),
         )
-    } else if let Some(addr) = cfg.listen.strip_prefix("tcp:") {
+    } else if let Some(addr) = cfg.listen.strip_prefix(TCP) {
         let Some(tls) = &cfg.tls else {
             fail("a tcp: listener takes [tls] with client_ca: an answer is a value");
         };
@@ -90,7 +115,7 @@ async fn main() {
         server = server
             .tls_config(
                 ServerTlsConfig::new()
-                    .identity(Identity::from_pem(read(&tls.cert), read(&tls.key)))
+                    .identity(Identity::from_pem(read(&tls.cert), read_private(&tls.key)))
                     .client_ca_root(Certificate::from_pem(read(&tls.client_ca))),
             )
             .unwrap_or_else(|e| fail(e));
@@ -104,7 +129,7 @@ async fn main() {
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         )
     } else {
-        fail("listen is unix:PATH or tcp:HOST:PORT");
+        fail(format!("listen is {UNIX}PATH or {TCP}HOST:PORT"));
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .unwrap_or_else(|e| fail(e));
@@ -116,5 +141,8 @@ async fn main() {
         },
         _ = term.recv() => tracing::info!("stopping"),
         _ = tokio::signal::ctrl_c() => tracing::info!("stopping"),
+    }
+    if let Some(s) = socket_file {
+        let _ = std::fs::remove_file(s);
     }
 }

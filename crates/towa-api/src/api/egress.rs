@@ -392,6 +392,9 @@ fn held_value(body: &Value, slot: &Value) -> ApiResult<BTreeMap<String, String>>
             ));
         }
     };
+    if out.values().any(String::is_empty) {
+        return Err(ApiError::invalid("value", "a value is not empty"));
+    }
     if out.values().map(String::len).sum::<usize>() > crate::broker::MAX_VALUE_BYTES {
         return Err(ApiError::invalid(
             "value",
@@ -430,17 +433,17 @@ async fn create_held_credential(
     }
     let owner = match opt_field(&body, "owner")? {
         None => caller.authority.clone(),
+        Some(o) if o == caller.authority => caller.authority.clone(),
         Some(o) => {
+            // Only an operator registers a value as someone else's; asked before the lookup,
+            // so that no one learns which names exist.
+            caller.require_operator()?;
             let id: String = sqlx::query("SELECT id FROM principals WHERE id = $1 OR name = $1")
                 .bind(o)
                 .fetch_optional(&s.db.pool)
                 .await?
                 .ok_or_else(|| ApiError::invalid("owner", "no such principal"))?
                 .get(0);
-            if id != caller.authority {
-                // Only an operator registers a value as someone else's.
-                caller.require_operator()?;
-            }
             id
         }
     };
@@ -469,9 +472,7 @@ async fn create_held_credential(
     let mut keyed = body.clone();
     for f in ["value", "fields"] {
         if let Some(v) = keyed.get_mut(f) {
-            *v = json!(hex::encode(sha2::Digest::finalize(
-                <sha2::Sha256 as sha2::Digest>::new_with_prefix(v.to_string())
-            )));
+            *v = json!(broker.vault.fingerprint(v.to_string().as_bytes()));
         }
     }
     let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &keyed).await? {
@@ -482,13 +483,18 @@ async fn create_held_credential(
     let result: ApiResult<Reply> = async move {
         bump(tx).await?;
         let w = World::load(tx).await?;
-        if !w.of(ResourceKind::SecretSources).contains_key(&broker.source) {
+        let grpc = w
+            .of(ResourceKind::SecretSources)
+            .get(&broker.source)
+            .is_some_and(|b| b["type"] == crate::broker::SOURCE_TYPE);
+        if !grpc {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
                 Kind::Unsupported,
                 format!(
-                    "towa-broker's egress secret source {} is not registered",
-                    broker.source
+                    "towa-broker's egress secret source {} is not registered as a {} source",
+                    broker.source,
+                    crate::broker::SOURCE_TYPE
                 ),
             ));
         }

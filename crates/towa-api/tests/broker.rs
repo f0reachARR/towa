@@ -6,7 +6,7 @@ mod common;
 use common::stack::*;
 use reqwest::Method;
 use serde_json::{Value, json};
-use towa_api::broker::{Refusal, Resolved, resolve};
+use towa_api::broker::{Refusal, Resolved, VALUE_FIELD, resolve};
 
 async fn put(api: &TestApi, path: &str, body: Value) -> (u16, Value) {
     api.call(&api.token, Method::PUT, path, None, Some(body))
@@ -18,7 +18,7 @@ async fn value_for(api: &TestApi, cred: &str, machine: &str) -> Result<String, R
         .await
         .unwrap()
     {
-        Resolved::Value(f) => Ok(String::from_utf8(f["value"].clone()).unwrap()),
+        Resolved::Value(f) => Ok(String::from_utf8(f[VALUE_FIELD].clone()).unwrap()),
         Resolved::Refused(r) => Err(r),
     }
 }
@@ -163,6 +163,12 @@ async fn owners_register_their_values_and_only_bound_machines_get_them() {
                 400,
             ),
             (
+                "c11",
+                json!({"slot": "web.token", "value": "x", "owner": "nobody-at-all"}),
+                403,
+            ),
+            ("c12", json!({"slot": "web.token", "value": ""}), 400),
+            (
                 "c6",
                 json!({"slot": "web.token", "value": "x", "owner": "admin"}),
                 403,
@@ -189,6 +195,7 @@ async fn owners_register_their_values_and_only_bound_machines_get_them() {
         )
         .await;
         assert_eq!(st, 201, "{name}: {v}");
+        let session_id = v["id"].as_str().unwrap().to_owned();
         // An operator does not point a ref of towa-broker's source anywhere.
         let (st, v) = api
             .call(
@@ -281,17 +288,8 @@ async fn owners_register_their_values_and_only_bound_machines_get_them() {
             )
             .await;
         assert_eq!(st, 200, "{name}");
-        // The binding went with the membership (ADR 5); bound again, it is hers to use.
-        let (st, v) = api
-            .call(
-                &alice_token,
-                Method::PUT,
-                &format!("/v1/machines/{with}/egress"),
-                None,
-                Some(json!({"profile": "web", "credentials": {"web.token": cred_id}})),
-            )
-            .await;
-        assert_eq!(st, 200, "{name}: {v}");
+        // The binding stayed in the machine's field: back in the project, she uses it again
+        // (docs/design/egress.md, what stage 1e leaves).
         assert_eq!(
             value_for(&api, &cred_id, &with).await,
             Ok("alice-secret".into()),
@@ -316,6 +314,136 @@ async fn owners_register_their_values_and_only_bound_machines_get_them() {
                 .await
                 .unwrap();
         assert_eq!(left, 0, "{name}");
-        assert!(value_for(&api, &cred_id, &with).await.is_err(), "{name}");
+        assert_eq!(
+            value_for(&api, &cred_id, &with).await,
+            Err(Refusal::NotBound),
+            "{name}: the binding went with it"
+        );
+
+        // A slot with fields: only those the inject rules write leave towa-broker.
+        let (st, v) = api
+            .call(
+                &alice_token,
+                Method::POST,
+                &format!("/v1/projects/{}/machines", s.project),
+                Some("m3"),
+                Some(json!({"name": "oauth", "template": "net",
+                            "egress": {"rulesets": ["oauth"], "credentials": {"oauth.session": session_id}}})),
+            )
+            .await;
+        assert_eq!(st, 201, "{name}: {v}");
+        let oauth = v["id"].as_str().unwrap().to_owned();
+        match resolve(&api.db, &test_broker(), &session_id, &oauth)
+            .await
+            .unwrap()
+        {
+            Resolved::Value(f) => assert_eq!(
+                f.keys().collect::<Vec<_>>(),
+                ["access_token"],
+                "{name}: the refresh token left towa-broker"
+            ),
+            Resolved::Refused(r) => panic!("{name}: {r:?}"),
+        }
+        // Opened with another key: unreadable, not given.
+        let other = towa_api::broker::Broker {
+            source: BROKER_SOURCE.into(),
+            vault: towa_api::vault::Vault::from_keys(&[[9; towa_api::vault::KEY_LEN]]).unwrap(),
+        };
+        assert!(
+            matches!(
+                resolve(&api.db, &other, &session_id, &oauth).await.unwrap(),
+                Resolved::Refused(Refusal::Unreadable)
+            ),
+            "{name}"
+        );
+
+        // Shared with the project by an operator for carol: any machine of the project may
+        // use it, until carol is disabled.
+        let (_, carol) = api
+            .call(
+                &api.token,
+                Method::POST,
+                "/v1/principals",
+                None,
+                Some(json!({"name": "carol"})),
+            )
+            .await;
+        let carol_id = carol["principal"]["id"].as_str().unwrap().to_owned();
+        let (st, shared) = api
+            .call(
+                &api.token,
+                Method::POST,
+                "/v1/credentials",
+                Some("shared-1"),
+                Some(
+                    json!({"slot": "web.token", "value": "team-secret", "owner": carol_id,
+                            "project": s.project}),
+                ),
+            )
+            .await;
+        assert_eq!(st, 201, "{name}: {shared}");
+        let shared_id = shared["id"].as_str().unwrap().to_owned();
+        let (st, v) = api
+            .call(
+                &alice_token,
+                Method::PUT,
+                &format!("/v1/machines/{with}/egress"),
+                None,
+                Some(json!({"profile": "web", "credentials": {"web.token": shared_id}})),
+            )
+            .await;
+        assert_eq!(st, 200, "{name}: {v}");
+        assert_eq!(
+            value_for(&api, &shared_id, &with).await,
+            Ok("team-secret".into()),
+            "{name}"
+        );
+        sqlx::query("UPDATE principals SET disabled = 1 WHERE id = $1")
+            .bind(&carol_id)
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            value_for(&api, &shared_id, &with).await,
+            Err(Refusal::NotUsable),
+            "{name}"
+        );
+
+        // A Credential whose value is elsewhere is not towa-broker's to give.
+        put(
+            &api,
+            "/v1/egress/secret-sources/env",
+            json!({"type": "env"}),
+        )
+        .await;
+        let (st, env) = api
+            .call(
+                &api.token,
+                Method::POST,
+                "/v1/credentials",
+                Some("env-1"),
+                Some(json!({"owner": alice_id, "source": "env", "ref": "KANATA_SECRET_X", "slot": "web.token"})),
+            )
+            .await;
+        assert_eq!(st, 201, "{name}: {env}");
+        assert_eq!(
+            value_for(&api, env["id"].as_str().unwrap(), &with).await,
+            Err(Refusal::NotHeldHere),
+            "{name}"
+        );
+
+        // No value in an event or an idempotency record.
+        for (table, cols) in [
+            ("events", "data"),
+            ("idempotency", "request_hash || response"),
+        ] {
+            let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {table} WHERE {cols} LIKE '%alice-secret%' OR {cols} LIKE '%team-secret%'"
+            )))
+            .fetch_one(&api.db.pool)
+            .await
+            .unwrap();
+            assert_eq!(n, 0, "{name}: a value in {table}");
+        }
     }
 }

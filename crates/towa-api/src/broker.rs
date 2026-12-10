@@ -13,6 +13,9 @@ use crate::vault::Vault;
 /// A slot without fields has this one (kanata's `Value.fields`).
 pub const VALUE_FIELD: &str = "value";
 
+/// The kanata secret source type that reaches towa-broker.
+pub const SOURCE_TYPE: &str = "grpc";
+
 /// The longest value one may register, all fields together.
 pub const MAX_VALUE_BYTES: usize = 64 * 1024;
 
@@ -51,6 +54,7 @@ crate::str_enum! {
         NotBound = "not-bound-to-the-machine",
         NotUsable = "not-usable-by-the-machine",
         NoValue = "no-value",
+        NotInjected = "no-inject-rule-uses-the-slot",
         Unreadable = "value-unreadable",
     }
 }
@@ -145,6 +149,12 @@ pub async fn resolve(
     if !w.usable(&c, &m) {
         return Ok(Refused(Refusal::NotUsable));
     }
+    // Only the fields the slot's inject rules write (kanata's broker contract): a refresh
+    // token kept for an exchange does not sit in kanata's cache.
+    let injected = match injected_fields(&mut conn, &c.slot).await? {
+        Some(f) if !f.is_empty() => f,
+        _ => return Ok(Refused(Refusal::NotInjected)),
+    };
     let Some(sealed) = sqlx::query("SELECT sealed FROM credential_values WHERE credential = $1")
         .bind(reference)
         .fetch_optional(&mut *conn)
@@ -161,7 +171,39 @@ pub async fn resolve(
     Ok(Resolved::Value(
         fields
             .into_iter()
+            .filter(|(k, _)| injected.contains(k))
             .map(|(k, v)| (k, v.into_bytes()))
+            .collect(),
+    ))
+}
+
+/// The fields of `<ruleset>.<slot>` that the ruleset's inject rules write (`value` for a
+/// rule without `field`); `None` without such a ruleset.
+async fn injected_fields(
+    conn: &mut sqlx::AnyConnection,
+    slot: &str,
+) -> Result<Option<std::collections::BTreeSet<String>>, sqlx::Error> {
+    let Some((ruleset, name)) = slot.split_once('.') else {
+        return Ok(None);
+    };
+    let Some(body) = sqlx::query("SELECT body FROM egress_resources WHERE kind = $1 AND name = $2")
+        .bind(crate::egress::ResourceKind::Rulesets.as_str())
+        .bind(ruleset)
+        .fetch_optional(&mut *conn)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(&body.get::<String, _>(0)) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        body["inject"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["slot"] == name)
+            .map(|r| r["field"].as_str().unwrap_or(VALUE_FIELD).to_owned())
             .collect(),
     ))
 }

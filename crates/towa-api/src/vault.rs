@@ -6,6 +6,7 @@
 //! data), so that it cannot be moved to another Credential.
 
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use ring::hmac;
 use sha2::{Digest, Sha256};
 
 const VERSION: &str = "v1";
@@ -14,6 +15,8 @@ pub const KEY_LEN: usize = 32;
 pub struct Vault {
     /// (key ID, key); the first seals.
     keys: Vec<(String, LessSafeKey)>,
+    /// Fingerprints of values (`fingerprint`), from the first key.
+    marks: hmac::Key,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45,7 +48,9 @@ fn key_id(key: &[u8]) -> String {
 impl Vault {
     pub fn from_keys(keys: &[[u8; KEY_LEN]]) -> anyhow::Result<Vault> {
         anyhow::ensure!(!keys.is_empty(), "no credential keys");
-        let keys = keys
+        let keys_first = |k: &[[u8; KEY_LEN]]| k[0];
+        let raw = keys;
+        let keys = raw
             .iter()
             .map(|k| {
                 let unbound = UnboundKey::new(&CHACHA20_POLY1305, k)
@@ -53,7 +58,14 @@ impl Vault {
                 Ok((key_id(k), LessSafeKey::new(unbound)))
             })
             .collect::<anyhow::Result<_>>()?;
-        Ok(Vault { keys })
+        // Not the sealing key itself: one derived from it for this use only.
+        let derived = Sha256::new_with_prefix(b"towa fingerprint\0")
+            .chain_update(keys_first(raw))
+            .finalize();
+        Ok(Vault {
+            keys,
+            marks: hmac::Key::new(hmac::HMAC_SHA256, &derived),
+        })
     }
 
     /// Keys from files, each 32 bytes in hex on one line (`towa-api credential-keygen`).
@@ -75,6 +87,12 @@ impl Vault {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         Vault::from_keys(&keys)
+    }
+
+    /// A mark of a value that tells whether two requests sent the same one without letting
+    /// anyone who reads the database but holds no key test guesses of it (idempotency).
+    pub fn fingerprint(&self, data: &[u8]) -> String {
+        hex::encode(hmac::sign(&self.marks, data).as_ref())
     }
 
     pub fn seal(&self, aad: &str, plaintext: &[u8]) -> String {
@@ -165,6 +183,16 @@ mod tests {
         tampered.push(if last == '0' { '1' } else { '0' });
         assert_eq!(v.open("crd_a", &tampered), Err(OpenError::Rejected));
         assert_eq!(v.open("crd_a", "v1.x"), Err(OpenError::Malformed));
+    }
+
+    #[test]
+    fn fingerprints_need_the_key() {
+        let v = Vault::from_keys(&[key(1)]).unwrap();
+        assert_eq!(v.fingerprint(b"x"), v.fingerprint(b"x"));
+        assert_ne!(v.fingerprint(b"x"), v.fingerprint(b"y"));
+        let w = Vault::from_keys(&[key(2)]).unwrap();
+        assert_ne!(v.fingerprint(b"x"), w.fingerprint(b"x"));
+        assert_ne!(v.fingerprint(b"x"), hex::encode(Sha256::digest(b"x")));
     }
 
     #[test]
