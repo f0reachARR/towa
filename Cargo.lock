@@ -2775,6 +2775,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-stream",
+ "toml",
  "tonic",
  "towa-node-proto",
 ]

@@ -9,8 +9,9 @@ mod data;
 
 use std::io::{BufRead, BufReader};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
+use towa_node_proto::data_token::Op;
 
 #[derive(Parser)]
 #[command(name = "towa", about = "The towa API from the command line")]
@@ -47,6 +48,16 @@ enum Cmd {
     Template(TemplateCmd),
     #[command(subcommand)]
     Machine(MachineCmd),
+    /// Egress resources (operators): kanata's JSON or TOML for each, from a file. The API
+    /// keeps them; a file is only what is sent.
+    #[command(subcommand)]
+    Egress(EgressCmd),
+    /// Credentials: references to secrets kanata reads, for one slot.
+    #[command(subcommand)]
+    Credential(CredentialCmd),
+    /// Grants: allow rules for a machine, until they expire or the machine goes.
+    #[command(subcommand)]
+    Grant(GrantCmd),
     /// Runs a command in a machine; stdin, stdout and stderr are relayed.
     /// With --tty, in a terminal of its own.
     Exec {
@@ -96,8 +107,8 @@ enum PrincipalCmd {
     /// A new principal and its first token (operators).
     Create {
         name: String,
-        #[arg(long, default_value = "human")]
-        kind: String,
+        #[arg(long, value_enum, default_value_t = PrincipalKind::Human)]
+        kind: PrincipalKind,
         #[arg(long)]
         operator: bool,
     },
@@ -145,6 +156,11 @@ enum ProjectCmd {
     },
     Members {
         project: String,
+    },
+    /// The egress profile a machine gets when its creation names none (empty: none).
+    DefaultProfile {
+        project: String,
+        profile: String,
     },
 }
 
@@ -207,6 +223,8 @@ enum TemplateCmd {
         memory_mib: i64,
         #[arg(long, default_value_t = 8)]
         disk_gib: i64,
+        #[arg(long, value_enum, default_value_t = Network::None)]
+        network: Network,
     },
     List {
         project: String,
@@ -276,6 +294,8 @@ enum MachineCmd {
         /// Made, not started.
         #[arg(long)]
         stopped: bool,
+        #[command(flatten)]
+        egress: EgressArgs,
     },
     List {
         project: String,
@@ -292,6 +312,188 @@ enum MachineCmd {
     Rm {
         id: String,
     },
+    /// The machine's egress field, its grants, and what the nodes are sent for it.
+    Egress {
+        id: String,
+    },
+    /// Replaces the machine's egress field.
+    SetEgress {
+        id: String,
+        #[command(flatten)]
+        egress: EgressArgs,
+    },
+}
+
+#[derive(clap::Args)]
+struct EgressArgs {
+    /// The egress profile (default: the project's).
+    #[arg(long = "egress-profile")]
+    profile: Option<String>,
+    /// An egress ruleset added after the profile's (again for more).
+    #[arg(long = "egress-ruleset")]
+    rulesets: Vec<String>,
+    /// <ruleset>.<slot>=<credential ID> (again for more).
+    #[arg(long = "credential", value_parser = slot_credential)]
+    credentials: Vec<(String, String)>,
+}
+
+impl EgressArgs {
+    fn json(&self) -> Option<Value> {
+        if self.profile.is_none() && self.rulesets.is_empty() && self.credentials.is_empty() {
+            return None;
+        }
+        let mut v = json!({});
+        if let Some(p) = &self.profile {
+            v["profile"] = json!(p);
+        }
+        if !self.rulesets.is_empty() {
+            v["rulesets"] = json!(self.rulesets);
+        }
+        if !self.credentials.is_empty() {
+            v["credentials"] = Value::Object(
+                self.credentials
+                    .iter()
+                    .map(|(s, c)| (s.clone(), json!(c)))
+                    .collect(),
+            );
+        }
+        Some(v)
+    }
+}
+
+fn slot_credential(s: &str) -> Result<(String, String), String> {
+    s.split_once('=')
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        .ok_or_else(|| "<ruleset>.<slot>=<credential ID>".into())
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PrincipalKind {
+    Human,
+    Service,
+    Agent,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Network {
+    None,
+    Egress,
+}
+
+/// The kinds of egress resources, as in their paths.
+#[derive(Clone, Copy, ValueEnum)]
+enum EgressKind {
+    SecretSources,
+    Rulesets,
+    Profiles,
+}
+
+/// How a ValueEnum is spelled on the command line, which is also the API's spelling.
+fn spelled(v: impl ValueEnum) -> String {
+    v.to_possible_value()
+        .expect("not skipped")
+        .get_name()
+        .to_owned()
+}
+
+#[derive(Subcommand)]
+enum EgressCmd {
+    /// Writes a resource whole from a file (.json or .toml; - for JSON on stdin).
+    Put {
+        #[arg(value_enum)]
+        kind: EgressKind,
+        name: String,
+        file: String,
+        /// Accept that secrets reach more destinations.
+        #[arg(long)]
+        confirm_reach_growth: bool,
+    },
+    List {
+        #[arg(value_enum)]
+        kind: EgressKind,
+    },
+    Show {
+        #[arg(value_enum)]
+        kind: EgressKind,
+        name: String,
+    },
+    Rm {
+        #[arg(value_enum)]
+        kind: EgressKind,
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum CredentialCmd {
+    /// Registers a Credential for its owner (operators).
+    Create {
+        #[arg(long)]
+        owner: String,
+        /// The egress secret source.
+        #[arg(long)]
+        source: String,
+        /// What the source looks up (an environment variable, a path, ...).
+        #[arg(long = "ref")]
+        reference: String,
+        /// <ruleset>.<slot> it is for.
+        #[arg(long)]
+        slot: String,
+        /// Shared with this project; personal without.
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    List,
+    Show {
+        id: String,
+    },
+    /// Machines lose it at the next version their node applies.
+    Revoke {
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum GrantCmd {
+    Create {
+        machine: String,
+        /// A host allowed (again for more).
+        #[arg(long = "host", required = true)]
+        hosts: Vec<String>,
+        /// A port allowed (again for more; kanata's default without).
+        #[arg(long = "port")]
+        ports: Vec<u16>,
+        /// Without it, until the machine is deleted.
+        #[arg(long)]
+        expires_in_secs: Option<i64>,
+    },
+    Rm {
+        id: String,
+    },
+}
+
+/// A resource file: JSON, or TOML (as kanata's own files are) by its extension.
+fn read_resource(file: &str) -> Value {
+    let text = if file == "-" {
+        std::io::read_to_string(std::io::stdin()).unwrap_or_else(|e| fail(e))
+    } else {
+        std::fs::read_to_string(file).unwrap_or_else(|e| fail(format!("{file}: {e}")))
+    };
+    if file.ends_with(".toml") {
+        let v: toml::Value = toml::from_str(&text).unwrap_or_else(|e| fail(format!("{file}: {e}")));
+        serde_json::to_value(v).unwrap_or_else(|e| fail(e))
+    } else {
+        serde_json::from_str(&text).unwrap_or_else(|e| fail(format!("{file}: {e}")))
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default()
 }
 
 struct Client {
@@ -390,7 +592,8 @@ fn fail(e: impl std::fmt::Display) -> ! {
 const MIB: i64 = 1024 * 1024;
 
 impl Client {
-    fn access(&self, machine: &str, ops: &[&str]) -> data::Access {
+    fn access(&self, machine: &str, ops: &[Op]) -> data::Access {
+        let ops: Vec<&str> = ops.iter().map(|o| o.as_str()).collect();
         let v = self.post_unkeyed(
             &format!("/v1/machines/{machine}/connect"),
             json!({"ops": ops}),
@@ -421,7 +624,7 @@ fn main() {
     let out = match cli.cmd {
         Cmd::Whoami => c.get("/v1/whoami"),
         Cmd::Principal(PrincipalCmd::Create { name, kind, operator }) => {
-            c.post_unkeyed("/v1/principals", json!({"name": name, "kind": kind, "operator": operator}))
+            c.post_unkeyed("/v1/principals", json!({"name": name, "kind": spelled(kind), "operator": operator}))
         }
         Cmd::Principal(PrincipalCmd::Show { id }) => c.get(&format!("/v1/principals/{id}")),
         Cmd::Token(TokenCmd::Create { scopes, projects, expires_in_secs, holder, description }) => c.post_unkeyed(
@@ -443,6 +646,10 @@ fn main() {
             c.put(&format!("/v1/projects/{project}/members/{principal}"), Some(json!({"role": role})))
         }
         Cmd::Project(ProjectCmd::Members { project }) => c.get(&format!("/v1/projects/{project}/members")),
+        Cmd::Project(ProjectCmd::DefaultProfile { project, profile }) => c.patch(
+            &format!("/v1/projects/{project}"),
+            json!({"default_profile": if profile.is_empty() { Value::Null } else { json!(profile) }}),
+        ),
         Cmd::Node(NodeCmd::Add { name, endpoint }) => c.post("/v1/nodes", json!({"name": name, "endpoint": endpoint})),
         Cmd::Node(NodeCmd::List) => c.get("/v1/nodes"),
         Cmd::Node(NodeCmd::Show { id }) => c.get(&format!("/v1/nodes/{id}")),
@@ -455,51 +662,82 @@ fn main() {
         Cmd::Image(ImageCmd::List { project }) => c.get(&format!("/v1/projects/{project}/images")),
         Cmd::Image(ImageCmd::Show { id }) => c.get(&format!("/v1/images/{id}")),
         Cmd::Image(ImageCmd::Rm { id }) => c.delete(&format!("/v1/images/{id}"), true),
-        Cmd::Template(TemplateCmd::Create { project, name, image, runtime_class, vcpus, memory_mib, disk_gib }) => c.post(
+        Cmd::Template(TemplateCmd::Create { project, name, image, runtime_class, vcpus, memory_mib, disk_gib, network }) => c.post(
             &format!("/v1/projects/{project}/templates"),
-            json!({"name": name, "image": image, "runtime_class": runtime_class,
+            json!({"name": name, "image": image, "runtime_class": runtime_class, "network": spelled(network),
                    "resources": {"vcpus": vcpus, "memory_bytes": memory_mib * MIB, "disk_bytes": disk_gib * 1024 * MIB}}),
         ),
         Cmd::Template(TemplateCmd::List { project }) => c.get(&format!("/v1/projects/{project}/templates")),
         Cmd::Template(TemplateCmd::Show { id }) => c.get(&format!("/v1/templates/{id}")),
         Cmd::Template(TemplateCmd::Rm { id }) => c.delete(&format!("/v1/templates/{id}"), false),
-        Cmd::Machine(MachineCmd::Create { project, template, name, stopped }) => c.post(
+        Cmd::Machine(MachineCmd::Create { project, template, name, stopped, egress }) => c.post(
             &format!("/v1/projects/{project}/machines"),
-            json!({"template": template, "name": name, "desired_state": if stopped { "stopped" } else { "running" }}),
+            json!({"template": template, "name": name, "desired_state": if stopped { "stopped" } else { "running" },
+                   "egress": egress.json()}),
         ),
         Cmd::Machine(MachineCmd::List { project }) => c.get(&format!("/v1/projects/{project}/machines")),
         Cmd::Machine(MachineCmd::Show { id }) => c.get(&format!("/v1/machines/{id}")),
         Cmd::Machine(MachineCmd::Start { id }) => c.patch(&format!("/v1/machines/{id}"), json!({"desired_state": "running"})),
         Cmd::Machine(MachineCmd::Stop { id }) => c.patch(&format!("/v1/machines/{id}"), json!({"desired_state": "stopped"})),
         Cmd::Machine(MachineCmd::Rm { id }) => c.delete(&format!("/v1/machines/{id}"), false),
+        Cmd::Machine(MachineCmd::Egress { id }) => c.get(&format!("/v1/machines/{id}/egress")),
+        Cmd::Machine(MachineCmd::SetEgress { id, egress }) => {
+            c.put(&format!("/v1/machines/{id}/egress"), Some(egress.json().unwrap_or_else(|| json!({}))))
+        }
+        Cmd::Egress(EgressCmd::Put { kind, name, file, confirm_reach_growth }) => {
+            let q = if confirm_reach_growth { "?confirm_reach_growth=true" } else { "" };
+            c.put(&format!("/v1/egress/{}/{name}{q}", spelled(kind)), Some(read_resource(&file)))
+        }
+        Cmd::Egress(EgressCmd::List { kind }) => c.get(&format!("/v1/egress/{}", spelled(kind))),
+        Cmd::Egress(EgressCmd::Show { kind, name }) => c.get(&format!("/v1/egress/{}/{name}", spelled(kind))),
+        Cmd::Egress(EgressCmd::Rm { kind, name }) => c.delete(&format!("/v1/egress/{}/{name}", spelled(kind)), false),
+        Cmd::Credential(CredentialCmd::Create { owner, source, reference, slot, project, description }) => c.post(
+            "/v1/credentials",
+            json!({"owner": owner, "source": source, "ref": reference, "slot": slot,
+                   "project": project, "description": description}),
+        ),
+        Cmd::Credential(CredentialCmd::List) => c.get("/v1/credentials"),
+        Cmd::Credential(CredentialCmd::Show { id }) => c.get(&format!("/v1/credentials/{id}")),
+        Cmd::Credential(CredentialCmd::Revoke { id }) => c.delete(&format!("/v1/credentials/{id}"), false),
+        Cmd::Grant(GrantCmd::Create { machine, hosts, ports, expires_in_secs }) => {
+            let mut rule = json!({"hosts": hosts});
+            if !ports.is_empty() {
+                rule["ports"] = json!(ports);
+            }
+            c.post(
+                &format!("/v1/machines/{machine}/egress/grants"),
+                json!({"allow": [rule], "expires_ms": expires_in_secs.map(|s| now_ms() + s * 1000)}),
+            )
+        }
+        Cmd::Grant(GrantCmd::Rm { id }) => c.delete(&format!("/v1/grants/{id}"), false),
         Cmd::Exec { machine, tty, argv } => {
-            let a = c.access(&machine, &["exec"]);
+            let a = c.access(&machine, &[Op::Exec]);
             runtime().block_on(data::run(a, data::start(&machine, argv, tty), tty))
         }
         Cmd::Shell { machine, shell } => {
             if !data::stdin_is_terminal() {
                 fail("shell needs a terminal; use exec for a command");
             }
-            let a = c.access(&machine, &["exec"]);
+            let a = c.access(&machine, &[Op::Exec]);
             runtime().block_on(data::run(a, data::start(&machine, vec![shell], true), true))
         }
         Cmd::Attach { machine, exec, offset, stderr_offset, tty } => {
-            let a = c.access(&machine, &["exec"]);
+            let a = c.access(&machine, &[Op::Exec]);
             let first = data::attach(&machine, &exec, offset, stderr_offset, tty);
             runtime().block_on(data::run(a, first, tty))
         }
         Cmd::File(FileCmd::Get { machine, path }) => {
-            let a = c.access(&machine, &["files"]);
+            let a = c.access(&machine, &[Op::Files]);
             runtime().block_on(data::get(a, path));
             return;
         }
         Cmd::File(FileCmd::Put { machine, path, mode, user }) => {
             let mode = u32::from_str_radix(&mode, 8).unwrap_or_else(|_| fail("--mode is octal"));
-            let a = c.access(&machine, &["files"]);
+            let a = c.access(&machine, &[Op::Files]);
             json!({"size": runtime().block_on(data::put(a, path, mode, user))})
         }
         Cmd::File(FileCmd::Stat { machine, path }) => {
-            let a = c.access(&machine, &["files"]);
+            let a = c.access(&machine, &[Op::Files]);
             runtime().block_on(data::stat(a, path))
         }
         Cmd::Lease(LeaseCmd::Create { machine, ttl_secs, note }) => {
