@@ -41,6 +41,7 @@ use towa_node_proto::v1::{ErrorKind, MachineSpec, RuntimeClass};
 
 use super::console;
 use super::disk::{self, internal, is_mounted, run, run_within, store_failure, unmount};
+use super::suspend::{self, Images, Marker};
 use super::thin::{self, ThinPool};
 use super::{Failure, Observed, Result, Runtime};
 use crate::store::Store;
@@ -116,16 +117,30 @@ pub struct Config {
     pub max_machines: u64,
     pub boot_timeout: Duration,
     pub stop_timeout: Duration,
+    /// How long a checkpoint or a restore may take.
+    pub snapshot_timeout: Duration,
 }
 
 pub struct Gvisor {
     cfg: Config,
     pool: Arc<ThinPool>,
     store: Mutex<Store>,
-    /// The installed agent, and its hash.
+    /// The installed agent.
     agent: PathBuf,
-    agent_hash: String,
+    /// Suspended machines' checkpoints, under `base_dir/suspended`.
+    images: Images,
+    fingerprint: String,
 }
+
+/// In a machine's image directory: runsc's checkpoint, and the agent the sandbox ran (a
+/// restored sandbox runs it again, whatever agent new sandboxes get).
+const IMAGE: &str = "image";
+const AGENT_OF: &str = "agent";
+/// Beside the marker while a restore runs: a sandbox that does not come up gives the marker
+/// back.
+const RESTORING: &str = "restoring.json";
+/// runsc runs this in the sandbox before a checkpoint and after a restore (see the agent).
+const SAVE_RESTORE_ARGV: &str = "/run/towa/agent --save-restore";
 
 /// Opens the socket without following a link the sandbox may have put in its
 /// place, and connects to that very inode.
@@ -172,6 +187,12 @@ impl Gvisor {
             std::fs::create_dir_all(cfg.base_dir.join(d)).map_err(|e| io(d, e))?;
         }
         let agent_hash = sha256_file(&cfg.agent).map_err(|e| io("the guest agent", e))?;
+        // A checkpoint restores with the same runsc, host kernel and CPU.
+        let fingerprint = suspend::fingerprint(
+            "gvisor",
+            &[&suspend::file_hash(&cfg.runsc)?, &suspend::host_identity()],
+        );
+        let images = Images::new(cfg.base_dir.join("suspended"))?;
         let dir = cfg.base_dir.join("agents").join(&agent_hash);
         let agent = dir.join("towa-guest-agent");
         if !agent.exists() {
@@ -187,7 +208,8 @@ impl Gvisor {
             pool,
             store: Mutex::new(store),
             agent,
-            agent_hash,
+            images,
+            fingerprint,
         })
     }
 
@@ -345,7 +367,7 @@ impl Gvisor {
         Ok(())
     }
 
-    fn bundle(&self, sandbox: &str, spec: &MachineSpec, net: bool) -> Value {
+    fn bundle(&self, sandbox: &str, spec: &MachineSpec, net: bool, agent: &Path) -> Value {
         // With egress, the sandbox's netns made by `net::attach_gvisor`; without, a new empty
         // one.
         let netns = if net {
@@ -382,7 +404,7 @@ impl Gvisor {
                 {"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": nosuid},
                 {"destination": "/run", "type": "tmpfs", "source": "tmpfs",
                  "options": ["nosuid", "nodev", "mode=755"]},
-                {"destination": "/run/towa/agent", "type": "bind", "source": self.agent,
+                {"destination": "/run/towa/agent", "type": "bind", "source": agent,
                  "options": ["rbind", "ro"]},
                 {"destination": "/run/towa/io", "type": "bind", "source": dir.join("io"),
                  "options": ["rbind", "rw"]},
@@ -412,6 +434,7 @@ impl Gvisor {
         disk: &Path,
         spec: &MachineSpec,
         net: bool,
+        agent: &Path,
     ) -> Result<()> {
         let io = |what: &str, e: std::io::Error| internal(format!("{what}: {e}"));
         let dir = self.dir(sandbox);
@@ -452,18 +475,41 @@ impl Gvisor {
             )
             .await?;
         }
-        let config = serde_json::to_vec_pretty(&self.bundle(sandbox, spec, net)).expect("JSON");
+        let config =
+            serde_json::to_vec_pretty(&self.bundle(sandbox, spec, net, agent)).expect("JSON");
         std::fs::write(dir.join("config.json"), config).map_err(|e| io("config.json", e))
     }
 
-    async fn spawn(&self, sandbox: &str, spec: &MachineSpec, net: bool) -> Result<()> {
+    /// Runs the sandbox, or with `image` restores it from a checkpoint.
+    async fn spawn(
+        &self,
+        sandbox: &str,
+        spec: &MachineSpec,
+        net: bool,
+        image: Option<&Path>,
+    ) -> Result<()> {
         use std::os::unix::process::CommandExt;
         let (console, err) = console::open(&self.cfg.log_dir, sandbox)?;
         let root = self.cfg.base_dir.join("runsc");
         let root = root.to_string_lossy();
         let bundle = self.dir(sandbox);
         let bundle = bundle.to_string_lossy();
-        let mut args = self.runsc_args(&root, &["run", "--detach", "--bundle", &bundle, sandbox]);
+        let image = image.map(|p| p.to_string_lossy().into_owned());
+        let mut args = match &image {
+            None => self.runsc_args(&root, &["run", "--detach", "--bundle", &bundle, sandbox]),
+            Some(i) => self.runsc_args(
+                &root,
+                &[
+                    "restore",
+                    "--detach",
+                    "--bundle",
+                    &bundle,
+                    "--image-path",
+                    i,
+                    sandbox,
+                ],
+            ),
+        };
         if net {
             // The sandbox's own network stack on the netns's eth0.
             for a in args.iter_mut() {
@@ -484,13 +530,19 @@ impl Gvisor {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| internal(format!("starting runsc: {e}")))?;
-        let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        let within = if image.is_some() {
+            self.cfg.snapshot_timeout
+        } else {
+            Duration::from_secs(30)
+        };
+        let status = tokio::time::timeout(within, child.wait())
             .await
-            .map_err(|_| internal("runsc run did not return"))?
-            .map_err(|e| internal(format!("runsc run: {e}")))?;
+            .map_err(|_| internal("runsc did not return"))?
+            .map_err(|e| internal(format!("runsc: {e}")))?;
         if !status.success() {
             return Err(internal(format!(
-                "runsc run: {status} (see {sandbox}.console)"
+                "runsc {}: {status} (see {sandbox}.console)",
+                if image.is_some() { "restore" } else { "run" }
             )));
         }
         // Room for the Sentry and the gofer above the guest's memory, which
@@ -628,19 +680,40 @@ impl Runtime for Gvisor {
     fn class(&self) -> RuntimeClass {
         RuntimeClass {
             name: self.cfg.class.clone(),
-            capabilities: vec![crate::node::CAP_EGRESS_MANAGED.into()],
-            fingerprint: format!(
-                "gvisor:{}:agent-{}",
-                self.cfg.runsc.display(),
-                &self.agent_hash[..12]
-            ),
+            capabilities: vec![
+                crate::node::CAP_EGRESS_MANAGED.into(),
+                towa_node_proto::capability::CLASS_SUSPEND.into(),
+            ],
+            fingerprint: self.fingerprint.clone(),
         }
     }
 
     async fn observe(&self, id: &str) -> Result<Observed> {
+        let dir = self.images.of(id);
+        if dir.join(RESTORING).exists() {
+            // A restore towa-node did not see through: it ran, or the image is kept.
+            if self.running_sandbox(id).await?.is_some() {
+                self.images.remove(id)?;
+                return Ok(Observed::Running);
+            }
+            std::fs::rename(dir.join(RESTORING), dir.join(suspend::MARKER))
+                .map_err(|e| internal(format!("giving the marker back: {e}")))?;
+        }
+        if self.images.marker(id)?.is_some() {
+            if let Some(slot) = self.slot(id)? {
+                self.kill_and_teardown(id, slot).await?;
+            }
+            if self.pool.volume(&thin::machine_owner(id))?.is_some() {
+                return Ok(Observed::Suspended);
+            }
+            self.images.remove(id)?;
+            return Ok(Observed::Absent);
+        }
         if self.running_sandbox(id).await?.is_some() {
             return Ok(Observed::Running);
         }
+        // A checkpoint whose marker was never written: the sandbox ended with it.
+        self.images.remove(id)?;
         // What a sandbox that ended or never started leaves goes before the
         // machine is called stopped: a stopped machine holds only its disk.
         if let Some(slot) = self.slot(id)? {
@@ -676,8 +749,9 @@ impl Runtime for Gvisor {
                 super::net::attach_gvisor(&sandbox, &n.link_prefix, n.addr).await?;
             }
             let disk = self.pool.activate(thin_id, sectors).await?;
-            self.prepare(&sandbox, &disk, spec, net.is_some()).await?;
-            self.spawn(&sandbox, spec, net.is_some()).await?;
+            self.prepare(&sandbox, &disk, spec, net.is_some(), &self.agent)
+                .await?;
+            self.spawn(&sandbox, spec, net.is_some(), None).await?;
             self.check_isolated(&sandbox, net.is_some())?;
             self.wait_for_agent(&sandbox, &spec.id).await
         };
@@ -712,13 +786,153 @@ impl Runtime for Gvisor {
     }
 
     async fn delete(&self, id: &str) -> Result<()> {
-        if self.running_sandbox(id).await?.is_some() {
+        if self.images.marker(id)?.is_none() && self.running_sandbox(id).await?.is_some() {
             return Err(internal("delete while running"));
         }
         if let Some(slot) = self.slot(id)? {
             self.kill_and_teardown(id, slot).await?;
         }
+        self.images.remove(id)?;
         self.pool.remove(&thin::machine_owner(id)).await
+    }
+
+    /// Checkpoints the sandbox (which then ends) through the agent's save/restore hook, writes
+    /// the marker and removes what is left. A failed checkpoint leaves the sandbox running; its
+    /// agent is told to serve again.
+    async fn suspend(&self, id: &str) -> Result<()> {
+        let Some(sandbox) = self.running_sandbox(id).await? else {
+            return Err(Failure::retry(
+                ErrorKind::Internal,
+                "suspend while not running",
+            ));
+        };
+        let limit = std::fs::read_to_string(self.cgroup(&sandbox).join("memory.max"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        self.images.check_room(limit)?;
+        let dir = self.images.make(id)?;
+        let image = dir.join(IMAGE);
+        let _ = std::fs::remove_dir_all(&image);
+        std::fs::create_dir(&image).map_err(|e| internal(format!("{}: {e}", image.display())))?;
+        // The agent this sandbox runs, from its bundle.
+        let agent = std::fs::read(self.dir(&sandbox).join("config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|c| {
+                c["mounts"].as_array()?.iter().find_map(|m| {
+                    (m["destination"] == "/run/towa/agent")
+                        .then(|| m["source"].as_str().map(str::to_owned))?
+                })
+            })
+            .unwrap_or_else(|| self.agent.to_string_lossy().into_owned());
+        std::fs::write(dir.join(AGENT_OF), &agent)
+            .map_err(|e| internal(format!("keeping the agent's path: {e}")))?;
+        let image_s = image.to_string_lossy();
+        let checkpoint = self
+            .runsc_within(
+                &[
+                    "checkpoint",
+                    "--image-path",
+                    &image_s,
+                    "--save-restore-exec-argv",
+                    SAVE_RESTORE_ARGV,
+                    &sandbox,
+                ],
+                self.cfg.snapshot_timeout,
+            )
+            .await;
+        if let Err(e) = checkpoint {
+            let _ = self.images.remove(id);
+            if !self.processes(&sandbox)?.is_empty() {
+                // Serving again at once, not after the agent's own timeout.
+                let back = self
+                    .runsc(&[
+                        "exec",
+                        "--env",
+                        "GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE=restore",
+                        &sandbox,
+                        "/run/towa/agent",
+                        "--save-restore",
+                    ])
+                    .await;
+                if let Err(b) = back {
+                    tracing::warn!(machine = %id, error = %b.detail.message, "telling the agent to serve again");
+                }
+            }
+            return Err(e);
+        }
+        self.images.commit(
+            id,
+            &Marker {
+                fingerprint: self.fingerprint.clone(),
+                diff_pending: false,
+            },
+        )?;
+        if let Some(slot) = self.slot(id)? {
+            self.kill_and_teardown(id, slot).await?;
+        }
+        Ok(())
+    }
+
+    async fn image_fingerprint(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.images.marker(id)?.map(|m| m.fingerprint))
+    }
+
+    async fn restore(&self, spec: &MachineSpec, net: Option<&super::Net>) -> Result<()> {
+        let id = &spec.id;
+        if self.images.marker(id)?.is_none() {
+            return Err(internal("restore without an image"));
+        }
+        self.pool.check_health().await?;
+        let Some((thin_id, sectors)) = self.pool.volume(&thin::machine_owner(id))? else {
+            return Err(internal("restore without a disk"));
+        };
+        let slot = self.take_slot(id)?;
+        self.kill_and_teardown(id, slot).await?;
+        let slot = self.take_slot(id)?;
+        let sandbox = self.sandbox_id(slot);
+        let dir = self.images.of(id);
+        let agent = std::fs::read_to_string(dir.join(AGENT_OF))
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| self.agent.clone());
+        // The sandbox writes its disk from the moment it runs: the marker goes aside first.
+        std::fs::rename(dir.join(suspend::MARKER), dir.join(RESTORING))
+            .map_err(|e| internal(format!("setting the marker aside: {e}")))?;
+        let boot = async {
+            disk::ensure_parent_cgroup(&self.cfg.prefix)?;
+            if let Some(n) = net {
+                super::net::attach_gvisor(&sandbox, &n.link_prefix, n.addr).await?;
+            }
+            let disk = self.pool.activate(thin_id, sectors).await?;
+            self.prepare(&sandbox, &disk, spec, net.is_some(), &agent)
+                .await?;
+            self.spawn(&sandbox, spec, net.is_some(), Some(&dir.join(IMAGE)))
+                .await?;
+            self.check_isolated(&sandbox, net.is_some())?;
+            self.wait_for_agent(&sandbox, id).await
+        };
+        match boot.await {
+            Ok(()) => self.images.remove(id),
+            Err(e) => {
+                if let Err(t) = self.kill_and_teardown(id, slot).await {
+                    tracing::warn!(machine = %id, error = %t.detail.message, "cleaning up a failed restore");
+                }
+                if let Err(r) = std::fs::rename(dir.join(RESTORING), dir.join(suspend::MARKER)) {
+                    tracing::warn!(machine = %id, error = %r, "giving the marker back");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn discard(&self, id: &str) -> Result<()> {
+        if self.images.marker(id)?.is_some()
+            && let Some(slot) = self.slot(id)?
+        {
+            self.kill_and_teardown(id, slot).await?;
+        }
+        self.images.remove(id)
     }
 
     async fn guest(&self, id: &str) -> Result<Channel> {

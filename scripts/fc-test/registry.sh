@@ -29,9 +29,10 @@ RUN apt-get update -qq \
 DOCKERFILE
   docker build -q -t 127.0.0.1:5077/towa/docker:test "$dir" >/dev/null
   # Egress (stage 1e): curl and the system's trust store, which the agent adds kanata's CA to.
+  # Suspend (stage 1f): tmux and a development server (python3).
   cat > "$dir/Dockerfile" <<'DOCKERFILE'
 FROM ubuntu:24.04
-RUN apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null \
+RUN apt-get update -qq && apt-get install -y -qq curl ca-certificates tmux python3 >/dev/null \
  && rm -rf /var/lib/apt/lists/*
 DOCKERFILE
   docker build -q -t 127.0.0.1:5077/towa/net:test "$dir" >/dev/null

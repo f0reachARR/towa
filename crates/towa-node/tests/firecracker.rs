@@ -121,6 +121,10 @@ impl Host {
             max_machines: 16,
             boot_timeout: Duration::from_secs(20),
             stop_timeout: Duration::from_secs(10),
+            suspend_dir: self.dir.join("jail/suspended"),
+            snapshot_editor: Some(env("TOWA_FC_BIN").join("snapshot-editor"))
+                .filter(|p| p.exists()),
+            snapshot_timeout: Duration::from_secs(120),
         }
     }
 
@@ -135,6 +139,7 @@ impl Host {
             max_machines: 16,
             boot_timeout: Duration::from_secs(20),
             stop_timeout: Duration::from_secs(10),
+            snapshot_timeout: Duration::from_secs(120),
         }
     }
 
@@ -2187,5 +2192,259 @@ async fn machines_go_out_only_through_kanata() {
     }
     let netns = sh("ip netns list");
     assert!(!netns.contains(&h.host.prefix), "netns left: {netns}");
+    drop(kanata);
+}
+
+/// Stage 1f's completion on a real host, both classes: across a suspend and a restore, with a
+/// towa-node restart while suspended, tmux and a development server keep running with the same
+/// pids, a process started before keeps going out with the same placeholder (and the upstream
+/// still gets the real value), a PTY session is attached again, memory written before is the
+/// same, and a Firecracker guest's clock is right. A second round restores from a diff.
+#[tokio::test]
+async fn machines_come_back_from_suspend_as_they_ran() {
+    if !enabled() || std::env::var("TOWA_KANATA_BIN").is_err() {
+        eprintln!("skipped: TOWA_KANATA_BIN is not set");
+        return;
+    }
+    let Ok(caps) = std::env::var("TOWA_FC_REGISTRY_IMAGE") else {
+        eprintln!("skipped: TOWA_FC_REGISTRY_IMAGE is not set");
+        return;
+    };
+    let net_image = caps.replace("/caps:", "/net:");
+    let host = Host::new();
+    let upstream = echo_upstream().await;
+    let kanata = KanataService::start(&host, upstream);
+    let db = host.dir.join("state.db");
+    let config = kanata.config(&db).await;
+    let mut h = Fc::with_config(host, config).await;
+    import(&mut h, "net", &net_image).await;
+
+    let mut classes = vec![FC_CLASS];
+    if gvisor_enabled() {
+        classes.push(GV_CLASS);
+    }
+    let ids: Vec<String> = classes.iter().map(|c| format!("s-{c}")).collect();
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    put_egress(&mut h, egress_config(1, &id_refs, true)).await;
+    let spec_of = |class: &str, id: &str, generation: u64, desired: DesiredState| {
+        let mut s = class_spec(class, id, generation, desired);
+        s.image_id = "net".into();
+        s.network = Some(NetworkSpec {
+            mode: EgressMode::Managed as i32,
+        });
+        s
+    };
+    for (class, id) in classes.iter().zip(&ids) {
+        h.put(spec_of(class, id, 1, DesiredState::Running)).await;
+    }
+    for id in &ids {
+        h.wait_machine(id, "running", |m| reconciled(m, 1, Phase::Running))
+            .await;
+    }
+
+    // What should live on, in each machine.
+    struct Before {
+        pids: String,
+        blob: String,
+        token: String,
+        tty: String,
+        tty_offset: u64,
+    }
+    let mut before = vec![];
+    for id in &ids {
+        sh_on(
+            &mut h,
+            id,
+            "tmux new-session -d -s dev 'python3 -m http.server 8000'; \
+             setsid -f sh -c 'echo $$ > /tmp/loop.pid; while true; do curl -sS -m 5 -H \"authorization: Bearer $TOKEN\" \
+               http://echo.test/ > /tmp/seen.new 2>&1 && mv /tmp/seen.new /tmp/seen; sleep 1; done' \
+               </dev/null >/dev/null 2>&1; \
+             mkdir -p /mnt/t && mount -t tmpfs -o size=128m tmpfs /mnt/t && \
+             head -c 32M /dev/urandom > /mnt/t/a",
+        )
+        .await;
+        let mut pids = String::new();
+        for _ in 0..50 {
+            // tmux's server, the development server in its pane, the loop.
+            pids = sh_on(
+                &mut h,
+                id,
+                "echo $(tmux display -p -t dev '#{pid}') $(tmux list-panes -t dev -F '#{pane_pid}') $(cat /tmp/loop.pid)",
+            )
+            .await
+            .trim()
+            .to_owned();
+            if pids.split_whitespace().count() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(pids.split_whitespace().count() >= 3, "{id}: pids {pids}");
+        let blob = sh_on(&mut h, id, "sha256sum /mnt/t/a").await;
+        let token = sh_on(&mut h, id, "printenv TOKEN").await.trim().to_owned();
+        assert!(token.starts_with("tok_"), "{id}: TOKEN={token}");
+        // A PTY session, left with some output.
+        let mut s = open(&mut h.data, start_tty(id, &["sh"], 24, 80))
+            .await
+            .unwrap();
+        let tty = s.started().await;
+        s.stdin("echo before-$((40+2))\n").await;
+        let r = s
+            .read_until(|r| Read::text(&r.stdout).contains("before-42"))
+            .await;
+        let tty_offset = r
+            .stdout
+            .iter()
+            .map(|(o, d)| o + d.len() as u64)
+            .max()
+            .unwrap();
+        drop(s);
+        before.push(Before {
+            pids,
+            blob,
+            token,
+            tty,
+            tty_offset,
+        });
+    }
+
+    let mut before_b_hashes: Vec<String> = vec![];
+    let mut generation = 1;
+    for round in 1..=2 {
+        eprintln!("--- round {round}");
+        generation += 1;
+        for (class, id) in classes.iter().zip(&ids) {
+            h.put(spec_of(class, id, generation, DesiredState::Suspended))
+                .await;
+        }
+        let g = generation;
+        for id in &ids {
+            h.wait_machine(id, "suspended", |m| reconciled(m, g, Phase::Suspended))
+                .await;
+        }
+        assert!(
+            h.host.machine_pid(FC_CLASS).is_empty(),
+            "a suspended VM still runs"
+        );
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        if round == 1 {
+            // towa-node restarted while they are suspended.
+            h.restart().await;
+            for id in &ids {
+                h.wait_machine(id, "suspended after the restart", |m| {
+                    reconciled(m, g, Phase::Suspended)
+                })
+                .await;
+            }
+        }
+        generation += 1;
+        for (class, id) in classes.iter().zip(&ids) {
+            h.put(spec_of(class, id, generation, DesiredState::Running))
+                .await;
+        }
+        let g = generation;
+        for id in &ids {
+            h.wait_machine(id, "restored", |m| {
+                reconciled(m, g, Phase::Running)
+                    && m.last_restore.as_ref().is_some_and(|r| !r.cold_boot)
+            })
+            .await;
+        }
+        for (i, id) in ids.iter().enumerate() {
+            let b = &before[i];
+            let alive = sh_on(
+                &mut h,
+                id,
+                &format!("for p in {}; do kill -0 $p && echo alive; done", b.pids),
+            )
+            .await;
+            assert_eq!(
+                alive.lines().count(),
+                b.pids.split_whitespace().count(),
+                "{id}: processes went: {} -> {alive}",
+                b.pids
+            );
+            let tmux = sh_on(&mut h, id, "tmux has-session -t dev && echo yes").await;
+            assert_eq!(tmux.trim(), "yes", "{id}: the tmux session went");
+            let code = sh_on(
+                &mut h,
+                id,
+                "curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:8000/",
+            )
+            .await;
+            assert_eq!(code.trim(), "200", "{id}: the development server");
+            assert_eq!(
+                sh_on(&mut h, id, "sha256sum /mnt/t/a").await,
+                b.blob,
+                "{id}"
+            );
+            if round == 2 {
+                assert_eq!(
+                    sh_on(&mut h, id, "sha256sum /mnt/t/b").await,
+                    before_b_hashes[i],
+                    "{id}"
+                );
+            }
+            // The clock.
+            let guest: i64 = sh_on(&mut h, id, "date +%s").await.trim().parse().unwrap();
+            let host_now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            assert!(
+                (guest - host_now).abs() <= 2,
+                "{id}: the clock is {}s off",
+                guest - host_now
+            );
+            // The process from before goes out with its placeholder, replaced on the way.
+            sh_on(&mut h, id, "rm -f /tmp/seen").await;
+            let mut seen = String::new();
+            for _ in 0..50 {
+                seen = sh_on(&mut h, id, "cat /tmp/seen 2>/dev/null").await;
+                if !seen.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            assert!(
+                seen.contains(&format!("Bearer {}", KanataService::SECRET)),
+                "{id}: after the restore the upstream saw: {seen}\n{}",
+                kanata.log()
+            );
+            assert_eq!(
+                sh_on(&mut h, id, "printenv TOKEN").await.trim(),
+                b.token,
+                "{id}: the placeholder changed"
+            );
+            // The PTY session, attached again from where it was left.
+            let mut s = open(&mut h.data, attach_tty(id, &b.tty, b.tty_offset, 24, 80))
+                .await
+                .unwrap();
+            s.stdin(&format!("echo after-{round}-$((40+2))\n")).await;
+            s.read_until(|r| Read::text(&r.stdout).contains(&format!("after-{round}-42")))
+                .await;
+        }
+        if round == 1 {
+            // Memory written after the first restore, for the diff of the second.
+            for id in &ids {
+                sh_on(&mut h, id, "head -c 16M /dev/urandom > /mnt/t/b").await;
+                before_b_hashes.push(sh_on(&mut h, id, "sha256sum /mnt/t/b").await);
+            }
+        }
+    }
+
+    for (class, id) in classes.iter().zip(&ids) {
+        generation += 1;
+        h.put(spec_of(class, id, generation, DesiredState::Deleted))
+            .await;
+    }
+    for id in &ids {
+        h.wait_machine(id, "deleted", |m| m.phase() == Phase::Deleted)
+            .await;
+    }
+    let left: Vec<_> = std::fs::read_dir(h.host.dir.join("jail/suspended"))
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "images left: {left:?}");
     drop(kanata);
 }

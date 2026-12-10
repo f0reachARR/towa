@@ -111,6 +111,14 @@ struct FirecrackerConfig {
     boot_timeout_secs: u64,
     #[serde(default = "default_stop_timeout")]
     stop_timeout_secs: u64,
+    /// Suspended machines' images (default: `<chroot_base>/suspended`). On the same filesystem
+    /// as `chroot_base`, with room for the memory of the machines suspended at once.
+    suspend_dir: Option<PathBuf>,
+    /// Firecracker's `snapshot-editor`: with it, a suspend after the first writes only what
+    /// changed.
+    snapshot_editor: Option<PathBuf>,
+    #[serde(default = "default_snapshot_timeout")]
+    snapshot_timeout_secs: u64,
 }
 
 #[derive(Deserialize)]
@@ -126,6 +134,12 @@ struct GvisorConfig {
     boot_timeout_secs: u64,
     #[serde(default = "default_stop_timeout")]
     stop_timeout_secs: u64,
+    #[serde(default = "default_snapshot_timeout")]
+    snapshot_timeout_secs: u64,
+}
+
+fn default_snapshot_timeout() -> u64 {
+    300
 }
 
 fn default_boot_timeout() -> u64 {
@@ -220,6 +234,12 @@ async fn main() {
                     max_machines: cfg.capacity.machines as u64,
                     boot_timeout: Duration::from_secs(fc.boot_timeout_secs),
                     stop_timeout: Duration::from_secs(fc.stop_timeout_secs),
+                    suspend_dir: fc
+                        .suspend_dir
+                        .clone()
+                        .unwrap_or_else(|| fc.chroot_base.join("suspended")),
+                    snapshot_editor: fc.snapshot_editor.clone(),
+                    snapshot_timeout: Duration::from_secs(fc.snapshot_timeout_secs),
                 },
                 pool.clone(),
                 &db,
@@ -240,6 +260,7 @@ async fn main() {
                     max_machines: cfg.capacity.machines as u64,
                     boot_timeout: Duration::from_secs(gv.boot_timeout_secs),
                     stop_timeout: Duration::from_secs(gv.stop_timeout_secs),
+                    snapshot_timeout: Duration::from_secs(gv.snapshot_timeout_secs),
                 },
                 pool.clone(),
                 &db,

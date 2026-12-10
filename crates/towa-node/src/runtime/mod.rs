@@ -12,6 +12,7 @@ pub mod firecracker;
 pub mod gvisor;
 pub mod net;
 pub mod oci;
+pub mod suspend;
 pub mod thin;
 pub mod thin_images;
 

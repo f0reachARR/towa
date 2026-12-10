@@ -29,6 +29,10 @@ pub const TAP: &str = "tap0";
 /// The netns side of the pair to a gVisor sandbox's own netns.
 const GV_LINK: &str = "gv0";
 pub const GUEST_MAC: &str = "06:00:ac:1f:ff:02";
+/// The gateway's MAC address (the host side of the guest's link), the same at every start: a
+/// restored guest still has it in its neighbour table, and a new one would leave the guest
+/// sending to the old until the entry goes stale.
+pub const GATEWAY_MAC: &str = "06:00:ac:1f:ff:01";
 
 fn unhealthy(m: String) -> Failure {
     Failure::retry(ErrorKind::NodeUnhealthy, m)
@@ -140,6 +144,11 @@ pub async fn attach_firecracker(ns: &str, prefix: &str, addr: Address, uid: u32)
     )
     .await?;
     let gw = format!("{GUEST_GATEWAY}/24");
+    run(
+        "ip",
+        &["-n", ns, "link", "set", TAP, "address", GATEWAY_MAC],
+    )
+    .await?;
     run("ip", &["-n", ns, "addr", "add", &gw, "dev", TAP]).await?;
     run("ip", &["-n", ns, "link", "set", TAP, "up"]).await?;
     check_devices(ns, &[UPLINK, TAP]).await
@@ -168,6 +177,11 @@ pub async fn attach_gvisor(ns: &str, prefix: &str, addr: Address) -> Result<()> 
     )
     .await?;
     let gw = format!("{GUEST_GATEWAY}/24");
+    run(
+        "ip",
+        &["-n", ns, "link", "set", GV_LINK, "address", GATEWAY_MAC],
+    )
+    .await?;
     run("ip", &["-n", ns, "addr", "add", &gw, "dev", GV_LINK]).await?;
     run("ip", &["-n", ns, "link", "set", GV_LINK, "up"]).await?;
     run("ip", &["-n", &inner, "link", "set", "lo", "up"]).await?;
