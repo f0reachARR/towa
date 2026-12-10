@@ -127,21 +127,21 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json
 init=$(mcp_post '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"0"}}}')
 PV=$(echo "$init" | jq -r .result.protocolVersion)
 [ -n "$PV" ] && [ "$PV" != null ] || fail "initialize: $init"
-SID=$(grep -i '^mcp-session-id:' $D/mcp.h | cut -d' ' -f2 | tr -d '\r' || true)
+grep -qi '^mcp-session-id:' $D/mcp.h && fail "towa-mcp made a session"
 mcp_post '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null || true
 # tool NAME ARGS-JSON: prints the tool's answer (its JSON text); fails on a tool error.
 tool() {
   rpc=$((rpc + 1))
   local r; r=$(mcp_post "$(jq -cn --arg n "$1" --argjson a "$2" --argjson id $rpc \
     '{jsonrpc: "2.0", id: $id, method: "tools/call", params: {name: $n, arguments: $a}}')")
-  echo "$r" | jq -e '.result.isError != true' >/dev/null || fail "$1 $2: $r"
+  echo "$r" | jq -e '.result != null and .result.isError != true' >/dev/null || fail "$1 $2: $r"
   echo "$r" | jq -r '.result.content[0].text'
 }
 tool_error() {
   rpc=$((rpc + 1))
   mcp_post "$(jq -cn --arg n "$1" --argjson a "$2" --argjson id $rpc \
     '{jsonrpc: "2.0", id: $id, method: "tools/call", params: {name: $n, arguments: $a}}')" \
-    | jq -e '.result.isError == true' >/dev/null || fail "$1 $2 did not fail"
+    | jq -e '.result != null and .result.isError == true' >/dev/null || fail "$1 $2 did not fail"
 }
 
 log "machines through towa-mcp"
@@ -176,8 +176,9 @@ tool set_machine_state "{\"machine\": \"$f\", \"state\": \"stopped\"}" >/dev/nul
 for _ in $(seq 300); do
   tool get_machine "{\"machine\": \"$f\"}" | jq -e '.observed.phase == "stopped"' >/dev/null && break; sleep 0.2
 done
-img=$(tool commit_machine "{\"machine\": \"$f\", \"name\": \"from-mcp\", \"tag\": \"mcp\"}" | jq -r '.image.id // .image_id // .id')
+img=$(tool commit_machine "{\"machine\": \"$f\", \"name\": \"from-mcp\", \"tag\": \"mcp\"}" | jq -r .image.id)
 await "the committed image" "[.images[] | select(.id == \"$img\" and .state == \"ready\")] | length == 1" 300 image list e2e
+await "the tag on it" "[.tags[] | select(.tag == \"mcp\" and .image == \"$img\")] | length == 1" 60 image tags e2e
 
 log "the events name alice and the service"
 towa events --project e2e | jq -e --arg a $alice_id --arg h $svc_id --arg m $f \

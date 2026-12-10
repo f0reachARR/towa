@@ -17,7 +17,7 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use api::{Api, Refused};
+use towa_node_proto::data_token::Op;
 
 /// The path the MCP endpoint is served at.
 pub const PATH: &str = "/mcp";
@@ -37,22 +38,6 @@ const DEFAULT_READ_BYTES: usize = 256 * 1024;
 const MAX_READ_BYTES: usize = 4 * 1024 * 1024;
 /// The largest request towa-mcp takes (a file written whole, in base64).
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
-
-/// What a data plane token is asked for (towa-api's `ops`).
-#[derive(Clone, Copy)]
-enum Op {
-    Exec,
-    Files,
-}
-
-impl Op {
-    fn as_str(self) -> &'static str {
-        match self {
-            Op::Exec => "exec",
-            Op::Files => "files",
-        }
-    }
-}
 
 /// How a file's content is spelled in a tool's input or output.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
@@ -110,15 +95,32 @@ fn failed(what: impl std::fmt::Display) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(what.to_string())])
 }
 
-/// A path segment from the model, so that it cannot reach another route.
-fn seg(s: &str) -> Result<&str, ErrorData> {
-    if s.is_empty() || s.contains(['/', '?', '#', '%']) || s == "." || s == ".." {
-        return Err(ErrorData::invalid_params(
-            format!("not an ID or name: {s:?}"),
-            None,
-        ));
+/// A path segment from the model: letters, digits, `.`, `_` and `-` only (not `.` or `..`),
+/// so that no spelling reaches another route once a URL parser reads it.
+#[allow(clippy::result_large_err)] // the error is the tool's answer itself
+fn seg(s: &str) -> Result<&str, CallToolResult> {
+    let ok = !s.is_empty()
+        && s.len() <= 128
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if ok {
+        Ok(s)
+    } else {
+        Err(failed(format!("not an ID or name: {s:?}")))
     }
-    Ok(s)
+}
+
+/// The value, or the tool's answer that explains why there is none: a mistake in the input
+/// is reported to the model, which can correct it.
+macro_rules! take {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(e) => return Ok(e),
+        }
+    };
 }
 
 fn reply(r: Result<Value, Refused>) -> Result<CallToolResult, ErrorData> {
@@ -299,7 +301,7 @@ impl Towa {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(p): Parameters<ProjectParam>,
     ) -> Result<CallToolResult, ErrorData> {
-        let path = format!("/v1/projects/{}/templates", seg(&p.project)?);
+        let path = format!("/v1/projects/{}/templates", take!(seg(&p.project)));
         reply(self.api.get(&bearer(&parts)?, &path).await)
     }
 
@@ -309,7 +311,7 @@ impl Towa {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(p): Parameters<ProjectParam>,
     ) -> Result<CallToolResult, ErrorData> {
-        let path = format!("/v1/projects/{}/images", seg(&p.project)?);
+        let path = format!("/v1/projects/{}/images", take!(seg(&p.project)));
         reply(self.api.get(&bearer(&parts)?, &path).await)
     }
 
@@ -319,7 +321,7 @@ impl Towa {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(p): Parameters<ProjectParam>,
     ) -> Result<CallToolResult, ErrorData> {
-        let path = format!("/v1/projects/{}/machines", seg(&p.project)?);
+        let path = format!("/v1/projects/{}/machines", take!(seg(&p.project)));
         reply(self.api.get(&bearer(&parts)?, &path).await)
     }
 
@@ -331,7 +333,7 @@ impl Towa {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(p): Parameters<MachineParam>,
     ) -> Result<CallToolResult, ErrorData> {
-        let path = format!("/v1/machines/{}", seg(&p.machine)?);
+        let path = format!("/v1/machines/{}", take!(seg(&p.machine)));
         reply(self.api.get(&bearer(&parts)?, &path).await)
     }
 
@@ -350,7 +352,7 @@ impl Towa {
         if let Some(e) = p.egress {
             body["egress"] = e;
         }
-        let path = format!("/v1/projects/{}/machines", seg(&p.project)?);
+        let path = format!("/v1/projects/{}/machines", take!(seg(&p.project)));
         reply(
             self.api
                 .call(&bearer(&parts)?, Method::POST, &path, Some(body), true)
@@ -366,7 +368,7 @@ impl Towa {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(p): Parameters<SetState>,
     ) -> Result<CallToolResult, ErrorData> {
-        let path = format!("/v1/machines/{}", seg(&p.machine)?);
+        let path = format!("/v1/machines/{}", take!(seg(&p.machine)));
         reply(
             self.api
                 .call(
@@ -386,7 +388,7 @@ impl Towa {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(p): Parameters<MachineParam>,
     ) -> Result<CallToolResult, ErrorData> {
-        let path = format!("/v1/machines/{}", seg(&p.machine)?);
+        let path = format!("/v1/machines/{}", take!(seg(&p.machine)));
         reply(
             self.api
                 .call(&bearer(&parts)?, Method::DELETE, &path, None, false)
@@ -409,7 +411,7 @@ impl Towa {
         if let Some(t) = p.tag {
             body["tag"] = json!(t);
         }
-        let path = format!("/v1/machines/{}/commit", seg(&p.machine)?);
+        let path = format!("/v1/machines/{}/commit", take!(seg(&p.machine)));
         reply(
             self.api
                 .call(&bearer(&parts)?, Method::POST, &path, Some(body), true)
@@ -429,13 +431,12 @@ impl Towa {
             (Some(c), None) => vec!["sh".into(), "-c".into(), c],
             (None, Some(a)) if !a.is_empty() => a,
             _ => {
-                return Err(ErrorData::invalid_params(
-                    "give command (a line for sh -c) or argv, not both",
-                    None,
+                return Ok(failed(
+                    "give command (a line for sh -c) or argv (not empty), not both",
                 ));
             }
         };
-        let machine = seg(&p.machine)?.to_owned();
+        let machine = take!(seg(&p.machine)).to_owned();
         let access = match self.access(&bearer(&parts)?, &machine, Op::Exec).await {
             Ok(a) => a,
             Err(e) => return Ok(refused(e)),
@@ -471,7 +472,7 @@ impl Towa {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(p): Parameters<ExecOutput>,
     ) -> Result<CallToolResult, ErrorData> {
-        let machine = seg(&p.machine)?.to_owned();
+        let machine = take!(seg(&p.machine)).to_owned();
         let access = match self.access(&bearer(&parts)?, &machine, Op::Exec).await {
             Ok(a) => a,
             Err(e) => return Ok(refused(e)),
@@ -500,7 +501,7 @@ impl Towa {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(p): Parameters<ReadFile>,
     ) -> Result<CallToolResult, ErrorData> {
-        let machine = seg(&p.machine)?.to_owned();
+        let machine = take!(seg(&p.machine)).to_owned();
         let access = match self.access(&bearer(&parts)?, &machine, Op::Files).await {
             Ok(a) => a,
             Err(e) => return Ok(refused(e)),
@@ -512,7 +513,16 @@ impl Towa {
             .clamp(1, MAX_READ_BYTES);
         Ok(
             match data::read_file(&access, &machine, &p.path, offset, limit).await {
-                Ok((bytes, more)) => {
+                Ok((mut bytes, mut more)) => {
+                    // A character cut at the end of the page goes to the next one.
+                    if more
+                        && let Err(e) = std::str::from_utf8(&bytes)
+                        && e.error_len().is_none()
+                        && e.valid_up_to() > 0
+                    {
+                        bytes.truncate(e.valid_up_to());
+                        more = true;
+                    }
                     let next_offset = more.then_some(offset + bytes.len() as u64);
                     let file = match String::from_utf8(bytes) {
                         Ok(text) => FileContent {
@@ -534,7 +544,9 @@ impl Towa {
         )
     }
 
-    #[tool(description = "Writes a file in a running machine, replacing it whole.")]
+    #[tool(
+        description = "Writes a file in a running machine, replacing it whole. It belongs to root (mode 0644) unless user and mode are given; exec runs as the image's default user, so give user to write a file that user will change."
+    )]
     async fn write_file(
         &self,
         Extension(parts): Extension<http::request::Parts>,
@@ -542,11 +554,13 @@ impl Towa {
     ) -> Result<CallToolResult, ErrorData> {
         let data = match p.encoding.unwrap_or_default() {
             Encoding::Utf8 => p.content.into_bytes(),
-            Encoding::Base64 => base64::engine::general_purpose::STANDARD
-                .decode(p.content)
-                .map_err(|e| ErrorData::invalid_params(format!("content: {e}"), None))?,
+            Encoding::Base64 => take!(
+                base64::engine::general_purpose::STANDARD
+                    .decode(p.content)
+                    .map_err(|e| failed(format!("content is not base64: {e}")))
+            ),
         };
-        let machine = seg(&p.machine)?.to_owned();
+        let machine = take!(seg(&p.machine)).to_owned();
         let access = match self.access(&bearer(&parts)?, &machine, Op::Files).await {
             Ok(a) => a,
             Err(e) => return Ok(refused(e)),
@@ -606,13 +620,18 @@ async fn require_bearer(
     r
 }
 
+/// Without sessions: towa-mcp keeps nothing between requests, and a session would let one who
+/// learns its ID read its recent answers back.
 pub fn router(settings: &Settings) -> axum::Router {
-    let api_url = settings.api_url.clone();
+    let towa = Towa::new(&settings.api_url);
     let service = StreamableHttpService::new(
-        move || Ok(Towa::new(&api_url)),
-        std::sync::Arc::new(LocalSessionManager::default()),
+        move || Ok(towa.clone()),
+        std::sync::Arc::new(NeverSessionManager::default()),
         StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
             .with_allowed_hosts(settings.allowed_hosts.clone())
+            .enforce_origin_validation()
             .with_max_request_body_bytes(MAX_REQUEST_BYTES),
     );
     axum::Router::new()

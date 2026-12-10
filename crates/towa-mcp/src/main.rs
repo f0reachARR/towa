@@ -39,6 +39,10 @@ async fn main() {
     };
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
     let cfg: Config = toml::from_str(&text).unwrap_or_else(|e| fail(format!("{path}: {e}")));
+    if cfg.allowed_hosts.is_empty() {
+        // rmcp checks no Host at all with an empty list.
+        fail(format!("{path}: allowed_hosts is empty"));
+    }
     let app = towa_mcp::router(&towa_mcp::Settings {
         api_url: cfg.api_url.clone(),
         allowed_hosts: cfg.allowed_hosts.clone(),

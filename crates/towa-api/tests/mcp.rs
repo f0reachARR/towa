@@ -204,19 +204,91 @@ async fn an_mcp_client_makes_and_uses_a_machine_with_its_own_token() {
         r.to_string().contains("409") || r.to_string().contains("stopped"),
         "{r}"
     );
-    // A path segment that would reach another route is refused as invalid input.
-    let e = c
-        .call_tool(
-            CallToolRequestParams::new("get_machine").with_arguments(
-                json!({"machine": "../projects"})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            ),
+    // An ID spelled to reach another route once a URL parser reads it: refused.
+    for bad in [
+        "../projects",
+        "x\\..\\..\\projects",
+        ".\t.",
+        "a/b",
+        "a%2Fb",
+        "",
+    ] {
+        let (err, r) = call(&c, "get_machine", json!({"machine": bad})).await;
+        assert!(
+            err && r.to_string().contains("not an ID or name"),
+            "{bad:?}: {r}"
+        );
+    }
+
+    // More standard input than a channel holds still goes.
+    let big = "x".repeat(1024 * 1024);
+    let (err, r) = call(
+        &c,
+        "exec",
+        json!({"machine": id, "command": "wc -c", "stdin": big, "wait_secs": 30}),
+    )
+    .await;
+    assert!(!err, "{r}");
+    assert_eq!(
+        r["stdout"]["text"].as_str().unwrap().trim(),
+        "1048576",
+        "{r}"
+    );
+
+    // No wait at all: the exec is still known, and read on.
+    let (_, r) = call(
+        &c,
+        "exec",
+        json!({"machine": id, "command": "sleep 1; echo late", "wait_secs": 0}),
+    )
+    .await;
+    assert!(!r["exec_id"].as_str().unwrap().is_empty(), "{r}");
+    let (_, r2) = call(
+        &c,
+        "exec_output",
+        json!({"machine": id, "exec_id": r["exec_id"], "stdout_offset": 0, "stderr_offset": 0,
+               "wait_secs": 10}),
+    )
+    .await;
+    assert_eq!(r2["stdout"]["text"], "late\n", "{r2}");
+
+    // Each request is its own caller: the same client's next request with bob's token is
+    // bob's (no session holds a token).
+    let (_, bob) = api
+        .call(
+            &api.token,
+            reqwest::Method::POST,
+            "/v1/principals",
+            None,
+            Some(json!({"name": "bob"})),
         )
-        .await
-        .unwrap_err();
-    assert!(e.to_string().contains("not an ID or name"), "{e}");
+        .await;
+    let bob_token = bob["token"]["token"].as_str().unwrap().to_owned();
+    let raw = |token: String| {
+        let (url, id) = (url.clone(), id.clone());
+        async move {
+            let r = reqwest::Client::new()
+                .post(&url)
+                .bearer_auth(token)
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", "2025-06-18")
+                .json(&json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                              "params": {"name": "get_machine", "arguments": {"machine": id}}}))
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                r.headers().get("mcp-session-id").is_none(),
+                "a session was made"
+            );
+            r.json::<Value>().await.unwrap()
+        }
+    };
+    let mine = raw(api.token.clone()).await;
+    assert_eq!(mine["result"]["isError"], false, "{mine}");
+    let bobs = raw(bob_token.clone()).await;
+    assert_eq!(bobs["result"]["isError"], true, "{bobs}");
 
     // Stopped, then committed.
     let (err, r) = call(
@@ -239,16 +311,7 @@ async fn an_mcp_client_makes_and_uses_a_machine_with_its_own_token() {
     assert!(!err, "{r}");
 
     // Another principal's token reaches nothing of this project.
-    let (_, bob) = api
-        .call(
-            &api.token,
-            reqwest::Method::POST,
-            "/v1/principals",
-            None,
-            Some(json!({"name": "bob"})),
-        )
-        .await;
-    let bob = client(&url, bob["token"]["token"].as_str().unwrap()).await;
+    let bob = client(&url, &bob_token).await;
     let (err, r) = call(&bob, "get_machine", json!({"machine": id})).await;
     assert!(err, "{r}");
     let (err, r) = call(&bob, "exec", json!({"machine": id, "command": "true"})).await;
