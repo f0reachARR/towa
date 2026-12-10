@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use prost_types::Timestamp;
 use tokio::sync::{Notify, watch};
+use towa_node_proto::capability;
 use towa_node_proto::v1::{
     Capacity, Condition, DesiredState, EgressMode, ErrorDetail, ErrorKind, Event, HelloResponse,
     Image, ImageState, MachineSpec, MachineStatus, NodeState, NodeStatus, Operation, OperationSpec,
@@ -22,7 +23,7 @@ pub const MIB: u64 = 1024 * 1024;
 pub const COND_RECONCILING: &str = "Reconciling";
 
 /// The runtime class capability for `EgressMode::Managed` (stage 1e).
-pub const CAP_EGRESS_MANAGED: &str = "egress.managed";
+pub use towa_node_proto::capability::CLASS_EGRESS_MANAGED as CAP_EGRESS_MANAGED;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -268,11 +269,21 @@ impl Node {
         HelloResponse {
             node_id: self.inner.node_id.clone(),
             node_version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: ["image.import.oci", "data.exec.tty", "data.files"]
-                .into_iter()
-                .chain(self.inner.config.egress.as_ref().map(|_| "egress"))
-                .map(str::to_owned)
-                .collect(),
+            capabilities: [
+                capability::IMAGE_IMPORT_OCI,
+                capability::DATA_EXEC_TTY,
+                capability::DATA_FILES,
+            ]
+            .into_iter()
+            .chain(
+                self.inner
+                    .config
+                    .egress
+                    .as_ref()
+                    .map(|_| capability::EGRESS),
+            )
+            .map(str::to_owned)
+            .collect(),
             runtime_classes: classes,
             storage: Some(StorageInfo {
                 capabilities: self.inner.config.storage_capabilities.clone(),
@@ -314,7 +325,11 @@ impl Node {
             );
         };
         if desired == DesiredState::Suspended
-            && !rt.class().capabilities.iter().any(|c| c == "suspend")
+            && !rt
+                .class()
+                .capabilities
+                .iter()
+                .any(|c| c == capability::CLASS_SUSPEND)
         {
             return Err(
                 err(ErrorKind::Unsupported, "this runtime class cannot suspend")
@@ -927,7 +942,10 @@ impl Node {
         use towa_guest_proto::v1 as guest;
         let check = async {
             let caps = rt.guest_capabilities(id).await?;
-            if !caps.iter().any(|c| c == "egress") {
+            if !caps
+                .iter()
+                .any(|c| c == towa_guest_proto::capability::EGRESS)
+            {
                 return Err(Failure::permanent(
                     ErrorKind::Unsupported,
                     "the guest agent does not know egress (too old)",

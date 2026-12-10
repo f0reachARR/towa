@@ -11,6 +11,53 @@ use sqlx::Row;
 
 use crate::db::{Tx, now_ms};
 
+crate::str_enum! {
+    /// What happened: an event's `kind`.
+    pub enum EventKind {
+        CredentialCreated = "credential.created",
+        CredentialRevoked = "credential.revoked",
+        EgressDenialsLost = "egress.denials_lost",
+        EgressResourceChanged = "egress.resource_changed",
+        EgressResourceDeleted = "egress.resource_deleted",
+        ImageDeleteFailed = "image.delete_failed",
+        ImageDeleted = "image.deleted",
+        ImageDeleting = "image.deleting",
+        ImageFailed = "image.failed",
+        ImageImporting = "image.importing",
+        ImageReady = "image.ready",
+        LeaseCreated = "lease.created",
+        LeaseReleased = "lease.released",
+        LeaseRenewed = "lease.renewed",
+        MachineConnect = "machine.connect",
+        MachineCreated = "machine.created",
+        MachineDeclarationFailed = "machine.declaration_failed",
+        MachineDeleted = "machine.deleted",
+        MachineDesired = "machine.desired",
+        MachineEgressChanged = "machine.egress_changed",
+        MachineEgressDenied = "machine.egress_denied",
+        MachineEgressGrantRevoked = "machine.egress_grant_revoked",
+        MachineEgressGranted = "machine.egress_granted",
+        MachineObserved = "machine.observed",
+        MachineRejected = "machine.rejected",
+        NodeCreated = "node.created",
+        NodeEgressDenied = "node.egress_denied",
+        NodeMismatch = "node.mismatch",
+        NodeRegistered = "node.registered",
+        NodeUnknownMachine = "node.unknown_machine",
+        PrincipalCreated = "principal.created",
+        ProjectChanged = "project.changed",
+        ProjectCreated = "project.created",
+        ProjectMemberRemoved = "project.member_removed",
+        ProjectMemberSet = "project.member_set",
+        RegistryAllowed = "registry.allowed",
+        RegistryDisallowed = "registry.disallowed",
+        TemplateCreated = "template.created",
+        TemplateDeleted = "template.deleted",
+        TokenCreated = "token.created",
+        TokenRevoked = "token.revoked",
+    }
+}
+
 /// Who caused an event, when a request did.
 #[derive(Clone, Debug, Default)]
 pub struct Actor {
@@ -37,7 +84,7 @@ pub struct Event {
 pub async fn emit(
     tx: &mut Tx<'_>,
     project: Option<&str>,
-    kind: &str,
+    kind: EventKind,
     subject: &str,
     data: Value,
     actor: &Actor,
@@ -53,7 +100,7 @@ pub async fn emit(
     .bind(seq)
     .bind(now_ms())
     .bind(project)
-    .bind(kind)
+    .bind(kind.as_str())
     .bind(subject)
     .bind(data.to_string())
     .bind(actor.authority.as_deref())

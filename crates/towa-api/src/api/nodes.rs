@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 use sqlx::Row;
 
 use super::{AppState, Begun, Reply, check_name, field, idempotent};
-use crate::auth::Caller;
+use crate::auth::{Caller, Scope};
 use crate::db::now_ms;
-use crate::error::{ApiError, ApiResult};
-use crate::events::emit;
+use crate::error::{ApiError, ApiResult, Kind};
+use crate::events::{EventKind, emit};
 use crate::ids::new_id;
 
 pub fn routes() -> Router<AppState> {
@@ -78,11 +78,11 @@ async fn create(
             .await;
         if let Err(e) = r {
             if crate::db::is_unique_violation(&e) {
-                return Err(ApiError::conflict("ALREADY_EXISTS", "a node has this name"));
+                return Err(ApiError::conflict(Kind::AlreadyExists, "a node has this name"));
             }
             return Err(e.into());
         }
-        emit(tx, None, "node.created", &id, json!({"name": name, "endpoint": endpoint}), &caller.actor()).await?;
+        emit(tx, None, EventKind::NodeCreated, &id, json!({"name": name, "endpoint": endpoint}), &caller.actor()).await?;
         Ok(Reply(StatusCode::CREATED, json!({"id": id, "name": name, "endpoint": endpoint, "node_id": null, "hello": null})))
     }
     .await;
@@ -116,7 +116,7 @@ async fn show(
 }
 
 async fn registries(State(s): State<AppState>, caller: Caller) -> ApiResult<axum::Json<Value>> {
-    caller.require_scope("machines:read")?;
+    caller.require_scope(Scope::MachinesRead)?;
     let rows = sqlx::query("SELECT host FROM registries ORDER BY host")
         .fetch_all(&s.db.pool)
         .await?;
@@ -148,7 +148,7 @@ async fn allow(
     emit(
         &mut tx,
         None,
-        "registry.allowed",
+        EventKind::RegistryAllowed,
         &host,
         json!({}),
         &caller.actor(),
@@ -178,7 +178,7 @@ async fn disallow(
     emit(
         &mut tx,
         None,
-        "registry.disallowed",
+        EventKind::RegistryDisallowed,
         &host,
         json!({}),
         &caller.actor(),

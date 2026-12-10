@@ -6,19 +6,18 @@ use axum::http::StatusCode;
 use axum::routing::{post, put};
 use serde_json::{Value, json};
 use sqlx::Row;
-use towa_node_proto::data_token;
+use towa_node_proto::data_token::{self, Op};
 
-use super::images::owned;
+use super::images::{Table, owned};
 use super::{AppState, Reply, opt_field};
-use crate::auth::Caller;
+use crate::auth::{Caller, Scope};
 use crate::db::now_ms;
-use crate::error::{ApiError, ApiResult};
-use crate::events::emit;
+use crate::error::{ApiError, ApiResult, Kind};
+use crate::events::{EventKind, emit};
 use crate::ids::new_id;
 
 /// How long a data plane token may be used to open a stream.
 pub const TOKEN_TTL_MS: i64 = 60_000;
-const OPS: &[&str] = &["exec", "files"];
 const MAX_LEASE_SECS: i64 = 7 * 24 * 3600;
 
 pub fn routes() -> Router<AppState> {
@@ -39,15 +38,16 @@ async fn connect(
     Path(id): Path<String>,
     body: Option<axum::Json<Value>>,
 ) -> ApiResult<Reply> {
-    let m = owned(&s, &caller, "machines", &id, "machines:exec").await?;
+    let m = owned(&s, &caller, Table::Machines, &id, Scope::MachinesExec).await?;
     if m.get::<i64, _>("forgotten") != 0 {
         return Err(ApiError::not_found("machine"));
     }
-    let ops: Vec<String> = match body.as_ref().and_then(|b| b.get("ops")) {
-        None | Some(Value::Null) => OPS.iter().map(|s| s.to_string()).collect(),
-        Some(v) => serde_json::from_value(v.clone())
+    let ops: Vec<Op> = match body.as_ref().and_then(|b| b.get("ops")) {
+        None | Some(Value::Null) => Op::ALL.to_vec(),
+        Some(v) => serde_json::from_value::<Vec<String>>(v.clone())
             .ok()
-            .filter(|o: &Vec<String>| !o.is_empty() && o.iter().all(|x| OPS.contains(&x.as_str())))
+            .and_then(|o| o.iter().map(|x| Op::parse(x)).collect::<Option<Vec<Op>>>())
+            .filter(|o| !o.is_empty())
             .ok_or_else(|| ApiError::invalid("ops", "a list of exec and files"))?,
     };
     let key = s
@@ -73,8 +73,7 @@ async fn connect(
         ));
     };
     let now = now_ms();
-    let ops_ref: Vec<&str> = ops.iter().map(String::as_str).collect();
-    let mut claims = data_token::Claims::new(&id, &node_id, &ops_ref, now, TOKEN_TTL_MS);
+    let mut claims = data_token::Claims::new(&id, &node_id, &ops, now, TOKEN_TTL_MS);
     claims.token = caller.token.clone();
     claims.authority = caller.authority.clone();
     let token = data_token::sign(&key, &claims);
@@ -83,9 +82,9 @@ async fn connect(
     emit(
         &mut tx,
         Some(&project),
-        "machine.connect",
+        EventKind::MachineConnect,
         &id,
-        json!({"ops": ops, "expires_ms": claims.exp}),
+        json!({"ops": claims.ops, "expires_ms": claims.exp}),
         &caller.actor(),
     )
     .await?;
@@ -93,7 +92,7 @@ async fn connect(
     s.db.events.notify_waiters();
     Ok(Reply(
         StatusCode::OK,
-        json!({"machine": id, "endpoint": endpoint, "token": token, "expires_ms": claims.exp, "ops": ops}),
+        json!({"machine": id, "endpoint": endpoint, "token": token, "expires_ms": claims.exp, "ops": claims.ops}),
     ))
 }
 
@@ -127,7 +126,7 @@ async fn create_lease(
     Path(id): Path<String>,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
-    let m = owned(&s, &caller, "machines", &id, "machines:write").await?;
+    let m = owned(&s, &caller, Table::Machines, &id, Scope::MachinesWrite).await?;
     if m.get::<i64, _>("forgotten") != 0 {
         return Err(ApiError::not_found("machine"));
     }
@@ -155,7 +154,7 @@ async fn create_lease(
     emit(
         &mut tx,
         Some(&project),
-        "lease.created",
+        EventKind::LeaseCreated,
         &lease,
         json!({"machine": id, "expires_ms": now + ttl}),
         &caller.actor(),
@@ -176,7 +175,7 @@ async fn list_leases(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
-    owned(&s, &caller, "machines", &id, "machines:read").await?;
+    owned(&s, &caller, Table::Machines, &id, Scope::MachinesRead).await?;
     let rows = sqlx::query(
         "SELECT * FROM leases WHERE machine = $1 AND expires_ms > $2 ORDER BY created_ms",
     )
@@ -199,13 +198,13 @@ async fn lease(s: &AppState, caller: &Caller, id: &str) -> ApiResult<sqlx::any::
     owned(
         s,
         caller,
-        "machines",
+        Table::Machines,
         &r.get::<String, _>("machine"),
-        "machines:write",
+        Scope::MachinesWrite,
     )
     .await
     .map_err(|e| {
-        if e.kind == "NOT_FOUND" {
+        if e.kind == Kind::NotFound {
             ApiError::not_found("lease")
         } else {
             e
@@ -238,7 +237,7 @@ async fn renew_lease(
     emit(
         &mut tx,
         Some(&project),
-        "lease.renewed",
+        EventKind::LeaseRenewed,
         &id,
         json!({"expires_ms": now + ttl}),
         &caller.actor(),
@@ -270,7 +269,7 @@ async fn release_lease(
     emit(
         &mut tx,
         Some(&project),
-        "lease.released",
+        EventKind::LeaseReleased,
         &id,
         json!({}),
         &caller.actor(),

@@ -18,9 +18,9 @@ use axum::response::{IntoResponse, Response};
 use serde_json::Value;
 use sqlx::Row;
 
-use crate::auth::{Caller, authenticate};
+use crate::auth::{Caller, Scope, authenticate};
 use crate::db::{Db, Tx, now_ms};
-use crate::error::{ApiError, ApiResult};
+use crate::error::{ApiError, ApiResult, Kind};
 use crate::ids::sha256_hex;
 
 #[derive(Clone)]
@@ -233,7 +233,7 @@ async fn stored(tx: &mut Tx<'static>, authority: &str, key: &str) -> ApiResult<O
 fn replay(s: Stored, hash: &str) -> ApiResult<Reply> {
     if s.hash != hash {
         return Err(ApiError::conflict(
-            "IDEMPOTENCY_MISMATCH",
+            Kind::IdempotencyMismatch,
             "this Idempotency-Key was used for a different request",
         ));
     }
@@ -256,7 +256,7 @@ async fn again(db: &Db, authority: &str, key: &str, hash: &str) -> ApiResult<Rep
 
 /// A project by ID or name; NOT_FOUND unless the caller may use it with
 /// `scope`.
-pub async fn project(db: &Db, caller: &Caller, project: &str, scope: &str) -> ApiResult<String> {
+pub async fn project(db: &Db, caller: &Caller, project: &str, scope: Scope) -> ApiResult<String> {
     let id: Option<String> = sqlx::query("SELECT id FROM projects WHERE id = $1 OR name = $1")
         .bind(project)
         .fetch_optional(&db.pool)

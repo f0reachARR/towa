@@ -86,7 +86,10 @@ fn tty_size(t: &Tty) -> exec::TtySize {
 }
 
 /// What this agent can do, for towa-node to check before asking.
-pub const CAPABILITIES: &[&str] = &["exec", "exec.tty", "files", "configure", "egress"];
+pub const CAPABILITIES: &[&str] = {
+    use towa_guest_proto::capability::*;
+    &[EXEC, EXEC_TTY, FILES, CONFIGURE, EGRESS]
+};
 
 #[tonic::async_trait]
 impl guest_server::Guest for GuestService {

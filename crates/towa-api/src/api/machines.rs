@@ -9,13 +9,15 @@ use serde_json::{Value, json};
 use sqlx::Row;
 
 use super::egress::{check_fields, fields_from};
-use super::images::{claim_image, node_has_class, node_has_egress, owned, resources};
+use super::images::{Table, claim_image, node_has_class, node_has_egress, owned, resources};
 use super::{AppState, Begun, Reply, check_name, field, idempotent, opt_field, project};
-use crate::auth::Caller;
+use crate::auth::{Caller, Scope};
 use crate::db::now_ms;
-use crate::error::{ApiError, ApiResult};
-use crate::events::emit;
+use crate::egress::Network;
+use crate::error::{ApiError, ApiResult, Kind};
+use crate::events::{EventKind, emit};
 use crate::ids::new_id;
+use crate::states::{Desired, ImageState, Phase};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -58,18 +60,16 @@ pub(crate) fn machine_json(r: &sqlx::any::AnyRow) -> Value {
     })
 }
 
-fn desired(v: &str) -> ApiResult<&'static str> {
-    match v {
-        "running" => Ok("running"),
-        "stopped" => Ok("stopped"),
-        "deleted" => Ok("deleted"),
-        "suspended" => Err(ApiError::new(
+fn desired(v: &str) -> ApiResult<Desired> {
+    match Desired::parse(v) {
+        Some(Desired::Suspended) => Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "UNSUPPORTED",
+            Kind::Unsupported,
             "suspend comes in stage 1f",
         )
         .with("field", "desired_state")),
-        _ => Err(ApiError::invalid(
+        Some(d) => Ok(d),
+        None => Err(ApiError::invalid(
             "desired_state",
             "running, stopped or deleted",
         )),
@@ -85,16 +85,20 @@ async fn create(
     Path(p): Path<String>,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
-    let project = project(&s.db, &caller, &p, "machines:write").await?;
+    let project = project(&s.db, &caller, &p, Scope::MachinesWrite).await?;
     let template_ref = field(&body, "template")?.to_owned();
     let name = opt_field(&body, "name")?.map(str::to_owned);
     if let Some(n) = &name {
         check_name("name", n)?;
     }
     let want = match opt_field(&body, "desired_state")? {
-        None => "running",
-        Some("deleted") => return Err(ApiError::invalid("desired_state", "running or stopped")),
-        Some(d) => desired(d)?,
+        None => Desired::Running,
+        Some(d) => match desired(d)? {
+            Desired::Deleted => {
+                return Err(ApiError::invalid("desired_state", "running or stopped"));
+            }
+            d => d,
+        },
     };
     let overrides = body
         .get("resources")
@@ -116,8 +120,9 @@ async fn create(
             .ok_or_else(|| ApiError::invalid("template", "no such template in this project"))?;
         let image_id: String = t.get("image");
         let class: String = t.get("runtime_class");
-        let network: String = t.get("network");
-        let egress = network == "egress";
+        let network = Network::parse(&t.get::<String, _>("network"))
+            .ok_or_else(|| ApiError::internal("a template with an unknown network"))?;
+        let egress = network == Network::Egress;
         if !egress && egress_body.is_some() {
             return Err(ApiError::invalid("egress", "the template's network is none"));
         }
@@ -129,8 +134,8 @@ async fn create(
             .bind(&image_id)
             .fetch_one(&mut **tx)
             .await?;
-        if !claim_image(tx, &image_id, &["ready"]).await? {
-            return Err(ApiError::new(StatusCode::CONFLICT, "IMAGE_NOT_FOUND", "the template's image is not ready"));
+        if !claim_image(tx, &image_id, &[ImageState::Ready]).await? {
+            return Err(ApiError::new(StatusCode::CONFLICT, Kind::ImageNotFound, "the template's image is not ready"));
         }
         if disk < image.get::<i64, _>("size_bytes") {
             return Err(ApiError::invalid("resources.disk_bytes", "smaller than the image"));
@@ -149,10 +154,10 @@ async fn create(
             .get(0);
         let hello: Value = hello.and_then(|h| serde_json::from_str(&h).ok()).unwrap_or(Value::Null);
         if !node_has_class(&hello, &class) {
-            return Err(ApiError::new(StatusCode::CONFLICT, "UNSUPPORTED", format!("the node no longer offers {class}")));
+            return Err(ApiError::new(StatusCode::CONFLICT, Kind::Unsupported, format!("the node no longer offers {class}")));
         }
         if egress && !node_has_egress(&hello, &class) {
-            return Err(ApiError::new(StatusCode::CONFLICT, "UNSUPPORTED", format!("the node no longer has egress for {class}")));
+            return Err(ApiError::new(StatusCode::CONFLICT, Kind::Unsupported, format!("the node no longer has egress for {class}")));
         }
         // What the node holds for machines not yet forgotten, against what
         // it said it has.
@@ -169,7 +174,7 @@ async fn create(
             used.get::<i64, _>(i).checked_add(add).is_none_or(|n| n > cap[key].as_i64().unwrap_or(0))
         };
         if over(0, 1, "machines") || over(1, vcpus, "vcpus") || over(2, memory, "memory_bytes") || over(3, disk, "disk_bytes") {
-            return Err(ApiError::new(StatusCode::CONFLICT, "NO_CAPACITY", "the node has no room for this machine"));
+            return Err(ApiError::new(StatusCode::CONFLICT, Kind::NoCapacity, "the node has no room for this machine"));
         }
         let id = new_id("mch");
         let now = now_ms();
@@ -191,7 +196,7 @@ async fn create(
             "INSERT INTO machines (id, project, name, template, image, runtime_class, vcpus, memory_bytes, disk_bytes, \
              node, desired, generation, egress_principal, phase, observed_generation, error, declaration_error, \
              rejected_generation, forgotten, created_ms, updated_ms, network, egress) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, 'pending', 0, NULL, NULL, 0, 0, $13, $13, $14, $15)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $16, 0, NULL, NULL, 0, 0, $13, $13, $14, $15)",
         )
         .bind(&id)
         .bind(&project)
@@ -203,21 +208,22 @@ async fn create(
         .bind(memory)
         .bind(disk)
         .bind(&node)
-        .bind(want)
+        .bind(want.as_str())
         // Recorded now, used from stage 1e (ADR 5).
         .bind(&caller.authority)
         .bind(now)
-        .bind(&network)
+        .bind(network.as_str())
         .bind(fields.as_ref().map(|f| serde_json::to_string(f).expect("JSON")))
+        .bind(Phase::Pending.as_str())
         .execute(&mut **tx)
         .await;
         if let Err(e) = r {
             if crate::db::is_unique_violation(&e) {
-                return Err(ApiError::conflict("ALREADY_EXISTS", "a machine in this project has this name"));
+                return Err(ApiError::conflict(Kind::AlreadyExists, "a machine in this project has this name"));
             }
             return Err(e.into());
         }
-        emit(tx, Some(&project), "machine.created", &id,
+        emit(tx, Some(&project), EventKind::MachineCreated, &id,
              json!({"desired_state": want, "generation": 1, "network": network, "egress": fields, "egress_version": version}),
              &caller.actor()).await?;
         let m = sqlx::query("SELECT * FROM machines WHERE id = $1").bind(&id).fetch_one(&mut **tx).await?;
@@ -232,7 +238,7 @@ async fn list(
     caller: Caller,
     Path(p): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
-    let project = project(&s.db, &caller, &p, "machines:read").await?;
+    let project = project(&s.db, &caller, &p, Scope::MachinesRead).await?;
     let rows = sqlx::query(
         "SELECT * FROM machines WHERE project = $1 AND forgotten = 0 ORDER BY created_ms",
     )
@@ -249,7 +255,7 @@ async fn show(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
-    let r = owned(&s, &caller, "machines", &id, "machines:read").await?;
+    let r = owned(&s, &caller, Table::Machines, &id, Scope::MachinesRead).await?;
     Ok(axum::Json(machine_json(&r)))
 }
 
@@ -260,9 +266,9 @@ async fn set_desired(
     caller: &Caller,
     headers: &HeaderMap,
     id: &str,
-    want: &'static str,
+    want: Desired,
 ) -> ApiResult<Value> {
-    let r = owned(s, caller, "machines", id, "machines:write").await?;
+    let r = owned(s, caller, Table::Machines, id, Scope::MachinesWrite).await?;
     let project: String = r.get("project");
     let if_match: Option<i64> = match headers.get(axum::http::header::IF_MATCH) {
         None => None,
@@ -285,19 +291,20 @@ async fn set_desired(
     {
         return Err(ApiError::new(
             StatusCode::PRECONDITION_FAILED,
-            "GENERATION_MISMATCH",
+            Kind::GenerationMismatch,
             "the machine changed since",
         )
         .with("generation", generation));
     }
-    if cur_desired == "deleted" && want != "deleted" {
+    let cur_desired = Desired::parse(&cur_desired);
+    if cur_desired == Some(Desired::Deleted) && want != Desired::Deleted {
         return Err(ApiError::precondition("the machine is being deleted"));
     }
-    if cur_desired != want {
+    if cur_desired != Some(want) {
         let changed = sqlx::query(
             "UPDATE machines SET desired = $1, generation = generation + 1, updated_ms = $2 WHERE id = $3 AND generation = $4",
         )
-        .bind(want)
+        .bind(want.as_str())
         .bind(now_ms())
         .bind(id)
         .bind(generation)
@@ -307,14 +314,14 @@ async fn set_desired(
         if changed == 0 {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
-                "GENERATION_MISMATCH",
+                Kind::GenerationMismatch,
                 "the machine changed meanwhile; retry",
             ));
         }
         emit(
             &mut tx,
             Some(&project),
-            "machine.desired",
+            EventKind::MachineDesired,
             id,
             json!({"desired_state": want, "generation": generation + 1}),
             &caller.actor(),
@@ -355,6 +362,6 @@ async fn delete(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Reply> {
-    let m = set_desired(&s, &caller, &headers, &id, "deleted").await?;
+    let m = set_desired(&s, &caller, &headers, &id, Desired::Deleted).await?;
     Ok(Reply(StatusCode::ACCEPTED, m))
 }

@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 use sqlx::Row;
 
 use super::{AppState, Begun, Reply, check_name, field, idempotent, project};
-use crate::auth::{Caller, Role};
+use crate::auth::{Caller, Role, Scope};
 use crate::db::now_ms;
-use crate::error::{ApiError, ApiResult};
-use crate::events::emit;
+use crate::error::{ApiError, ApiResult, Kind};
+use crate::events::{EventKind, emit};
 use crate::ids::new_id;
 
 pub fn routes() -> Router<AppState> {
@@ -52,7 +52,7 @@ async fn create(
         if let Err(e) = r {
             if crate::db::is_unique_violation(&e) {
                 return Err(ApiError::conflict(
-                    "ALREADY_EXISTS",
+                    Kind::AlreadyExists,
                     "a project has this name",
                 ));
             }
@@ -61,7 +61,7 @@ async fn create(
         emit(
             tx,
             Some(&id),
-            "project.created",
+            EventKind::ProjectCreated,
             &id,
             json!({"name": name}),
             &caller.actor(),
@@ -74,7 +74,7 @@ async fn create(
 }
 
 async fn list(State(s): State<AppState>, caller: Caller) -> ApiResult<axum::Json<Value>> {
-    caller.require_scope("machines:read")?;
+    caller.require_scope(Scope::MachinesRead)?;
     let mut out = vec![];
     for id in caller.visible_projects(&s.db).await? {
         if let Some(r) = sqlx::query("SELECT id, name FROM projects WHERE id = $1")
@@ -93,7 +93,7 @@ async fn show(
     caller: Caller,
     Path(p): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
-    let id = project(&s.db, &caller, &p, "machines:read").await?;
+    let id = project(&s.db, &caller, &p, Scope::MachinesRead).await?;
     let r = sqlx::query("SELECT id, name, default_profile, created_ms FROM projects WHERE id = $1")
         .bind(&id)
         .fetch_one(&s.db.pool)
@@ -119,7 +119,7 @@ async fn change(
     Path(p): Path<String>,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<axum::Json<Value>> {
-    let id = project(&s.db, &caller, &p, "projects:admin").await?;
+    let id = project(&s.db, &caller, &p, Scope::ProjectsAdmin).await?;
     if let Some(obj) = body.as_object()
         && let Some(k) = obj.keys().find(|k| *k != "default_profile")
     {
@@ -128,12 +128,16 @@ async fn change(
     let profile = super::opt_field(&body, "default_profile")?.map(str::to_owned);
     let mut tx = s.db.begin().await?;
     if let Some(name) = &profile {
-        let found = sqlx::query("SELECT name FROM egress_resources WHERE kind = 'profiles' AND name = $1")
-            .bind(name)
-            .fetch_optional(&mut *tx)
-            .await?;
+        let found =
+            sqlx::query("SELECT name FROM egress_resources WHERE kind = 'profiles' AND name = $1")
+                .bind(name)
+                .fetch_optional(&mut *tx)
+                .await?;
         if found.is_none() {
-            return Err(ApiError::invalid("default_profile", "no such egress profile"));
+            return Err(ApiError::invalid(
+                "default_profile",
+                "no such egress profile",
+            ));
         }
     }
     sqlx::query("UPDATE projects SET default_profile = $1 WHERE id = $2")
@@ -144,7 +148,7 @@ async fn change(
     emit(
         &mut tx,
         Some(&id),
-        "project.changed",
+        EventKind::ProjectChanged,
         &id,
         json!({"default_profile": profile}),
         &caller.actor(),
@@ -164,7 +168,7 @@ async fn members(
     caller: Caller,
     Path(p): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
-    let id = project(&s.db, &caller, &p, "machines:read").await?;
+    let id = project(&s.db, &caller, &p, Scope::MachinesRead).await?;
     let rows =
         sqlx::query("SELECT principal, role FROM members WHERE project = $1 ORDER BY principal")
             .bind(&id)
@@ -185,7 +189,7 @@ async fn set_member(
     Path((p, principal)): Path<(String, String)>,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<axum::Json<Value>> {
-    let project = project(&s.db, &caller, &p, "projects:admin").await?;
+    let project = project(&s.db, &caller, &p, Scope::ProjectsAdmin).await?;
     let role = Role::parse(field(&body, "role")?)
         .ok_or_else(|| ApiError::invalid("role", "viewer, member or admin"))?;
     let mut tx = s.db.begin().await?;
@@ -210,7 +214,7 @@ async fn set_member(
     emit(
         &mut tx,
         Some(&project),
-        "project.member_set",
+        EventKind::ProjectMemberSet,
         &who,
         json!({"role": role}),
         &caller.actor(),
@@ -226,7 +230,7 @@ async fn remove_member(
     caller: Caller,
     Path((p, principal)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
-    let project = project(&s.db, &caller, &p, "projects:admin").await?;
+    let project = project(&s.db, &caller, &p, Scope::ProjectsAdmin).await?;
     let mut tx = s.db.begin().await?;
     // A personal Credential works only while its owner is in the machine's project (ADR 5).
     crate::egress::bump(&mut tx).await?;
@@ -248,7 +252,7 @@ async fn remove_member(
     emit(
         &mut tx,
         Some(&project),
-        "project.member_removed",
+        EventKind::ProjectMemberRemoved,
         &who,
         json!({}),
         &caller.actor(),

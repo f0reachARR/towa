@@ -9,6 +9,23 @@
 pub mod data_token;
 pub mod reference;
 
+/// Capabilities a node and its runtime classes report in `Hello` (an open set: a peer may
+/// report names this version does not know).
+pub mod capability {
+    /// The node: OCI images can be imported.
+    pub const IMAGE_IMPORT_OCI: &str = "image.import.oci";
+    /// The node: exec with a terminal on the data plane.
+    pub const DATA_EXEC_TTY: &str = "data.exec.tty";
+    /// The node: files on the data plane.
+    pub const DATA_FILES: &str = "data.files";
+    /// The node: kanata is configured (stage 1e).
+    pub const EGRESS: &str = "egress";
+    /// A runtime class: machines with managed egress.
+    pub const CLASS_EGRESS_MANAGED: &str = "egress.managed";
+    /// A runtime class: machines can be suspended.
+    pub const CLASS_SUSPEND: &str = "suspend";
+}
+
 pub mod v1 {
     tonic::include_proto!("towa.node.v1");
 

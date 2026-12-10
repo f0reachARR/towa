@@ -78,7 +78,12 @@ impl DataService {
     }
 
     /// The token allows `op` on `machine` of this node.
-    fn authorize(&self, metadata: &MetadataMap, machine: &str, op: &str) -> Result<(), Status> {
+    fn authorize(
+        &self,
+        metadata: &MetadataMap,
+        machine: &str,
+        op: data_token::Op,
+    ) -> Result<(), Status> {
         let unauthenticated =
             |m: String| -> Status { ErrorDetail::new(ErrorKind::Unauthenticated, m).into() };
         let given = metadata
@@ -95,7 +100,7 @@ impl DataService {
             now_ms(),
         )
         .map_err(|r| unauthenticated(r.to_string()))?;
-        tracing::info!(machine, op, token = %claims.token, authority = %claims.authority, "data plane stream");
+        tracing::info!(machine, op = %op, token = %claims.token, authority = %claims.authority, "data plane stream");
         Ok(())
     }
 
@@ -277,7 +282,7 @@ impl data_server::Data for DataService {
             Some(exec_request::Msg::Attach(a)) => (a.machine_id.clone(), a.tty.is_some()),
             _ => return Err(invalid("the first message must be start or attach")),
         };
-        self.authorize(&metadata, &machine_id, "exec")?;
+        self.authorize(&metadata, &machine_id, data_token::Op::Exec)?;
         let opened = self.open(&machine_id)?;
         let mut first = first.expect("matched above");
 
@@ -360,7 +365,7 @@ impl data_server::Data for DataService {
     ) -> Result<Response<FileStream>, Status> {
         let metadata = req.metadata().clone();
         let r = req.into_inner();
-        self.authorize(&metadata, &r.machine_id, "files")?;
+        self.authorize(&metadata, &r.machine_id, data_token::Op::Files)?;
         let opened = self.open(&r.machine_id)?;
         let (mut client, _) = self.guest(&r.machine_id, Some("files")).await?;
         let mut from = client
@@ -405,7 +410,7 @@ impl data_server::Data for DataService {
         else {
             return Err(invalid("the first message must be the header"));
         };
-        self.authorize(&metadata, &h.machine_id, "files")?;
+        self.authorize(&metadata, &h.machine_id, data_token::Op::Files)?;
         let _opened = self.open(&h.machine_id)?;
         let (mut client, _) = self.guest(&h.machine_id, Some("files")).await?;
         let (tx, rx) = mpsc::channel(4);
@@ -475,7 +480,7 @@ impl data_server::Data for DataService {
     async fn stat_file(&self, req: Request<StatFileRequest>) -> Result<Response<FileInfo>, Status> {
         let metadata = req.metadata().clone();
         let r = req.into_inner();
-        self.authorize(&metadata, &r.machine_id, "files")?;
+        self.authorize(&metadata, &r.machine_id, data_token::Op::Files)?;
         let _opened = self.open(&r.machine_id)?;
         let (mut client, _) = self.guest(&r.machine_id, Some("files")).await?;
         let info = client

@@ -15,6 +15,35 @@ const VERSION: u32 = 1;
 /// How far apart the clocks of towa-api and towa-node may be.
 pub const SKEW_MS: i64 = 30_000;
 
+/// What a data plane token may allow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// Exec and PTY sessions.
+    Exec,
+    Files,
+}
+
+impl Op {
+    pub const ALL: &'static [Op] = &[Op::Exec, Op::Files];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Op::Exec => "exec",
+            Op::Files => "files",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Op> {
+        Op::ALL.iter().copied().find(|o| o.as_str() == s)
+    }
+}
+
+impl std::fmt::Display for Op {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// What a token allows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claims {
@@ -23,7 +52,7 @@ pub struct Claims {
     pub machine: String,
     /// The node's `node_id`: a token for one node is no good on another.
     pub node: String,
-    /// "exec" (exec and PTY sessions), "files".
+    /// [`Op`]s, as strings: one this version does not know allows nothing here.
     pub ops: Vec<String>,
     /// Until when a stream may be opened (ms since the epoch). Open streams
     /// are not cut when it passes.
@@ -35,12 +64,12 @@ pub struct Claims {
 }
 
 impl Claims {
-    pub fn new(machine: &str, node: &str, ops: &[&str], now_ms: i64, ttl_ms: i64) -> Self {
+    pub fn new(machine: &str, node: &str, ops: &[Op], now_ms: i64, ttl_ms: i64) -> Self {
         Claims {
             v: VERSION,
             machine: machine.into(),
             node: node.into(),
-            ops: ops.iter().map(|s| s.to_string()).collect(),
+            ops: ops.iter().map(|o| o.as_str().to_owned()).collect(),
             exp: now_ms + ttl_ms,
             iat: now_ms,
             token: String::new(),
@@ -66,7 +95,7 @@ pub enum Refusal {
     Expired,
     OtherNode,
     OtherMachine,
-    NotAllowed(String),
+    NotAllowed(Op),
 }
 
 impl std::fmt::Display for Refusal {
@@ -89,7 +118,7 @@ pub fn verify(
     token: &str,
     node: &str,
     machine: &str,
-    op: &str,
+    op: Op,
     now_ms: i64,
 ) -> Result<Claims, Refusal> {
     let rest = token.strip_prefix(PREFIX).ok_or(Refusal::Malformed)?;
@@ -117,8 +146,8 @@ pub fn verify(
     if c.machine != machine {
         return Err(Refusal::OtherMachine);
     }
-    if !c.ops.iter().any(|o| o == op) {
-        return Err(Refusal::NotAllowed(op.into()));
+    if !c.ops.iter().any(|o| o == op.as_str()) {
+        return Err(Refusal::NotAllowed(op));
     }
     Ok(c)
 }
@@ -152,29 +181,29 @@ mod tests {
         let key = SigningKey::from_bytes(&[7; 32]);
         let other = SigningKey::from_bytes(&[8; 32]);
         let keys = [key.verifying_key()];
-        let t = sign(&key, &Claims::new("m", "n", &["exec"], 1000, 60_000));
-        assert!(verify(&keys, &t, "n", "m", "exec", 1000).is_ok());
+        let t = sign(&key, &Claims::new("m", "n", &[Op::Exec], 1000, 60_000));
+        assert!(verify(&keys, &t, "n", "m", Op::Exec, 1000).is_ok());
         assert_eq!(
-            verify(&keys, &t, "n", "m", "files", 1000),
-            Err(Refusal::NotAllowed("files".into()))
+            verify(&keys, &t, "n", "m", Op::Files, 1000),
+            Err(Refusal::NotAllowed(Op::Files))
         );
         assert_eq!(
-            verify(&keys, &t, "x", "m", "exec", 1000),
+            verify(&keys, &t, "x", "m", Op::Exec, 1000),
             Err(Refusal::OtherNode)
         );
         assert_eq!(
-            verify(&keys, &t, "n", "x", "exec", 1000),
+            verify(&keys, &t, "n", "x", Op::Exec, 1000),
             Err(Refusal::OtherMachine)
         );
-        assert!(verify(&keys, &t, "n", "m", "exec", 61_000 + SKEW_MS).is_ok());
+        assert!(verify(&keys, &t, "n", "m", Op::Exec, 61_000 + SKEW_MS).is_ok());
         assert_eq!(
-            verify(&keys, &t, "n", "m", "exec", 61_001 + SKEW_MS),
+            verify(&keys, &t, "n", "m", Op::Exec, 61_001 + SKEW_MS),
             Err(Refusal::Expired)
         );
         // Another key's, or changed after signing.
-        let forged = sign(&other, &Claims::new("m", "n", &["exec"], 1000, 60_000));
+        let forged = sign(&other, &Claims::new("m", "n", &[Op::Exec], 1000, 60_000));
         assert_eq!(
-            verify(&keys, &forged, "n", "m", "exec", 1000),
+            verify(&keys, &forged, "n", "m", Op::Exec, 1000),
             Err(Refusal::BadSignature)
         );
         let (body, sig) = t.strip_prefix(PREFIX).unwrap().split_once('.').unwrap();
@@ -185,16 +214,16 @@ mod tests {
             B64.encode(serde_json::to_vec(&c).unwrap())
         );
         assert_eq!(
-            verify(&keys, &changed, "n", "other", "exec", 1000),
+            verify(&keys, &changed, "n", "other", Op::Exec, 1000),
             Err(Refusal::BadSignature)
         );
         assert_eq!(
-            verify(&keys, "towa_dp_x", "n", "m", "exec", 1000),
+            verify(&keys, "towa_dp_x", "n", "m", Op::Exec, 1000),
             Err(Refusal::Malformed)
         );
         // Keys round-trip through their config form.
         let pk = parse_public_key(&public_key_string(&key.verifying_key())).unwrap();
-        assert!(verify(&[pk], &t, "n", "m", "exec", 1000).is_ok());
+        assert!(verify(&[pk], &t, "n", "m", Op::Exec, 1000).is_ok());
         let sk = parse_signing_key(&signing_key_string(&key)).unwrap();
         assert_eq!(sk.to_bytes(), key.to_bytes());
     }

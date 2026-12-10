@@ -198,7 +198,7 @@ async fn files_are_written_whole_and_read_in_parts() {
 /// this operation, signed by towa-api's key, not expired.
 #[tokio::test]
 async fn the_data_plane_takes_only_tokens_meant_for_it() {
-    use towa_node_proto::data_token::{Claims, sign};
+    use towa_node_proto::data_token::{Claims, Op, sign};
     let mut h = Harness::new().await;
     running_machine(&mut h, "m").await;
     running_machine(&mut h, "other").await;
@@ -212,29 +212,29 @@ async fn the_data_plane_takes_only_tokens_meant_for_it() {
     let cases = [
         (
             "another machine's",
-            sign(&key, &Claims::new("other", &node, &["exec"], now, 60_000)),
+            sign(&key, &Claims::new("other", &node, &[Op::Exec], now, 60_000)),
         ),
         (
             "another node's",
             sign(
                 &key,
-                &Claims::new("m", "not-this-node", &["exec"], now, 60_000),
+                &Claims::new("m", "not-this-node", &[Op::Exec], now, 60_000),
             ),
         ),
         (
             "expired",
             sign(
                 &key,
-                &Claims::new("m", &node, &["exec"], now - 120_000, 60_000),
+                &Claims::new("m", &node, &[Op::Exec], now - 120_000, 60_000),
             ),
         ),
         (
             "for files only",
-            sign(&key, &Claims::new("m", &node, &["files"], now, 60_000)),
+            sign(&key, &Claims::new("m", &node, &[Op::Files], now, 60_000)),
         ),
         (
             "signed by another key",
-            sign(&forger, &Claims::new("m", &node, &["exec"], now, 60_000)),
+            sign(&forger, &Claims::new("m", &node, &[Op::Exec], now, 60_000)),
         ),
     ];
     for (what, t) in cases {
@@ -245,7 +245,7 @@ async fn the_data_plane_takes_only_tokens_meant_for_it() {
         assert_eq!(e.kind(), ErrorKind::Unauthenticated, "{what}");
     }
     // Files need "files".
-    let exec_only = sign(&key, &Claims::new("m", &node, &["exec"], now, 60_000));
+    let exec_only = sign(&key, &Claims::new("m", &node, &[Op::Exec], now, 60_000));
     let mut req = tonic::Request::new(towa_node_proto::v1::StatFileRequest {
         machine_id: "m".into(),
         path: "/".into(),
@@ -258,7 +258,7 @@ async fn the_data_plane_takes_only_tokens_meant_for_it() {
     assert_eq!(e.kind(), ErrorKind::Unauthenticated);
 
     // A stream opened before its token expired stays open past it.
-    let short = sign(&key, &Claims::new("m", &node, &["exec"], now, 1));
+    let short = sign(&key, &Claims::new("m", &node, &[Op::Exec], now, 1));
     let mut s = open_with(&mut h.data, Some(&short), start("m", &["cat"]))
         .await
         .unwrap();

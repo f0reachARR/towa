@@ -15,7 +15,7 @@ use sqlx::Row;
 use towa_node_proto::v1::{EgressRulesetRef, MachineEgress};
 
 use crate::db::{Tx, now_ms};
-use crate::error::{ApiError, ApiResult};
+use crate::error::{ApiError, ApiResult, Kind};
 
 /// What kanata's validation needs to know of the nodes' kanata: the same as their settings
 /// files say, or towa-api accepts what the nodes refuse (or the other way round).
@@ -50,12 +50,36 @@ impl Settings {
     }
 }
 
-/// The kinds of operator resources, by their path segment and kanata's section.
-pub const KINDS: &[(&str, &str)] = &[
-    ("secret-sources", "secret_sources"),
-    ("rulesets", "rulesets"),
-    ("profiles", "profiles"),
-];
+crate::str_enum! {
+    /// The kinds of operator resources, spelled as in their paths (`/v1/egress/<kind>`) and
+    /// the database.
+    pub enum ResourceKind {
+        SecretSources = "secret-sources",
+        Rulesets = "rulesets",
+        Profiles = "profiles",
+    }
+}
+
+impl ResourceKind {
+    /// Its section in kanata's configuration.
+    pub fn section(self) -> &'static str {
+        match self {
+            ResourceKind::SecretSources => "secret_sources",
+            ResourceKind::Rulesets => "rulesets",
+            ResourceKind::Profiles => "profiles",
+        }
+    }
+}
+
+crate::str_enum! {
+    /// A template's and a machine's network.
+    pub enum Network {
+        /// No network devices (stage 1a on).
+        None = "none",
+        /// Out through kanata only.
+        Egress = "egress",
+    }
+}
 
 /// A machine's egress field (ADR 5): three explicit references.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -101,8 +125,8 @@ pub struct Grant {
 /// Everything an assembled configuration depends on.
 #[derive(Clone, Debug, Default)]
 pub struct World {
-    /// kanata section → name → body.
-    pub resources: BTreeMap<&'static str, BTreeMap<String, Value>>,
+    /// kind → name → kanata's body.
+    pub resources: BTreeMap<ResourceKind, BTreeMap<String, Value>>,
     pub credentials: BTreeMap<String, Credential>,
     /// Machines with egress not forgotten yet.
     pub machines: BTreeMap<String, Machine>,
@@ -142,25 +166,23 @@ pub async fn version(conn: &mut sqlx::AnyConnection) -> Result<i64, sqlx::Error>
 impl World {
     pub async fn load(conn: &mut sqlx::AnyConnection) -> ApiResult<World> {
         let mut w = World::default();
-        for (_, section) in KINDS {
-            w.resources.insert(section, BTreeMap::new());
+        for kind in ResourceKind::ALL {
+            w.resources.insert(*kind, BTreeMap::new());
         }
         for r in sqlx::query("SELECT kind, name, body FROM egress_resources")
             .fetch_all(&mut *conn)
             .await?
         {
-            let kind: String = r.get(0);
-            if let Some((_, section)) = KINDS.iter().find(|(k, _)| *k == kind) {
-                let body = serde_json::from_str(&r.get::<String, _>(2)).map_err(ApiError::internal)?;
-                w.resources
-                    .get_mut(section)
-                    .expect("every kind")
-                    .insert(r.get(1), body);
+            if let Some(kind) = ResourceKind::parse(&r.get::<String, _>(0)) {
+                let body =
+                    serde_json::from_str(&r.get::<String, _>(2)).map_err(ApiError::internal)?;
+                w.resources.entry(kind).or_default().insert(r.get(1), body);
             }
         }
-        for r in sqlx::query("SELECT id, owner, project, source, ref, slot, revoked FROM credentials")
-            .fetch_all(&mut *conn)
-            .await?
+        for r in
+            sqlx::query("SELECT id, owner, project, source, ref, slot, revoked FROM credentials")
+                .fetch_all(&mut *conn)
+                .await?
         {
             w.credentials.insert(
                 r.get(0),
@@ -176,8 +198,9 @@ impl World {
         }
         for r in sqlx::query(
             "SELECT id, node, project, egress_principal, egress FROM machines \
-             WHERE network = 'egress' AND forgotten = 0",
+             WHERE network = $1 AND forgotten = 0",
         )
+        .bind(Network::Egress.as_str())
         .fetch_all(&mut *conn)
         .await?
         {
@@ -209,7 +232,8 @@ impl World {
                 r.get(0),
                 Grant {
                     machine: r.get(1),
-                    allow: serde_json::from_str(&r.get::<String, _>(2)).map_err(ApiError::internal)?,
+                    allow: serde_json::from_str(&r.get::<String, _>(2))
+                        .map_err(ApiError::internal)?,
                     expires_ms: r.get(3),
                 },
             );
@@ -233,6 +257,12 @@ impl World {
             }
         }
         Ok(w)
+    }
+
+    /// The resources of a kind.
+    pub fn of(&self, kind: ResourceKind) -> &BTreeMap<String, Value> {
+        static EMPTY: BTreeMap<String, Value> = BTreeMap::new();
+        self.resources.get(&kind).unwrap_or(&EMPTY)
     }
 
     /// Whether a machine may use a Credential now (ADR 5): neither revoked nor its owner
@@ -302,14 +332,10 @@ impl World {
                 },
             );
         }
-        let section = |s: &str| self.resources.get(s).cloned().unwrap_or_default();
         let all = node.is_none();
-        let profile_bodies = section("profiles");
+        let profile_bodies = self.of(ResourceKind::Profiles);
         for p in &profiles {
-            if let Some(names) = profile_bodies
-                .get(p)
-                .and_then(|b| b["rulesets"].as_array())
-            {
+            if let Some(names) = profile_bodies.get(p).and_then(|b| b["rulesets"].as_array()) {
                 rulesets.extend(names.iter().filter_map(|n| n.as_str().map(str::to_owned)));
             }
         }
@@ -320,20 +346,31 @@ impl World {
             sources.insert(c.source.clone());
             secret_map.insert(cid.clone(), json!({"source": c.source, "ref": c.reference}));
         }
-        let pick = |s: &str, names: &BTreeSet<String>| -> Map<String, Value> {
-            section(s)
-                .into_iter()
-                .filter(|(n, _)| all || names.contains(n))
+        let pick = |k: ResourceKind, names: &BTreeSet<String>| -> Map<String, Value> {
+            self.of(k)
+                .iter()
+                .filter(|(n, _)| all || names.contains(*n))
+                .map(|(n, b)| (n.clone(), b.clone()))
                 .collect()
         };
-        let mut ruleset_map = pick("rulesets", &rulesets);
+        let mut ruleset_map = pick(ResourceKind::Rulesets, &rulesets);
         ruleset_map.extend(grant_rulesets);
+        let sources = pick(ResourceKind::SecretSources, &sources);
+        let profiles = pick(ResourceKind::Profiles, &profiles);
+        out.shared.insert(
+            ResourceKind::SecretSources.section().into(),
+            Value::Object(sources),
+        );
         out.shared
-            .insert("secret_sources".into(), Value::Object(pick("secret_sources", &sources)));
-        out.shared.insert("secrets".into(), Value::Object(secret_map));
-        out.shared.insert("rulesets".into(), Value::Object(ruleset_map));
-        out.shared
-            .insert("profiles".into(), Value::Object(pick("profiles", &profiles)));
+            .insert("secrets".into(), Value::Object(secret_map));
+        out.shared.insert(
+            ResourceKind::Rulesets.section().into(),
+            Value::Object(ruleset_map),
+        );
+        out.shared.insert(
+            ResourceKind::Profiles.section().into(),
+            Value::Object(profiles),
+        );
         out
     }
 }
@@ -350,7 +387,8 @@ impl Assembly {
             .enumerate()
             .map(|(i, (id, m))| {
                 let addr = std::net::Ipv4Addr::from(0x0a00_0001u32 + i as u32);
-                let mut c = json!({"name": id, "source": format!("{addr}/32"), "profile": m.profile});
+                let mut c =
+                    json!({"name": id, "source": format!("{addr}/32"), "profile": m.profile});
                 if !m.rulesets.is_empty() {
                     c["rulesets"] = json!(m.rulesets.iter().map(|r| &r.name).collect::<Vec<_>>());
                 }
@@ -372,7 +410,11 @@ const REFUSED_WARNINGS: &[&str] = &["inject-overlap", "rewrite-overlap", "rewrit
 fn compile(w: &World, settings: &Settings) -> ApiResult<kanata_policy::Snapshot> {
     let text = w.assemble(None).kanata_json().to_string();
     let config = kanata_policy::Config::from_json(text.as_bytes()).map_err(|e| {
-        ApiError::new(StatusCode::BAD_REQUEST, "EGRESS_INVALID", format!("kanata cannot read the configuration: {e}"))
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            Kind::EgressInvalid,
+            format!("kanata cannot read the configuration: {e}"),
+        )
     })?;
     let (snapshot, report) = kanata_policy::compile(&config, &settings.policy());
     let refused: Vec<&kanata_policy::Issue> = report
@@ -389,10 +431,13 @@ fn compile(w: &World, settings: &Settings) -> ApiResult<kanata_policy::Snapshot>
         Some(s) if refused.is_empty() => Ok(s),
         _ => Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "EGRESS_INVALID",
+            Kind::EgressInvalid,
             "kanata's validation refused the egress configuration",
         )
-        .with("issues", serde_json::to_value(&refused).map_err(ApiError::internal)?)),
+        .with(
+            "issues",
+            serde_json::to_value(&refused).map_err(ApiError::internal)?,
+        )),
     }
 }
 
@@ -407,10 +452,13 @@ pub fn validate(old: &World, new: &World, settings: &Settings, reach: bool) -> A
         if !growth.is_empty() {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
-                "REACH_GROWTH",
+                Kind::ReachGrowth,
                 "secrets would reach more destinations: send again with confirm_reach_growth",
             )
-            .with("reach_growth", serde_json::to_value(&growth).map_err(ApiError::internal)?));
+            .with(
+                "reach_growth",
+                serde_json::to_value(&growth).map_err(ApiError::internal)?,
+            ));
         }
     }
     Ok(())
@@ -423,11 +471,11 @@ mod tests {
     fn world() -> World {
         let mut w = World::default();
         w.resources.insert(
-            "secret_sources",
+            ResourceKind::SecretSources,
             [("env".to_owned(), json!({"type": "env"}))].into(),
         );
         w.resources.insert(
-            "rulesets",
+            ResourceKind::Rulesets,
             [
                 (
                     "web".to_owned(),
@@ -442,7 +490,7 @@ mod tests {
             .into(),
         );
         w.resources.insert(
-            "profiles",
+            ResourceKind::Profiles,
             [("web".to_owned(), json!({"rulesets": ["web"]}))].into(),
         );
         w.credentials.insert(
@@ -485,7 +533,11 @@ mod tests {
         let w = world();
         let a = w.assemble(Some("nod_1"));
         assert_eq!(a.machines["mch_1"].secrets["web.token"], "cred_a");
-        assert!(a.shared["rulesets"].get("other").is_none(), "{:?}", a.shared);
+        assert!(
+            a.shared["rulesets"].get("other").is_none(),
+            "{:?}",
+            a.shared
+        );
         assert_eq!(a.shared["secrets"]["cred_a"]["ref"], "KANATA_SECRET_A");
         let none = w.assemble(Some("nod_2"));
         assert!(none.machines.is_empty());
@@ -512,7 +564,7 @@ mod tests {
         let mut new = old.clone();
         new.machines.get_mut("mch_1").unwrap().fields.profile = "missing".into();
         let e = validate(&old, &new, &settings(), false).unwrap_err();
-        assert_eq!(e.kind, "EGRESS_INVALID", "{e:?}");
+        assert_eq!(e.kind, Kind::EgressInvalid, "{e:?}");
 
         // The same header of the same host, written by two rulesets of one machine.
         let mut new = old.clone();
@@ -521,20 +573,31 @@ mod tests {
             "slots": {"token": {"placeholder": "dup_{id}"}},
             "inject": [{"slot": "token", "hosts": ["api.example.com"], "header": "authorization", "mode": "set"}],
         });
-        new.resources.get_mut("rulesets").unwrap().insert("dup".into(), dup);
+        new.resources
+            .get_mut(&ResourceKind::Rulesets)
+            .unwrap()
+            .insert("dup".into(), dup);
         let m = new.machines.get_mut("mch_1").unwrap();
         m.fields.rulesets = vec!["dup".into()];
-        m.fields.credentials.insert("dup.token".into(), "cred_a".into());
+        m.fields
+            .credentials
+            .insert("dup.token".into(), "cred_a".into());
         let e = validate(&old, &new, &settings(), false).unwrap_err();
-        assert_eq!(e.kind, "EGRESS_INVALID", "{e:?}");
-        assert!(e.details["issues"].to_string().contains("inject-overlap"), "{e:?}");
+        assert_eq!(e.kind, Kind::EgressInvalid, "{e:?}");
+        assert!(
+            e.details["issues"].to_string().contains("inject-overlap"),
+            "{e:?}"
+        );
 
         // The token written to one more host.
         let mut new = old.clone();
-        new.resources.get_mut("rulesets").unwrap().get_mut("web").unwrap()["inject"][0]["hosts"] =
-            json!(["api.example.com", "evil.example"]);
+        new.resources
+            .get_mut(&ResourceKind::Rulesets)
+            .unwrap()
+            .get_mut("web")
+            .unwrap()["inject"][0]["hosts"] = json!(["api.example.com", "evil.example"]);
         let e = validate(&old, &new, &settings(), true).unwrap_err();
-        assert_eq!(e.kind, "REACH_GROWTH", "{e:?}");
+        assert_eq!(e.kind, Kind::ReachGrowth, "{e:?}");
         validate(&old, &new, &settings(), false).unwrap();
     }
 }

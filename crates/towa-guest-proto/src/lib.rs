@@ -6,6 +6,17 @@
 //! [`v1::ERROR_DOMAIN`] and whose `reason` is the [`v1::ErrorKind`] name
 //! without its prefix (for example `STALE_GENERATION`).
 
+/// Capabilities towa-guest-agent reports in `Hello` (an open set: an agent may report names
+/// this version does not know, and an older one lacks newer names).
+pub mod capability {
+    pub const EXEC: &str = "exec";
+    pub const EXEC_TTY: &str = "exec.tty";
+    pub const FILES: &str = "files";
+    pub const CONFIGURE: &str = "configure";
+    /// Configures the guest's network, DNS, kanata's CA and placeholders (stage 1e).
+    pub const EGRESS: &str = "egress";
+}
+
 pub mod v1 {
     tonic::include_proto!("towa.guest.v1");
 

@@ -4,10 +4,17 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use towa_api::auth::{self, TokenSpec, authenticate, bootstrap};
+use towa_api::auth::{self, Scope, TokenSpec, authenticate, bootstrap};
 use towa_api::db::Db;
+use towa_api::error::Kind;
 
-fn scopes(s: &[&str]) -> BTreeSet<String> {
+fn scopes(s: &[&str]) -> BTreeSet<Scope> {
+    s.iter()
+        .map(|s| Scope::parse(s).expect("a scope"))
+        .collect()
+}
+
+fn set(s: &[&str]) -> BTreeSet<String> {
     s.iter().map(|s| s.to_string()).collect()
 }
 
@@ -24,7 +31,7 @@ async fn tokens_narrow_delegate_and_die_with_their_parent() {
     for (name, db, _d) in common::dbs().await {
         let (admin, root) = bootstrap(&db, "admin").await.unwrap();
         let c = authenticate(&db, &root.token).await.unwrap();
-        assert!(c.operator && c.has_scope("operator"), "{name}");
+        assert!(c.operator && c.has_scope(Scope::Operator), "{name}");
         assert_eq!(c.authority, admin);
 
         // A wrong secret, a malformed token.
@@ -38,7 +45,7 @@ async fn tokens_narrow_delegate_and_die_with_their_parent() {
             &root.token,
             TokenSpec {
                 scopes: scopes(&["machines:read", "tokens:write"]),
-                projects: Some(scopes(&["prj_a"])),
+                projects: Some(set(&["prj_a"])),
                 ..Default::default()
             },
         )
@@ -50,7 +57,7 @@ async fn tokens_narrow_delegate_and_die_with_their_parent() {
             scopes(&["machines:read", "tokens:write"]),
             "{name}"
         );
-        assert_eq!(n.projects, Some(scopes(&["prj_a"])));
+        assert_eq!(n.projects, Some(set(&["prj_a"])));
 
         // Cannot widen: a scope or a project it does not have.
         let e = issue(
@@ -63,19 +70,19 @@ async fn tokens_narrow_delegate_and_die_with_their_parent() {
         )
         .await
         .unwrap_err();
-        assert_eq!(e.kind, "INVALID_SPEC", "{name}");
+        assert_eq!(e.kind, Kind::InvalidSpec, "{name}");
         let e = issue(
             &db,
             &narrow,
             TokenSpec {
                 scopes: scopes(&["machines:read"]),
-                projects: Some(scopes(&["prj_b"])),
+                projects: Some(set(&["prj_b"])),
                 ..Default::default()
             },
         )
         .await
         .unwrap_err();
-        assert_eq!(e.kind, "INVALID_SPEC", "{name}");
+        assert_eq!(e.kind, Kind::InvalidSpec, "{name}");
         // No restriction asked: the parent's stays.
         let inherits = issue(
             &db,
@@ -89,12 +96,12 @@ async fn tokens_narrow_delegate_and_die_with_their_parent() {
         .unwrap();
         assert_eq!(
             authenticate(&db, &inherits).await.unwrap().projects,
-            Some(scopes(&["prj_a"]))
+            Some(set(&["prj_a"]))
         );
 
         // Delegation: a service holds the admin's narrowed authority.
         let mut tx = db.begin().await.unwrap();
-        let svc = auth::create_principal(&mut tx, "slack-bot", "service", false)
+        let svc = auth::create_principal(&mut tx, "slack-bot", auth::PrincipalKind::Service, false)
             .await
             .unwrap();
         tx.commit().await.unwrap();

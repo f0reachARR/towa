@@ -16,26 +16,38 @@ use sqlx::Row;
 use subtle::ConstantTimeEq;
 
 use crate::db::{Db, Tx, flag, now_ms};
-use crate::error::{ApiError, ApiResult};
+use crate::error::{ApiError, ApiResult, Kind};
 use crate::events::Actor;
 use crate::ids::{new_id, new_secret, sha256_hex};
 
-pub const SCOPES: &[&str] = &[
-    "machines:read",
-    "machines:write",
-    // Exec, PTY sessions and files in a machine: root in it, so apart from
-    // machines:write (docs/design/machine-ops.md).
-    "machines:exec",
-    "images:write",
-    "projects:admin",
-    "tokens:write",
-    // Revoking one's own Credentials (stage 1e). Registering them, and the egress resources,
-    // are an operator's (docs/design/egress.md).
-    "credentials:write",
-    // Grants: allow rules with an expiry, for a machine (a project admin's).
-    "egress:grant",
-    "operator",
-];
+crate::str_enum! {
+    /// What a token may do.
+    pub enum Scope {
+        MachinesRead = "machines:read",
+        MachinesWrite = "machines:write",
+        /// Exec, PTY sessions and files in a machine: root in it, so apart from
+        /// machines:write (docs/design/machine-ops.md).
+        MachinesExec = "machines:exec",
+        ImagesWrite = "images:write",
+        ProjectsAdmin = "projects:admin",
+        TokensWrite = "tokens:write",
+        /// Revoking one's own Credentials (stage 1e). Registering them, and the egress
+        /// resources, are an operator's (docs/design/egress.md).
+        CredentialsWrite = "credentials:write",
+        /// Grants: allow rules with an expiry, for a machine (a project admin's).
+        EgressGrant = "egress:grant",
+        Operator = "operator",
+    }
+}
+
+crate::str_enum! {
+    /// What a principal is.
+    pub enum PrincipalKind {
+        Human = "human",
+        Service = "service",
+        Agent = "agent",
+    }
+}
 
 /// A role in a project; each includes the ones before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -65,11 +77,16 @@ impl Role {
 }
 
 /// The role each scope needs in the project it acts on.
-pub fn role_for(scope: &str) -> Role {
+pub fn role_for(scope: Scope) -> Role {
     match scope {
-        "machines:read" => Role::Viewer,
-        "projects:admin" | "egress:grant" => Role::Admin,
-        _ => Role::Member,
+        Scope::MachinesRead => Role::Viewer,
+        Scope::ProjectsAdmin | Scope::EgressGrant => Role::Admin,
+        Scope::MachinesWrite
+        | Scope::MachinesExec
+        | Scope::ImagesWrite
+        | Scope::TokensWrite
+        | Scope::CredentialsWrite
+        | Scope::Operator => Role::Member,
     }
 }
 
@@ -80,7 +97,7 @@ pub struct Caller {
     pub authority: String,
     pub holder: String,
     pub operator: bool,
-    pub scopes: BTreeSet<String>,
+    pub scopes: BTreeSet<Scope>,
     /// None: every project the authority may use.
     pub projects: Option<BTreeSet<String>>,
     pub expires_ms: Option<i64>,
@@ -95,11 +112,16 @@ impl Caller {
         }
     }
 
-    pub fn has_scope(&self, scope: &str) -> bool {
-        self.scopes.contains(scope)
+    pub fn has_scope(&self, scope: Scope) -> bool {
+        self.scopes.contains(&scope)
     }
 
-    pub fn require_scope(&self, scope: &str) -> ApiResult<()> {
+    /// An operator acting as one: the scope, and an operator as the authority.
+    pub fn is_operator(&self) -> bool {
+        self.operator && self.has_scope(Scope::Operator)
+    }
+
+    pub fn require_scope(&self, scope: Scope) -> ApiResult<()> {
         if self.has_scope(scope) {
             Ok(())
         } else {
@@ -111,7 +133,7 @@ impl Caller {
 
     /// An operator's action: the scope, and an operator as the authority.
     pub fn require_operator(&self) -> ApiResult<()> {
-        self.require_scope("operator")?;
+        self.require_scope(Scope::Operator)?;
         if !self.operator {
             return Err(ApiError::denied("only an operator may do this"));
         }
@@ -133,7 +155,7 @@ impl Caller {
 
     /// `scope` in `project`: the token's scope and project restriction, and
     /// the authority's role there (operators have every role).
-    pub async fn require(&self, db: &Db, project: &str, scope: &str) -> ApiResult<()> {
+    pub async fn require(&self, db: &Db, project: &str, scope: Scope) -> ApiResult<()> {
         self.require_scope(scope)?;
         if let Some(p) = &self.projects
             && !p.contains(project)
@@ -142,7 +164,7 @@ impl Caller {
             // which names exist beyond its reach.
             return Err(ApiError::not_found("project"));
         }
-        if self.operator && self.has_scope("operator") {
+        if self.is_operator() {
             return Ok(());
         }
         let role = sqlx::query("SELECT role FROM members WHERE project = $1 AND principal = $2")
@@ -160,7 +182,7 @@ impl Caller {
 
     /// The projects this caller can see.
     pub async fn visible_projects(&self, db: &Db) -> ApiResult<Vec<String>> {
-        let all: Vec<String> = if self.operator && self.has_scope("operator") {
+        let all: Vec<String> = if self.is_operator() {
             sqlx::query("SELECT id FROM projects")
                 .fetch_all(&db.pool)
                 .await?
@@ -235,8 +257,13 @@ pub async fn authenticate(db: &Db, bearer: &str) -> ApiResult<Caller> {
             return Err(bad());
         }
         if caller.is_none() {
-            let scopes: BTreeSet<String> =
-                serde_json::from_str(&r.get::<String, _>("scopes")).map_err(ApiError::internal)?;
+            // A scope this version does not know (from a newer one) gives nothing.
+            let scopes: BTreeSet<Scope> =
+                serde_json::from_str::<Vec<String>>(&r.get::<String, _>("scopes"))
+                    .map_err(ApiError::internal)?
+                    .iter()
+                    .filter_map(|s| Scope::parse(s))
+                    .collect();
             let projects: Option<BTreeSet<String>> = r
                 .get::<Option<String>, _>("projects")
                 .map(|p| serde_json::from_str(&p))
@@ -297,7 +324,7 @@ pub async fn still_valid(db: &Db, caller: &Caller) -> bool {
 /// What a new token may hold.
 #[derive(Clone, Debug, Default)]
 pub struct TokenSpec {
-    pub scopes: BTreeSet<String>,
+    pub scopes: BTreeSet<Scope>,
     pub projects: Option<BTreeSet<String>>,
     pub expires_ms: Option<i64>,
     pub holder: Option<String>,
@@ -313,12 +340,9 @@ pub struct IssuedToken {
 
 /// A token made from `caller`'s, narrowing it.
 pub async fn issue(tx: &mut Tx<'_>, caller: &Caller, spec: TokenSpec) -> ApiResult<IssuedToken> {
-    caller.require_scope("tokens:write")?;
+    caller.require_scope(Scope::TokensWrite)?;
     for s in &spec.scopes {
-        if !SCOPES.contains(&s.as_str()) {
-            return Err(ApiError::invalid("scopes", format!("unknown scope {s}")));
-        }
-        if !caller.has_scope(s) {
+        if !caller.has_scope(*s) {
             return Err(ApiError::invalid(
                 "scopes",
                 format!("the token lacks {s}: a new token only narrows"),
@@ -368,7 +392,7 @@ async fn insert_token(
     authority: &str,
     holder: &str,
     parent: Option<&str>,
-    scopes: &BTreeSet<String>,
+    scopes: &BTreeSet<Scope>,
     projects: Option<&BTreeSet<String>>,
     expires_ms: Option<i64>,
     description: &str,
@@ -400,8 +424,8 @@ async fn insert_token(
 /// Revokes the caller's token or one made from it (down the chain), or any
 /// token for an operator. A narrowed token cannot revoke its parent.
 pub async fn revoke(tx: &mut Tx<'_>, caller: &Caller, id: &str) -> ApiResult<()> {
-    caller.require_scope("tokens:write")?;
-    let allowed = if caller.operator && caller.has_scope("operator") {
+    caller.require_scope(Scope::TokensWrite)?;
+    let allowed = if caller.is_operator() {
         true
     } else {
         // Walk up from `id`: it must reach the caller's token.
@@ -446,7 +470,7 @@ pub async fn revoke(tx: &mut Tx<'_>, caller: &Caller, id: &str) -> ApiResult<()>
 pub async fn create_principal(
     tx: &mut Tx<'_>,
     name: &str,
-    kind: &str,
+    kind: PrincipalKind,
     operator: bool,
 ) -> ApiResult<String> {
     // No `_`: a name never reads as an ID (`prn_...`), which is looked up
@@ -462,16 +486,13 @@ pub async fn create_principal(
             "1 to 100 of letters, digits, '-', '.' and '@'",
         ));
     }
-    if !["human", "service", "agent"].contains(&kind) {
-        return Err(ApiError::invalid("kind", "human, service or agent"));
-    }
     let id = new_id("prn");
     let r = sqlx::query(
         "INSERT INTO principals (id, name, kind, operator, disabled, created_ms) VALUES ($1, $2, $3, $4, 0, $5)",
     )
     .bind(&id)
     .bind(name)
-    .bind(kind)
+    .bind(kind.as_str())
     .bind(flag(operator))
     .bind(now_ms())
     .execute(&mut **tx)
@@ -479,7 +500,7 @@ pub async fn create_principal(
     match r {
         Ok(_) => Ok(id),
         Err(e) if crate::db::is_unique_violation(&e) => Err(ApiError::conflict(
-            "ALREADY_EXISTS",
+            Kind::AlreadyExists,
             "a principal has this name",
         )),
         Err(e) => Err(e.into()),
@@ -494,10 +515,10 @@ pub async fn root_token(
     operator: bool,
     description: &str,
 ) -> ApiResult<IssuedToken> {
-    let scopes: BTreeSet<String> = SCOPES
+    let scopes: BTreeSet<Scope> = Scope::ALL
         .iter()
-        .filter(|s| operator || **s != "operator")
-        .map(|s| s.to_string())
+        .copied()
+        .filter(|s| operator || *s != Scope::Operator)
         .collect();
     insert_token(
         tx,
@@ -515,7 +536,7 @@ pub async fn root_token(
 /// The first operator and their token, written straight to the database.
 pub async fn bootstrap(db: &Db, name: &str) -> ApiResult<(String, IssuedToken)> {
     let mut tx = db.begin().await?;
-    let id = create_principal(&mut tx, name, "human", true).await?;
+    let id = create_principal(&mut tx, name, PrincipalKind::Human, true).await?;
     let token = root_token(&mut tx, &id, true, "bootstrap").await?;
     tx.commit().await?;
     Ok((id, token))

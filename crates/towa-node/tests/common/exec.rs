@@ -14,7 +14,7 @@ use towa_node_proto::v1::{
 };
 
 use ed25519_dalek::SigningKey;
-use towa_node_proto::data_token;
+use towa_node_proto::data_token::{self, Op};
 
 /// The test's stand-in for towa-api's signing key.
 pub fn signing_key() -> SigningKey {
@@ -26,7 +26,7 @@ pub fn public_key() -> ed25519_dalek::VerifyingKey {
 }
 
 /// A data plane token, as towa-api would sign it.
-pub fn token(node_id: &str, machine: &str, ops: &[&str]) -> String {
+pub fn token(node_id: &str, machine: &str, ops: &[Op]) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -47,7 +47,7 @@ pub struct Data {
 
 impl Data {
     pub fn token(&self, machine: &str) -> String {
-        token(&self.node_id, machine, &["exec", "files"])
+        token(&self.node_id, machine, &[Op::Exec, Op::Files])
     }
 }
 

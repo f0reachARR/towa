@@ -10,10 +10,10 @@ use serde_json::{Value, json};
 use sqlx::Row;
 
 use super::{AppState, Reply, field, opt_field};
-use crate::auth::{self, Caller, TokenSpec};
+use crate::auth::{self, Caller, PrincipalKind, Scope, TokenSpec};
 use crate::db::now_ms;
 use crate::error::{ApiError, ApiResult};
-use crate::events::emit;
+use crate::events::{EventKind, emit};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -46,7 +46,11 @@ async fn create_principal(
 ) -> ApiResult<Reply> {
     caller.require_operator()?;
     let name = field(&body, "name")?.to_owned();
-    let kind = opt_field(&body, "kind")?.unwrap_or("human").to_owned();
+    let kind = match opt_field(&body, "kind")? {
+        None => PrincipalKind::Human,
+        Some(k) => PrincipalKind::parse(k)
+            .ok_or_else(|| ApiError::invalid("kind", PrincipalKind::choices()))?,
+    };
     let operator = match body.get("operator") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -57,12 +61,12 @@ async fn create_principal(
     }
     // Not idempotent: the answer holds a token, which is not kept.
     let mut tx = s.db.begin().await?;
-    let id = auth::create_principal(&mut tx, &name, &kind, operator).await?;
+    let id = auth::create_principal(&mut tx, &name, kind, operator).await?;
     let token = auth::root_token(&mut tx, &id, operator, "first token").await?;
     emit(
         &mut tx,
         None,
-        "principal.created",
+        EventKind::PrincipalCreated,
         &id,
         json!({"name": name, "kind": kind, "operator": operator}),
         &caller.actor(),
@@ -115,7 +119,18 @@ async fn create_token(
                 .map_err(|_| ApiError::invalid(name, format!("{name} is a list of strings"))),
         }
     };
-    let scopes = set("scopes")?.ok_or_else(|| ApiError::invalid("scopes", "scopes is required"))?;
+    let scopes = set("scopes")?
+        .ok_or_else(|| ApiError::invalid("scopes", "scopes is required"))?
+        .iter()
+        .map(|s| {
+            Scope::parse(s).ok_or_else(|| {
+                ApiError::invalid(
+                    "scopes",
+                    format!("unknown scope {s} (one of {})", Scope::choices()),
+                )
+            })
+        })
+        .collect::<ApiResult<BTreeSet<Scope>>>()?;
     // Kept as IDs, which is what use compares with: a name is turned into
     // its project's ID, and a project that is not there is refused (a token
     // for it would reach nothing).
@@ -176,7 +191,7 @@ async fn create_token(
     emit(
         &mut tx,
         None,
-        "token.created",
+        EventKind::TokenCreated,
         &t.id,
         json!({}),
         &caller.actor(),
@@ -230,7 +245,7 @@ async fn revoke_token(
     emit(
         &mut tx,
         None,
-        "token.revoked",
+        EventKind::TokenRevoked,
         &id,
         json!({}),
         &caller.actor(),

@@ -14,10 +14,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::AppState;
-use crate::auth::{Caller, still_valid};
+use crate::auth::{Caller, Scope, still_valid};
 use crate::db::Db;
 use crate::error::{ApiError, ApiResult};
-use crate::events::{Event, from_row};
+use crate::events::{Event, EventKind, from_row};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -42,12 +42,12 @@ struct Filter {
 }
 
 async fn filter(db: &Db, caller: &Caller, only: Option<&str>) -> ApiResult<Filter> {
-    caller.require_scope("machines:read")?;
+    caller.require_scope(Scope::MachinesRead)?;
     let mut projects: BTreeSet<String> = caller.visible_projects(db).await?.into_iter().collect();
-    let mut global = caller.operator && caller.has_scope("operator");
+    let mut global = caller.is_operator();
     let mut all = global && caller.projects.is_none();
     if let Some(p) = only {
-        let id = super::project(db, caller, p, "machines:read").await?;
+        let id = super::project(db, caller, p, Scope::MachinesRead).await?;
         projects = [id].into();
         global = false;
         all = false;
@@ -93,7 +93,8 @@ async fn page(
             if let Some((who, refreshed)) = member
                 && e.seq > refreshed
                 && e.subject == who
-                && (e.kind == "project.member_set" || e.kind == "project.member_removed")
+                && (e.kind == EventKind::ProjectMemberSet.as_str()
+                    || e.kind == EventKind::ProjectMemberRemoved.as_str())
             {
                 return Ok((out, cursor, true));
             }

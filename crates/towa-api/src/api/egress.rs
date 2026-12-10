@@ -14,13 +14,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
 
-use super::images::owned;
+use super::images::{Table, owned};
 use super::{AppState, Begun, Reply, check_name, field, idempotent, opt_field};
-use crate::auth::Caller;
+use crate::auth::{Caller, Scope};
 use crate::db::{Tx, flag, now_ms};
-use crate::egress::{Fields, Grant, KINDS, Machine, World, bump, validate};
-use crate::error::{ApiError, ApiResult};
-use crate::events::emit;
+use crate::egress::{Fields, Grant, Machine, Network, ResourceKind, World, bump, validate};
+use crate::error::{ApiError, ApiResult, Kind};
+use crate::events::{EventKind, emit};
 use crate::ids::new_id;
 
 pub fn routes() -> Router<AppState> {
@@ -30,7 +30,10 @@ pub fn routes() -> Router<AppState> {
             "/v1/egress/{kind}/{name}",
             put(put_resource).get(show_resource).delete(delete_resource),
         )
-        .route("/v1/credentials", post(create_credential).get(list_credentials))
+        .route(
+            "/v1/credentials",
+            post(create_credential).get(list_credentials),
+        )
         .route(
             "/v1/credentials/{id}",
             get(show_credential).delete(revoke_credential),
@@ -43,12 +46,8 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/grants/{id}", delete(revoke_grant))
 }
 
-fn section(kind: &str) -> ApiResult<&'static str> {
-    KINDS
-        .iter()
-        .find(|(k, _)| *k == kind)
-        .map(|(_, s)| *s)
-        .ok_or_else(|| ApiError::not_found("egress resource kind"))
+fn resource_kind(kind: &str) -> ApiResult<ResourceKind> {
+    ResourceKind::parse(kind).ok_or_else(|| ApiError::not_found("egress resource kind"))
 }
 
 #[derive(Deserialize, Default)]
@@ -63,11 +62,11 @@ async fn list_resources(
     Path(kind): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
     caller.require_operator()?;
-    section(&kind)?;
+    let kind = resource_kind(&kind)?;
     let rows = sqlx::query(
         "SELECT name, body, updated_ms FROM egress_resources WHERE kind = $1 ORDER BY name",
     )
-    .bind(&kind)
+    .bind(kind.as_str())
     .fetch_all(&s.db.pool)
     .await?;
     let items: Vec<Value> = rows.iter().map(resource_json).collect();
@@ -88,13 +87,15 @@ async fn show_resource(
     Path((kind, name)): Path<(String, String)>,
 ) -> ApiResult<axum::Json<Value>> {
     caller.require_operator()?;
-    section(&kind)?;
-    let r = sqlx::query("SELECT name, body, updated_ms FROM egress_resources WHERE kind = $1 AND name = $2")
-        .bind(&kind)
-        .bind(&name)
-        .fetch_optional(&s.db.pool)
-        .await?
-        .ok_or_else(|| ApiError::not_found("egress resource"))?;
+    let kind = resource_kind(&kind)?;
+    let r = sqlx::query(
+        "SELECT name, body, updated_ms FROM egress_resources WHERE kind = $1 AND name = $2",
+    )
+    .bind(kind.as_str())
+    .bind(&name)
+    .fetch_optional(&s.db.pool)
+    .await?
+    .ok_or_else(|| ApiError::not_found("egress resource"))?;
     Ok(axum::Json(resource_json(&r)))
 }
 
@@ -108,13 +109,16 @@ async fn put_resource(
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<axum::Json<Value>> {
     caller.require_operator()?;
-    let sec = section(&kind)?;
+    let kind = resource_kind(&kind)?;
     // No `_`: grants (`grt_...`) and Credentials (`crd_...`) are named by their IDs in kanata.
     check_name("name", &name)?;
     if !body.is_object() {
-        return Err(ApiError::invalid("body", "kanata's JSON for the resource, an object"));
+        return Err(ApiError::invalid(
+            "body",
+            "kanata's JSON for the resource, an object",
+        ));
     }
-    if kind == "profiles" && body.get("secrets").is_some() {
+    if kind == ResourceKind::Profiles && body.get("secrets").is_some() {
         return Err(ApiError::invalid(
             "secrets",
             "a profile assigns no secrets: machines bind Credentials (ADR 5)",
@@ -126,8 +130,8 @@ async fn put_resource(
     let mut new = old.clone();
     let created = new
         .resources
-        .get_mut(sec)
-        .expect("every kind")
+        .entry(kind)
+        .or_default()
         .insert(name.clone(), body.clone())
         .is_none();
     validate(&old, &new, &s.egress, !q.confirm_reach_growth)?;
@@ -136,7 +140,7 @@ async fn put_resource(
         "INSERT INTO egress_resources (kind, name, body, created_ms, updated_ms) VALUES ($1, $2, $3, $4, $4) \
          ON CONFLICT (kind, name) DO UPDATE SET body = excluded.body, updated_ms = excluded.updated_ms",
     )
-    .bind(&kind)
+    .bind(kind.as_str())
     .bind(&name)
     .bind(body.to_string())
     .bind(now)
@@ -145,7 +149,7 @@ async fn put_resource(
     emit(
         &mut tx,
         None,
-        "egress.resource_changed",
+        EventKind::EgressResourceChanged,
         &format!("{kind}/{name}"),
         json!({"kind": kind, "name": name, "created": created, "version": version}),
         &caller.actor(),
@@ -164,23 +168,28 @@ async fn delete_resource(
     Path((kind, name)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
     caller.require_operator()?;
-    let sec = section(&kind)?;
+    let kind = resource_kind(&kind)?;
     let mut tx = s.db.begin().await?;
     let version = bump(&mut tx).await?;
-    if kind == "profiles" {
+    if kind == ResourceKind::Profiles {
         let used = sqlx::query("SELECT id FROM projects WHERE default_profile = $1")
             .bind(&name)
             .fetch_optional(&mut *tx)
             .await?;
         if let Some(p) = used {
-            return Err(ApiError::precondition("a project has this profile as its default")
-                .with("project", p.get::<String, _>(0)));
+            return Err(
+                ApiError::precondition("a project has this profile as its default")
+                    .with("project", p.get::<String, _>(0)),
+            );
         }
     }
-    if kind == "secret-sources" || kind == "rulesets" {
+    let credential_column = match kind {
+        ResourceKind::SecretSources => Some(("source", name.clone())),
+        ResourceKind::Rulesets => Some(("slot", format!("{name}.%"))),
+        ResourceKind::Profiles => None,
+    };
+    if let Some((col, pattern)) = credential_column {
         // Credentials name them without being in an assembled configuration yet.
-        let col = if kind == "secret-sources" { "source" } else { "slot" };
-        let pattern = if kind == "rulesets" { format!("{name}.%") } else { name.clone() };
         let used = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM credentials WHERE revoked = 0 AND {col} LIKE $1"
         )))
@@ -194,19 +203,25 @@ async fn delete_resource(
     }
     let old = World::load(&mut tx).await?;
     let mut new = old.clone();
-    if new.resources.get_mut(sec).expect("every kind").remove(&name).is_none() {
+    if new
+        .resources
+        .entry(kind)
+        .or_default()
+        .remove(&name)
+        .is_none()
+    {
         return Err(ApiError::not_found("egress resource"));
     }
     validate(&old, &new, &s.egress, false)?;
     sqlx::query("DELETE FROM egress_resources WHERE kind = $1 AND name = $2")
-        .bind(&kind)
+        .bind(kind.as_str())
         .bind(&name)
         .execute(&mut *tx)
         .await?;
     emit(
         &mut tx,
         None,
-        "egress.resource_deleted",
+        EventKind::EgressResourceDeleted,
         &format!("{kind}/{name}"),
         json!({"kind": kind, "name": name, "version": version}),
         &caller.actor(),
@@ -246,7 +261,9 @@ async fn create_credential(
     caller.require_operator()?;
     let owner_ref = field(&body, "owner")?.to_owned();
     let project_ref = opt_field(&body, "project")?.map(str::to_owned);
-    let description = opt_field(&body, "description")?.unwrap_or_default().to_owned();
+    let description = opt_field(&body, "description")?
+        .unwrap_or_default()
+        .to_owned();
     let source = field(&body, "source")?.to_owned();
     let reference = field(&body, "ref")?.to_owned();
     let slot = field(&body, "slot")?.to_owned();
@@ -278,10 +295,10 @@ async fn create_credential(
             ),
         };
         let w = World::load(tx).await?;
-        if !w.resources["secret_sources"].contains_key(&source) {
+        if !w.of(ResourceKind::SecretSources).contains_key(&source) {
             return Err(ApiError::invalid("source", "no such egress secret source"));
         }
-        let has_slot = w.resources["rulesets"]
+        let has_slot = w.of(ResourceKind::Rulesets)
             .get(&ruleset)
             .is_some_and(|r| r["slots"].get(&slot_name).is_some());
         if !has_slot {
@@ -305,7 +322,7 @@ async fn create_credential(
         emit(
             tx,
             project.as_deref(),
-            "credential.created",
+            EventKind::CredentialCreated,
             &id,
             json!({"owner": owner, "slot": slot, "shared": project.is_some()}),
             &caller.actor(),
@@ -324,14 +341,14 @@ async fn create_credential(
 /// Whether the caller may see a Credential: an operator, its owner, or one who sees the
 /// project it is shared with.
 async fn may_see(s: &AppState, caller: &Caller, r: &sqlx::any::AnyRow) -> ApiResult<bool> {
-    if caller.operator && caller.has_scope("operator") {
+    if caller.is_operator() {
         return Ok(true);
     }
     if r.get::<String, _>("owner") == caller.authority {
         return Ok(true);
     }
     match r.get::<Option<String>, _>("project") {
-        Some(p) => Ok(caller.require(&s.db, &p, "machines:read").await.is_ok()),
+        Some(p) => Ok(caller.require(&s.db, &p, Scope::MachinesRead).await.is_ok()),
         None => Ok(false),
     }
 }
@@ -382,11 +399,11 @@ async fn revoke_credential(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| ApiError::not_found("credential"))?;
-    let operator = caller.operator && caller.has_scope("operator");
+    let operator = caller.is_operator();
     let owner = r.get::<String, _>("owner") == caller.authority;
-    if !operator && !(owner && caller.has_scope("credentials:write")) {
+    if !operator && !(owner && caller.has_scope(Scope::CredentialsWrite)) {
         if owner {
-            caller.require_scope("credentials:write")?;
+            caller.require_scope(Scope::CredentialsWrite)?;
         }
         return Err(ApiError::not_found("credential"));
     }
@@ -432,7 +449,7 @@ async fn revoke_credential(
     emit(
         &mut tx,
         r.get::<Option<String>, _>("project").as_deref(),
-        "credential.revoked",
+        EventKind::CredentialRevoked,
         &id,
         json!({"machines": changed.iter().map(|c| &c.0).collect::<Vec<_>>(), "version": version}),
         &caller.actor(),
@@ -442,9 +459,9 @@ async fn revoke_credential(
         emit(
             &mut tx,
             Some(project),
-            "machine.egress_changed",
+            EventKind::MachineEgressChanged,
             mid,
-            json!({"unbound": slots, "credential": id, "reason": "credential.revoked", "version": version}),
+            json!({"unbound": slots, "credential": id, "reason": EventKind::CredentialRevoked, "version": version}),
             &caller.actor(),
         )
         .await?;
@@ -483,7 +500,10 @@ pub(crate) async fn fields_from(
                 .await?
                 .get(0);
         fields.profile = default.ok_or_else(|| {
-            ApiError::invalid("egress.profile", "no profile, and the project has no default")
+            ApiError::invalid(
+                "egress.profile",
+                "no profile, and the project has no default",
+            )
         })?;
     }
     Ok(fields)
@@ -493,13 +513,17 @@ pub(crate) async fn fields_from(
 /// the machine may use for their own slot, and their rulesets in the machine.
 pub(crate) fn check_fields(w: &World, m: &Machine) -> ApiResult<()> {
     let f = &m.fields;
-    let profile = w.resources["profiles"]
+    let profile = w
+        .of(ResourceKind::Profiles)
         .get(&f.profile)
         .ok_or_else(|| ApiError::invalid("egress.profile", "no such egress profile"))?;
     let mut seen = HashSet::new();
     for r in &f.rulesets {
-        if !w.resources["rulesets"].contains_key(r) {
-            return Err(ApiError::invalid("egress.rulesets", format!("no egress ruleset {r}")));
+        if !w.of(ResourceKind::Rulesets).contains_key(r) {
+            return Err(ApiError::invalid(
+                "egress.rulesets",
+                format!("no egress ruleset {r}"),
+            ));
         }
         if !seen.insert(r.as_str()) {
             return Err(ApiError::invalid("egress.rulesets", format!("{r} twice")));
@@ -517,7 +541,9 @@ pub(crate) fn check_fields(w: &World, m: &Machine) -> ApiResult<()> {
         let unusable = || {
             ApiError::invalid(
                 "egress.credentials",
-                format!("{cid}: no such Credential that this machine's egress principal or project may use"),
+                format!(
+                    "{cid}: no such Credential that this machine's egress principal or project may use"
+                ),
             )
         };
         let c = w.credentials.get(cid).ok_or_else(unusable)?;
@@ -534,7 +560,9 @@ pub(crate) fn check_fields(w: &World, m: &Machine) -> ApiResult<()> {
         if !in_machine.contains(ruleset) {
             return Err(ApiError::invalid(
                 "egress.credentials",
-                format!("{slot}: the ruleset {ruleset} is neither in the profile nor in the machine's rulesets"),
+                format!(
+                    "{slot}: the ruleset {ruleset} is neither in the profile nor in the machine's rulesets"
+                ),
             ));
         }
     }
@@ -546,7 +574,7 @@ async fn show_machine_egress(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
-    let r = owned(&s, &caller, "machines", &id, "machines:read").await?;
+    let r = owned(&s, &caller, Table::Machines, &id, Scope::MachinesRead).await?;
     let mut conn = s.db.pool.acquire().await?;
     let version = crate::egress::version(&mut conn).await?;
     let w = World::load(&mut conn).await?;
@@ -560,10 +588,11 @@ async fn show_machine_egress(
             "secrets": m.secrets.iter().collect::<BTreeMap<_, _>>(),
         })
     });
-    let grants = sqlx::query("SELECT * FROM grants WHERE machine = $1 AND revoked = 0 ORDER BY created_ms")
-        .bind(&id)
-        .fetch_all(&s.db.pool)
-        .await?;
+    let grants =
+        sqlx::query("SELECT * FROM grants WHERE machine = $1 AND revoked = 0 ORDER BY created_ms")
+            .bind(&id)
+            .fetch_all(&s.db.pool)
+            .await?;
     Ok(axum::Json(json!({
         "network": r.get::<String, _>("network"),
         "egress": r.get::<Option<String>, _>("egress").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
@@ -582,8 +611,8 @@ async fn put_machine_egress(
     Path(id): Path<String>,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<axum::Json<Value>> {
-    let r = owned(&s, &caller, "machines", &id, "machines:write").await?;
-    if r.get::<String, _>("network") != "egress" {
+    let r = owned(&s, &caller, Table::Machines, &id, Scope::MachinesWrite).await?;
+    if r.get::<String, _>("network") != Network::Egress.as_str() {
         return Err(ApiError::precondition("the machine has no egress network"));
     }
     let project: String = r.get("project");
@@ -607,7 +636,7 @@ async fn put_machine_egress(
     emit(
         &mut tx,
         Some(&project),
-        "machine.egress_changed",
+        EventKind::MachineEgressChanged,
         &id,
         json!({"egress": fields, "version": version}),
         &caller.actor(),
@@ -643,9 +672,16 @@ fn grant_allow(v: Option<&Value>) -> ApiResult<Value> {
             .as_object()
             .ok_or_else(|| ApiError::invalid("allow", "a list of {hosts, ports}"))?;
         if let Some(k) = o.keys().find(|k| *k != "hosts" && *k != "ports") {
-            return Err(ApiError::invalid("allow", format!("{k}: a grant has hosts and ports only")));
+            return Err(ApiError::invalid(
+                "allow",
+                format!("{k}: a grant has hosts and ports only"),
+            ));
         }
-        if !o.get("hosts").and_then(Value::as_array).is_some_and(|h| !h.is_empty()) {
+        if !o
+            .get("hosts")
+            .and_then(Value::as_array)
+            .is_some_and(|h| !h.is_empty())
+        {
             return Err(ApiError::invalid("allow", "each rule needs hosts"));
         }
     }
@@ -663,19 +699,17 @@ async fn create_grant(
     Path(id): Path<String>,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
-    let r = owned(&s, &caller, "machines", &id, "egress:grant").await?;
-    if r.get::<String, _>("network") != "egress" {
+    let r = owned(&s, &caller, Table::Machines, &id, Scope::EgressGrant).await?;
+    if r.get::<String, _>("network") != Network::Egress.as_str() {
         return Err(ApiError::precondition("the machine has no egress network"));
     }
     let project: String = r.get("project");
     let allow = grant_allow(body.get("allow"))?;
     let expires_ms = match body.get("expires_ms") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(
-            v.as_i64()
-                .filter(|t| *t > now_ms())
-                .ok_or_else(|| ApiError::invalid("expires_ms", "a time to come, in UNIX milliseconds"))?,
-        ),
+        Some(v) => Some(v.as_i64().filter(|t| *t > now_ms()).ok_or_else(|| {
+            ApiError::invalid("expires_ms", "a time to come, in UNIX milliseconds")
+        })?),
     };
     let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
         Begun::Replay(r) => return Ok(r),
@@ -715,7 +749,7 @@ async fn create_grant(
         emit(
             tx,
             Some(&project),
-            "machine.egress_granted",
+            EventKind::MachineEgressGranted,
             &id,
             json!({"grant": gid, "allow": allow, "expires_ms": expires_ms, "version": version}),
             &caller.actor(),
@@ -743,9 +777,15 @@ async fn revoke_grant(
         .ok_or_else(|| ApiError::not_found("grant"))?;
     let (machine, project): (String, String) = (g.get(0), g.get(1));
     caller
-        .require(&s.db, &project, "egress:grant")
+        .require(&s.db, &project, Scope::EgressGrant)
         .await
-        .map_err(|e| if e.kind == "NOT_FOUND" { ApiError::not_found("grant") } else { e })?;
+        .map_err(|e| {
+            if e.kind == Kind::NotFound {
+                ApiError::not_found("grant")
+            } else {
+                e
+            }
+        })?;
     let mut tx = s.db.begin().await?;
     let version = bump(&mut tx).await?;
     let n = sqlx::query("UPDATE grants SET revoked = $1 WHERE id = $2 AND revoked = 0")
@@ -758,7 +798,7 @@ async fn revoke_grant(
         emit(
             &mut tx,
             Some(&project),
-            "machine.egress_grant_revoked",
+            EventKind::MachineEgressGrantRevoked,
             &machine,
             json!({"grant": id, "version": version}),
             &caller.actor(),

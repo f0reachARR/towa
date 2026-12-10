@@ -13,7 +13,7 @@ use sqlx::Row;
 use tonic::transport::{Channel, Endpoint};
 use towa_node_proto::v1::node_client::NodeClient;
 use towa_node_proto::v1::{
-    DeleteImage, DesiredState, EgressConfig, EgressMode, EgressStatus, ErrorDetail, ErrorKind,
+    DeleteImage, EgressConfig, EgressMode, EgressStatus, ErrorDetail, ErrorKind,
     ForgetMachineRequest, GetStateRequest, HelloRequest, Image, ImageState, ImportImage,
     MachineSpec, MachineStatus, NetworkSpec, NodeState, NodeStatus, OciSource, Operation,
     OperationSpec, OperationState, Phase, PutEgressRequest, PutMachineRequest, ReadDenialsRequest,
@@ -21,7 +21,9 @@ use towa_node_proto::v1::{
 };
 
 use crate::db::{Db, now_ms};
-use crate::events::{Actor, emit};
+use crate::egress::Network;
+use crate::events::{Actor, EventKind, emit};
+use crate::states;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -189,7 +191,7 @@ async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
             emit(
                 &mut tx,
                 None,
-                "node.mismatch",
+                EventKind::NodeMismatch,
                 node,
                 json!({"expected": id, "answered": hello.node_id}),
                 &Actor::default(),
@@ -226,7 +228,7 @@ async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
         emit(
             &mut tx,
             None,
-            "node.registered",
+            EventKind::NodeRegistered,
             node,
             json!({"node_id": hello.node_id}),
             &Actor::default(),
@@ -295,7 +297,7 @@ async fn report_unknown(db: &Db, node: &str, view: &View) -> anyhow::Result<()> 
             emit(
                 &mut tx,
                 None,
-                "node.unknown_machine",
+                EventKind::NodeUnknownMachine,
                 id,
                 json!({"node": node}),
                 &Actor::default(),
@@ -306,17 +308,6 @@ async fn report_unknown(db: &Db, node: &str, view: &View) -> anyhow::Result<()> 
         db.events.notify_waiters();
     }
     Ok(())
-}
-
-fn phase_name(p: Phase) -> &'static str {
-    match p {
-        Phase::Absent => "absent",
-        Phase::Running => "running",
-        Phase::Stopped => "stopped",
-        Phase::Suspended => "suspended",
-        Phase::Deleted => "deleted",
-        Phase::Unspecified => "unknown",
-    }
 }
 
 fn error_json(e: &ErrorDetail) -> Value {
@@ -375,11 +366,15 @@ async fn egress(
         .unwrap_or(Value::Null);
     let has_egress = hello["capabilities"]
         .as_array()
-        .is_some_and(|a| a.iter().any(|c| c == "egress"));
+        .is_some_and(|a| a.iter().any(|c| c == towa_node_proto::capability::EGRESS));
     if !has_egress {
         return Ok(());
     }
-    let status = view.node.as_ref().and_then(|n| n.egress.clone()).unwrap_or_default();
+    let status = view
+        .node
+        .as_ref()
+        .and_then(|n| n.egress.clone())
+        .unwrap_or_default();
     let status_json = egress_status_json(&status).to_string();
     if row.get::<Option<String>, _>(1).as_deref() != Some(status_json.as_str()) {
         sqlx::query("UPDATE nodes SET egress_status = $1 WHERE id = $2")
@@ -426,12 +421,13 @@ async fn machines(
         let id: String = m.get("id");
         let project: String = m.get("project");
         let generation: i64 = m.get("generation");
-        let desired: String = m.get("desired");
+        let desired = states::Desired::parse(&m.get::<String, _>("desired"))
+            .ok_or_else(|| anyhow::anyhow!("machine {id}: an unknown desired state"))?;
         let status = view.machines.get(&id);
 
         // The report, kept as a cache.
         if let Some(st) = status {
-            let phase = phase_name(st.phase());
+            let phase = states::Phase::from(st.phase()).as_str();
             let observed = st.observed_generation as i64;
             let error = st.error.as_ref().map(|e| error_json(e).to_string());
             let (old_phase, old_observed, old_error) = (
@@ -464,7 +460,7 @@ async fn machines(
                 emit(
                     &mut tx,
                     Some(&project),
-                    "machine.observed",
+                    EventKind::MachineObserved,
                     &id,
                     json!({"phase": phase, "observed_generation": observed,
                            "error": st.error.as_ref().map(error_json)}),
@@ -477,20 +473,23 @@ async fn machines(
         }
 
         // Deleted on the node: forget it there, then here.
-        if desired == "deleted" && status.is_some_and(|s| s.phase() == Phase::Deleted) {
+        if desired == states::Desired::Deleted
+            && status.is_some_and(|s| s.phase() == Phase::Deleted)
+        {
             client
                 .forget_machine(ForgetMachineRequest { id: id.clone() })
                 .await?;
             let mut tx = db.begin().await?;
             // Out of the nodes' egress configuration from now on (its Credentials with it).
-            if m.get::<String, _>("network") == "egress" {
+            if m.get::<String, _>("network") == Network::Egress.as_str() {
                 crate::egress::bump(&mut tx).await?;
             }
             let n = sqlx::query(
-                "UPDATE machines SET forgotten = 1, name = NULL, phase = 'deleted', updated_ms = $1 WHERE id = $2 AND forgotten = 0",
+                "UPDATE machines SET forgotten = 1, name = NULL, phase = $3, updated_ms = $1 WHERE id = $2 AND forgotten = 0",
             )
             .bind(now_ms())
             .bind(&id)
+            .bind(states::Phase::Deleted.as_str())
             .execute(&mut *tx)
             .await?
             .rows_affected();
@@ -500,7 +499,7 @@ async fn machines(
             emit(
                 &mut tx,
                 Some(&project),
-                "machine.deleted",
+                EventKind::MachineDeleted,
                 &id,
                 json!({}),
                 &Actor::default(),
@@ -531,11 +530,7 @@ async fn machines(
         let spec = MachineSpec {
             id: id.clone(),
             generation: generation as u64,
-            desired: match desired.as_str() {
-                "running" => DesiredState::Running,
-                "stopped" => DesiredState::Stopped,
-                _ => DesiredState::Deleted,
-            } as i32,
+            desired: desired.proto() as i32,
             runtime_class: m.get("runtime_class"),
             image_id: m.get("image"),
             resources: Some(Resources {
@@ -544,7 +539,7 @@ async fn machines(
                 disk_bytes: m.get::<i64, _>("disk_bytes") as u64,
             }),
             network: Some(NetworkSpec {
-                mode: if m.get::<String, _>("network") == "egress" {
+                mode: if m.get::<String, _>("network") == Network::Egress.as_str() {
                     EgressMode::Managed
                 } else {
                     EgressMode::None
@@ -580,7 +575,7 @@ async fn machines(
                 emit(
                     &mut tx,
                     Some(&project),
-                    "machine.rejected",
+                    EventKind::MachineRejected,
                     &id,
                     json!({"generation": generation, "error": error_json(&e)}),
                     &Actor::default(),
@@ -603,7 +598,7 @@ async fn machines(
                     emit(
                         &mut tx,
                         Some(&project),
-                        "machine.declaration_failed",
+                        EventKind::MachineDeclarationFailed,
                         &id,
                         json!({"error": error_json(&e)}),
                         &Actor::default(),
@@ -624,16 +619,17 @@ async fn images(
     client: &mut NodeClient<Channel>,
     view: &View,
 ) -> anyhow::Result<()> {
-    let rows =
-        sqlx::query("SELECT * FROM images WHERE node = $1 AND state IN ('importing', 'deleting')")
-            .bind(node)
-            .fetch_all(&db.pool)
-            .await?;
+    let rows = sqlx::query("SELECT * FROM images WHERE node = $1 AND state IN ($2, $3)")
+        .bind(node)
+        .bind(states::ImageState::Importing.as_str())
+        .bind(states::ImageState::Deleting.as_str())
+        .fetch_all(&db.pool)
+        .await?;
     for r in rows {
         let id: String = r.get("id");
         let project: String = r.get("project");
         let state: String = r.get("state");
-        if state == "importing" {
+        if state == states::ImageState::Importing.as_str() {
             let op_id: String = r.get("import_op");
             if let Some(img) = view
                 .images
@@ -695,15 +691,16 @@ async fn images(
             let op_id = op_id.unwrap_or_default();
             if !view.images.contains_key(&id) {
                 let mut tx = db.begin().await?;
-                sqlx::query("UPDATE images SET state = 'deleted', name = NULL WHERE id = $1")
+                sqlx::query("UPDATE images SET state = $2, name = NULL WHERE id = $1")
                     .bind(&id)
+                    .bind(states::ImageState::Deleted.as_str())
                     .execute(&mut *tx)
                     .await?;
                 finish_op(&mut tx, &op_id, None).await?;
                 emit(
                     &mut tx,
                     Some(&project),
-                    "image.deleted",
+                    EventKind::ImageDeleted,
                     &id,
                     json!({"operation": op_id}),
                     &Actor::default(),
@@ -722,11 +719,13 @@ async fn images(
                 let e = op.error.clone().unwrap_or_default();
                 let mut tx = db.begin().await?;
                 let n = sqlx::query(
-                    "UPDATE images SET state = 'failed', error = $1, delete_op = NULL WHERE id = $2 AND state = 'deleting' AND delete_op = $3",
+                    "UPDATE images SET state = $4, error = $1, delete_op = NULL WHERE id = $2 AND state = $5 AND delete_op = $3",
                 )
                 .bind(error_json(&e).to_string())
                 .bind(&id)
                 .bind(&op_id)
+                .bind(states::ImageState::Failed.as_str())
+                .bind(states::ImageState::Deleting.as_str())
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
@@ -735,7 +734,7 @@ async fn images(
                     emit(
                         &mut tx,
                         Some(&project),
-                        "image.delete_failed",
+                        EventKind::ImageDeleteFailed,
                         &id,
                         json!({"operation": op_id, "error": error_json(&e)}),
                         &Actor::default(),
@@ -770,7 +769,7 @@ async fn finish_op(
     error: Option<&ErrorDetail>,
 ) -> anyhow::Result<()> {
     sqlx::query("UPDATE operations SET state = $1, error = $2, finished_ms = $3 WHERE id = $4 AND finished_ms IS NULL")
-        .bind(if error.is_some() { "failed" } else { "succeeded" })
+        .bind(if error.is_some() { states::OperationState::Failed } else { states::OperationState::Succeeded }.as_str())
         .bind(error.map(|e| error_json(e).to_string()))
         .bind(now_ms())
         .bind(op)
@@ -788,12 +787,14 @@ async fn image_ready(
 ) -> anyhow::Result<()> {
     let mut tx = db.begin().await?;
     let n = sqlx::query(
-        "UPDATE images SET state = 'ready', digest = $1, size_bytes = $2, user_name = $3 WHERE id = $4 AND state = 'importing'",
+        "UPDATE images SET state = $5, digest = $1, size_bytes = $2, user_name = $3 WHERE id = $4 AND state = $6",
     )
     .bind(&img.digest)
     .bind(img.size_bytes as i64)
     .bind(&img.user)
     .bind(id)
+    .bind(states::ImageState::Ready.as_str())
+    .bind(states::ImageState::Importing.as_str())
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -802,7 +803,7 @@ async fn image_ready(
         emit(
             &mut tx,
             Some(project),
-            "image.ready",
+            EventKind::ImageReady,
             id,
             json!({"digest": img.digest, "operation": op}),
             &Actor::default(),
@@ -822,20 +823,20 @@ async fn image_failed(
     e: &ErrorDetail,
 ) -> anyhow::Result<()> {
     let mut tx = db.begin().await?;
-    let n = sqlx::query(
-        "UPDATE images SET state = 'failed', error = $1 WHERE id = $2 AND state = 'importing'",
-    )
-    .bind(error_json(e).to_string())
-    .bind(id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    let n = sqlx::query("UPDATE images SET state = $3, error = $1 WHERE id = $2 AND state = $4")
+        .bind(error_json(e).to_string())
+        .bind(id)
+        .bind(states::ImageState::Failed.as_str())
+        .bind(states::ImageState::Importing.as_str())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
     if n > 0 {
         finish_op(&mut tx, op, Some(e)).await?;
         emit(
             &mut tx,
             Some(project),
-            "image.failed",
+            EventKind::ImageFailed,
             id,
             json!({"error": error_json(e), "operation": op}),
             &Actor::default(),
@@ -872,7 +873,7 @@ fn node_has_egress(hello: Option<String>) -> bool {
         .is_some_and(|h| {
             h["capabilities"]
                 .as_array()
-                .is_some_and(|a| a.iter().any(|c| c == "egress"))
+                .is_some_and(|a| a.iter().any(|c| c == towa_node_proto::capability::EGRESS))
         })
 }
 
@@ -893,10 +894,11 @@ async fn denials_session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()
         .await?;
     let mut client = NodeClient::new(channel);
     loop {
-        let cur = sqlx::query("SELECT denials_store, denials_after, hello FROM nodes WHERE id = $1")
-            .bind(node)
-            .fetch_one(&db.pool)
-            .await?;
+        let cur =
+            sqlx::query("SELECT denials_store, denials_after, hello FROM nodes WHERE id = $1")
+                .bind(node)
+                .fetch_one(&db.pool)
+                .await?;
         if !node_has_egress(cur.get(2)) {
             return Ok(());
         }
@@ -934,7 +936,9 @@ fn denial_data(seq: u64, at_ms: i64, record: &Value) -> Value {
     let mut out = serde_json::Map::new();
     out.insert("seq".into(), json!(seq));
     out.insert("at_ms".into(), json!(at_ms));
-    for k in ["event", "host", "port", "tls", "method", "path", "reason", "ruleset", "rule"] {
+    for k in [
+        "event", "host", "port", "tls", "method", "path", "reason", "ruleset", "rule",
+    ] {
         if let Some(v) = record.get(k).filter(|v| !v.is_null()) {
             out.insert(k.into(), v.clone());
         }
@@ -969,7 +973,7 @@ async fn ingest_denials(
     let mut tx = db.begin().await?;
     let mut prev = after as u64;
     let mut lost = 0u64;
-    let mut events: Vec<(Option<String>, &str, String, Value)> = vec![];
+    let mut events: Vec<(Option<String>, EventKind, String, Value)> = vec![];
     for r in &page.records {
         if r.seq <= prev {
             continue;
@@ -993,12 +997,17 @@ async fn ingest_denials(
                 .map(|p| p.get(0))
         };
         match project {
-            Some(p) => events.push((Some(p), "machine.egress_denied", r.client.clone(), data)),
+            Some(p) => events.push((
+                Some(p),
+                EventKind::MachineEgressDenied,
+                r.client.clone(),
+                data,
+            )),
             // Not a machine's: the node's (traffic from no client, or a client towa forgot).
             None => {
                 let mut data = data;
                 data["client"] = json!((!r.client.is_empty()).then_some(&r.client));
-                events.push((None, "node.egress_denied", node.to_owned(), data));
+                events.push((None, EventKind::NodeEgressDenied, node.to_owned(), data));
             }
         }
     }
@@ -1022,7 +1031,7 @@ async fn ingest_denials(
         emit(
             &mut tx,
             None,
-            "egress.denials_lost",
+            EventKind::EgressDenialsLost,
             node,
             json!({"count": lost, "store": page.store}),
             &Actor::default(),
@@ -1030,7 +1039,15 @@ async fn ingest_denials(
         .await?;
     }
     for (project, kind, subject, data) in events {
-        emit(&mut tx, project.as_deref(), kind, &subject, data, &Actor::default()).await?;
+        emit(
+            &mut tx,
+            project.as_deref(),
+            kind,
+            &subject,
+            data,
+            &Actor::default(),
+        )
+        .await?;
     }
     tx.commit().await?;
     db.events.notify_waiters();

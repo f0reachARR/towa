@@ -8,11 +8,14 @@ use serde_json::{Value, json};
 use sqlx::Row;
 
 use super::{AppState, Begun, Reply, check_name, field, idempotent, opt_field, project};
-use crate::auth::Caller;
+use crate::auth::{Caller, Scope};
 use crate::db::{Tx, now_ms};
-use crate::error::{ApiError, ApiResult};
-use crate::events::emit;
+use crate::egress::Network;
+use crate::error::{ApiError, ApiResult, Kind};
+use crate::events::{EventKind, emit};
 use crate::ids::new_id;
+use crate::states::{ImageState, OperationKind, OperationState};
+use towa_node_proto::capability;
 
 const MIB: i64 = 1024 * 1024;
 
@@ -111,21 +114,22 @@ pub(crate) async fn pick_node(tx: &mut Tx<'_>) -> ApiResult<(String, Value)> {
 pub(crate) async fn new_operation(
     tx: &mut Tx<'_>,
     project: &str,
-    kind: &str,
+    kind: OperationKind,
     subject: &str,
     args: &Value,
 ) -> ApiResult<String> {
     let id = new_id("op");
     sqlx::query(
         "INSERT INTO operations (id, project, kind, subject, args, state, error, created_ms, finished_ms) \
-         VALUES ($1, $2, $3, $4, $5, 'pending', NULL, $6, NULL)",
+         VALUES ($1, $2, $3, $4, $5, $7, NULL, $6, NULL)",
     )
     .bind(&id)
     .bind(project)
-    .bind(kind)
+    .bind(kind.as_str())
     .bind(subject)
     .bind(args.to_string())
     .bind(now_ms())
+    .bind(OperationState::Pending.as_str())
     .execute(&mut **tx)
     .await?;
     Ok(id)
@@ -140,7 +144,7 @@ async fn import(
     Path(p): Path<String>,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
-    let project = project(&s.db, &caller, &p, "images:write").await?;
+    let project = project(&s.db, &caller, &p, Scope::ImagesWrite).await?;
     let reference = field(&body, "reference")?.trim().to_owned();
     if reference.is_empty() || reference.len() > 500 || reference.chars().any(char::is_whitespace) {
         return Err(ApiError::invalid(
@@ -173,10 +177,10 @@ async fn import(
         }
         let (node, _) = pick_node(tx).await?;
         let id = new_id("img");
-        let op = new_operation(tx, &project, "import_image", &id, &json!({"reference": reference})).await?;
+        let op = new_operation(tx, &project, OperationKind::ImportImage, &id, &json!({"reference": reference})).await?;
         let r = sqlx::query(
             "INSERT INTO images (id, project, name, reference, node, state, digest, size_bytes, user_name, error, \
-             import_op, delete_op, created_ms) VALUES ($1, $2, $3, $4, $5, 'importing', '', 0, '', NULL, $6, NULL, $7)",
+             import_op, delete_op, created_ms) VALUES ($1, $2, $3, $4, $5, $8, '', 0, '', NULL, $6, NULL, $7)",
         )
         .bind(&id)
         .bind(&project)
@@ -185,15 +189,16 @@ async fn import(
         .bind(&node)
         .bind(&op)
         .bind(now_ms())
+        .bind(ImageState::Importing.as_str())
         .execute(&mut **tx)
         .await;
         if let Err(e) = r {
             if crate::db::is_unique_violation(&e) {
-                return Err(ApiError::conflict("ALREADY_EXISTS", "an image in this project has this name"));
+                return Err(ApiError::conflict(Kind::AlreadyExists, "an image in this project has this name"));
             }
             return Err(e.into());
         }
-        emit(tx, Some(&project), "image.importing", &id, json!({"reference": reference, "operation": op}), &caller.actor()).await?;
+        emit(tx, Some(&project), EventKind::ImageImporting, &id, json!({"reference": reference, "operation": op}), &caller.actor()).await?;
         let image = sqlx::query("SELECT * FROM images WHERE id = $1").bind(&id).fetch_one(&mut **tx).await?;
         let operation = sqlx::query("SELECT * FROM operations WHERE id = $1").bind(&op).fetch_one(&mut **tx).await?;
         Ok(Reply(StatusCode::ACCEPTED, json!({"image": image_json(&image), "operation": operation_json(&operation)})))
@@ -207,7 +212,7 @@ async fn list_images(
     caller: Caller,
     Path(p): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
-    let project = project(&s.db, &caller, &p, "machines:read").await?;
+    let project = project(&s.db, &caller, &p, Scope::MachinesRead).await?;
     let rows = sqlx::query("SELECT * FROM images WHERE project = $1 ORDER BY created_ms")
         .bind(&project)
         .fetch_all(&s.db.pool)
@@ -219,29 +224,53 @@ async fn list_images(
 
 /// A row of a project-owned table by ID, if the caller may use it with
 /// `scope`; NOT_FOUND otherwise.
+/// The tables of resources that belong to a project.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Table {
+    Images,
+    Templates,
+    Machines,
+    Operations,
+}
+
+impl Table {
+    fn select(self) -> &'static str {
+        match self {
+            Table::Images => "SELECT * FROM images WHERE id = $1",
+            Table::Templates => "SELECT * FROM templates WHERE id = $1",
+            Table::Machines => "SELECT * FROM machines WHERE id = $1",
+            Table::Operations => "SELECT * FROM operations WHERE id = $1",
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Table::Images => "image",
+            Table::Templates => "template",
+            Table::Machines => "machine",
+            Table::Operations => "operation",
+        }
+    }
+}
+
+/// A row of a project's resource, NOT_FOUND unless the caller may use its project with
+/// `scope`.
 pub(crate) async fn owned(
     s: &AppState,
     caller: &Caller,
-    table: &'static str,
+    table: Table,
     id: &str,
-    scope: &str,
+    scope: Scope,
 ) -> ApiResult<sqlx::any::AnyRow> {
-    let what = table.trim_end_matches('s');
-    let sql = match table {
-        "images" => "SELECT * FROM images WHERE id = $1",
-        "templates" => "SELECT * FROM templates WHERE id = $1",
-        "machines" => "SELECT * FROM machines WHERE id = $1",
-        "operations" => "SELECT * FROM operations WHERE id = $1",
-        _ => unreachable!("a project-owned table"),
-    };
-    let r = sqlx::query(sql)
+    let what = table.noun();
+    let r = sqlx::query(table.select())
         .bind(id)
         .fetch_optional(&s.db.pool)
         .await?
         .ok_or_else(|| ApiError::not_found(what))?;
     let project: String = r.get("project");
     caller.require(&s.db, &project, scope).await.map_err(|e| {
-        if e.kind == "NOT_FOUND" {
+        if e.kind == Kind::NotFound {
             ApiError::not_found(what)
         } else {
             e
@@ -255,7 +284,7 @@ async fn show_image(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
-    let r = owned(&s, &caller, "images", &id, "machines:read").await?;
+    let r = owned(&s, &caller, Table::Images, &id, Scope::MachinesRead).await?;
     Ok(axum::Json(image_json(&r)))
 }
 
@@ -267,7 +296,7 @@ async fn delete_image(
     OriginalUri(uri): OriginalUri,
     Path(id): Path<String>,
 ) -> ApiResult<Reply> {
-    let r = owned(&s, &caller, "images", &id, "images:write").await?;
+    let r = owned(&s, &caller, Table::Images, &id, Scope::ImagesWrite).await?;
     let project: String = r.get("project");
     let mut p =
         match idempotent(&s.db, &caller, &headers, &method, uri.path(), &Value::Null).await? {
@@ -279,13 +308,14 @@ async fn delete_image(
         // The row first: a machine or template made at the same time takes
         // it too (see `claim_image`), so one of the two waits for the other
         // and sees what it did.
-        let taken = sqlx::query(
-            "UPDATE images SET state = 'deleting' WHERE id = $1 AND state IN ('ready', 'failed')",
-        )
-        .bind(&id)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected();
+        let taken = sqlx::query("UPDATE images SET state = $2 WHERE id = $1 AND state IN ($3, $4)")
+            .bind(&id)
+            .bind(ImageState::Deleting.as_str())
+            .bind(ImageState::Ready.as_str())
+            .bind(ImageState::Failed.as_str())
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
         if taken == 0 {
             let state: String = sqlx::query("SELECT state FROM images WHERE id = $1")
                 .bind(&id)
@@ -308,7 +338,7 @@ async fn delete_image(
                 "templates or machines use this image",
             ));
         }
-        let op = new_operation(tx, &project, "delete_image", &id, &json!({})).await?;
+        let op = new_operation(tx, &project, OperationKind::DeleteImage, &id, &json!({})).await?;
         sqlx::query("UPDATE images SET delete_op = $1 WHERE id = $2")
             .bind(&op)
             .bind(&id)
@@ -317,7 +347,7 @@ async fn delete_image(
         emit(
             tx,
             Some(&project),
-            "image.deleting",
+            EventKind::ImageDeleting,
             &id,
             json!({"operation": op}),
             &caller.actor(),
@@ -370,19 +400,21 @@ pub(crate) fn resources(v: Option<&Value>, field: &str) -> ApiResult<(i64, i64, 
 /// Takes the image's row for a new template or machine, if its state is
 /// one of `states`: an image deletion at the same time takes the row first
 /// or waits for this one (`delete_image`), never both passing.
-pub(crate) async fn claim_image(tx: &mut Tx<'_>, id: &str, states: &[&str]) -> ApiResult<bool> {
-    let sql = match states {
-        ["ready"] => "UPDATE images SET state = state WHERE id = $1 AND state = 'ready'",
-        _ => {
-            "UPDATE images SET state = state WHERE id = $1 AND state IN ('ready', 'importing', 'failed')"
-        }
-    };
-    Ok(sqlx::query(sql)
-        .bind(id)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected()
-        == 1)
+pub(crate) async fn claim_image(
+    tx: &mut Tx<'_>,
+    id: &str,
+    states: &[ImageState],
+) -> ApiResult<bool> {
+    let marks: Vec<String> = (0..states.len()).map(|i| format!("${}", i + 2)).collect();
+    let sql = format!(
+        "UPDATE images SET state = state WHERE id = $1 AND state IN ({})",
+        marks.join(", ")
+    );
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(id);
+    for st in states {
+        q = q.bind(st.as_str());
+    }
+    Ok(q.execute(&mut **tx).await?.rows_affected() == 1)
 }
 
 pub(crate) fn node_has_class(hello: &Value, class: &str) -> bool {
@@ -391,12 +423,13 @@ pub(crate) fn node_has_class(hello: &Value, class: &str) -> bool {
         .is_some_and(|a| a.iter().any(|c| c["name"] == class))
 }
 
-/// `none` (no network, the default) or `egress` (out through kanata).
-pub(crate) fn network(v: Option<&str>) -> ApiResult<&'static str> {
+/// A template's network; none when not given.
+pub(crate) fn network(v: Option<&str>) -> ApiResult<Network> {
     match v {
-        None | Some("none") => Ok("none"),
-        Some("egress") => Ok("egress"),
-        Some(_) => Err(ApiError::invalid("network", "none or egress")),
+        None => Ok(Network::None),
+        Some(n) => {
+            Network::parse(n).ok_or_else(|| ApiError::invalid("network", Network::choices()))
+        }
     }
 }
 
@@ -404,13 +437,13 @@ pub(crate) fn network(v: Option<&str>) -> ApiResult<&'static str> {
 pub(crate) fn node_has_egress(hello: &Value, class: &str) -> bool {
     hello["capabilities"]
         .as_array()
-        .is_some_and(|a| a.iter().any(|c| c == "egress"))
+        .is_some_and(|a| a.iter().any(|c| c == capability::EGRESS))
         && hello["runtime_classes"].as_array().is_some_and(|a| {
             a.iter().any(|c| {
                 c["name"] == class
-                    && c["capabilities"]
-                        .as_array()
-                        .is_some_and(|caps| caps.iter().any(|x| x == "egress.managed"))
+                    && c["capabilities"].as_array().is_some_and(|caps| {
+                        caps.iter().any(|x| x == capability::CLASS_EGRESS_MANAGED)
+                    })
             })
         })
 }
@@ -424,7 +457,7 @@ async fn create_template(
     Path(p): Path<String>,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
-    let project = project(&s.db, &caller, &p, "images:write").await?;
+    let project = project(&s.db, &caller, &p, Scope::ImagesWrite).await?;
     let name = field(&body, "name")?.to_owned();
     check_name("name", &name)?;
     let image_ref = field(&body, "image")?.to_owned();
@@ -443,7 +476,7 @@ async fn create_template(
             .fetch_optional(&mut **tx)
             .await?
             .ok_or_else(|| ApiError::invalid("image", "no such image in this project"))?;
-        if !claim_image(tx, &image.get::<String, _>("id"), &["ready", "importing", "failed"]).await? {
+        if !claim_image(tx, &image.get::<String, _>("id"), &[ImageState::Ready, ImageState::Importing, ImageState::Failed]).await? {
             return Err(ApiError::invalid("image", "the image is being deleted or gone"));
         }
         let node: String = image.get("node");
@@ -454,11 +487,11 @@ async fn create_template(
             .get(0);
         let hello: Value = hello.and_then(|h| serde_json::from_str(&h).ok()).unwrap_or(Value::Null);
         if !node_has_class(&hello, &class) {
-            return Err(ApiError::new(StatusCode::BAD_REQUEST, "UNSUPPORTED", format!("no runtime class {class} on the image's node"))
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, Kind::Unsupported, format!("no runtime class {class} on the image's node"))
                 .with("field", "runtime_class"));
         }
-        if net == "egress" && !node_has_egress(&hello, &class) {
-            return Err(ApiError::new(StatusCode::BAD_REQUEST, "UNSUPPORTED", format!("the image's node has no egress for {class}"))
+        if net == Network::Egress && !node_has_egress(&hello, &class) {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, Kind::Unsupported, format!("the image's node has no egress for {class}"))
                 .with("field", "network"));
         }
         let id = new_id("tpl");
@@ -476,16 +509,16 @@ async fn create_template(
         .bind(memory)
         .bind(disk)
         .bind(now_ms())
-        .bind(net)
+        .bind(net.as_str())
         .execute(&mut **tx)
         .await;
         if let Err(e) = r {
             if crate::db::is_unique_violation(&e) {
-                return Err(ApiError::conflict("ALREADY_EXISTS", "a template in this project has this name"));
+                return Err(ApiError::conflict(Kind::AlreadyExists, "a template in this project has this name"));
             }
             return Err(e.into());
         }
-        emit(tx, Some(&project), "template.created", &id, json!({"name": name}), &caller.actor()).await?;
+        emit(tx, Some(&project), EventKind::TemplateCreated, &id, json!({"name": name}), &caller.actor()).await?;
         let t = sqlx::query("SELECT * FROM templates WHERE id = $1").bind(&id).fetch_one(&mut **tx).await?;
         Ok(Reply(StatusCode::CREATED, template_json(&t)))
     }
@@ -498,7 +531,7 @@ async fn list_templates(
     caller: Caller,
     Path(p): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
-    let project = project(&s.db, &caller, &p, "machines:read").await?;
+    let project = project(&s.db, &caller, &p, Scope::MachinesRead).await?;
     let rows = sqlx::query("SELECT * FROM templates WHERE project = $1 ORDER BY created_ms")
         .bind(&project)
         .fetch_all(&s.db.pool)
@@ -513,7 +546,7 @@ async fn show_template(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
-    let r = owned(&s, &caller, "templates", &id, "machines:read").await?;
+    let r = owned(&s, &caller, Table::Templates, &id, Scope::MachinesRead).await?;
     Ok(axum::Json(template_json(&r)))
 }
 
@@ -524,7 +557,7 @@ async fn delete_template(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let r = owned(&s, &caller, "templates", &id, "images:write").await?;
+    let r = owned(&s, &caller, Table::Templates, &id, Scope::ImagesWrite).await?;
     let project: String = r.get("project");
     let mut tx = s.db.begin().await?;
     sqlx::query("DELETE FROM templates WHERE id = $1")
@@ -534,7 +567,7 @@ async fn delete_template(
     emit(
         &mut tx,
         Some(&project),
-        "template.deleted",
+        EventKind::TemplateDeleted,
         &id,
         json!({}),
         &caller.actor(),
@@ -550,7 +583,7 @@ async fn list_operations(
     caller: Caller,
     Path(p): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
-    let project = project(&s.db, &caller, &p, "machines:read").await?;
+    let project = project(&s.db, &caller, &p, Scope::MachinesRead).await?;
     let rows = sqlx::query("SELECT * FROM operations WHERE project = $1 ORDER BY created_ms")
         .bind(&project)
         .fetch_all(&s.db.pool)
@@ -565,7 +598,7 @@ async fn show_operation(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
-    let r = owned(&s, &caller, "operations", &id, "machines:read").await?;
+    let r = owned(&s, &caller, Table::Operations, &id, Scope::MachinesRead).await?;
     Ok(axum::Json(operation_json(&r)))
 }
 
