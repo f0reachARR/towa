@@ -85,6 +85,40 @@ pub struct Firecracker {
 /// In a machine's image directory (see `suspend`): the base memory, the state of the last
 /// snapshot, and a diff not yet merged into the base.
 const MEMORY: &str = "memory";
+
+/// Firecracker's names for its VM's states (`GET /`, `PATCH /vm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VmState {
+    NotStarted,
+    Paused,
+    Resumed,
+}
+
+impl VmState {
+    fn as_str(self) -> &'static str {
+        match self {
+            VmState::NotStarted => "Not started",
+            VmState::Paused => "Paused",
+            VmState::Resumed => "Resumed",
+        }
+    }
+}
+
+/// `PUT /snapshot/create`'s kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotType {
+    Full,
+    Diff,
+}
+
+impl SnapshotType {
+    fn as_str(self) -> &'static str {
+        match self {
+            SnapshotType::Full => "Full",
+            SnapshotType::Diff => "Diff",
+        }
+    }
+}
 const VMSTATE: &str = "vmstate";
 const DIFF: &str = "diff";
 
@@ -339,7 +373,7 @@ impl Firecracker {
             &self.sock(jail),
             "PATCH",
             "/vm",
-            &json!({"state": "Resumed"}),
+            &json!({"state": VmState::Resumed.as_str()}),
         )
         .await
         .map(|_| ())
@@ -400,7 +434,7 @@ impl Firecracker {
             return Ok(Some((jail, pid)));
         };
         let state: Value = serde_json::from_str(&info).unwrap_or_default();
-        if state["state"] == "Not started" {
+        if state["state"] == VmState::NotStarted.as_str() {
             Ok(None)
         } else {
             Ok(Some((jail, pid)))
@@ -698,7 +732,7 @@ impl Runtime for Firecracker {
             return Ok(Observed::Absent);
         }
         if let Some((jail, _)) = self.running_jail(id).await? {
-            if self.vm_state(&jail).await.as_deref() == Some("Paused") {
+            if self.vm_state(&jail).await.as_deref() == Some(VmState::Paused.as_str()) {
                 self.resume_abandoned(id, &jail).await?;
             }
             return Ok(Observed::Running);
@@ -785,7 +819,9 @@ impl Runtime for Firecracker {
                 tracing::warn!(machine = %id, "the guest did not power off; killing it");
             }
         }
-        self.kill_and_teardown(id, slot).await
+        self.kill_and_teardown(id, slot).await?;
+        // The base memory of a VM restored before (guest memory, at rest): a start boots afresh.
+        self.images.remove(id)
     }
 
     async fn delete(&self, id: &str) -> Result<()> {
@@ -822,13 +858,19 @@ impl Runtime for Firecracker {
         let diff = self.cfg.snapshot_editor.is_some() && dir.join(MEMORY).exists();
         let (snap_state, snap_mem) = (root.join("snap.vmstate"), root.join("snap.mem"));
         let write = async {
-            api(&sock, "PATCH", "/vm", &json!({"state": "Paused"})).await?;
+            api(
+                &sock,
+                "PATCH",
+                "/vm",
+                &json!({"state": VmState::Paused.as_str()}),
+            )
+            .await?;
             api_within(
                 &sock,
                 "PUT",
                 "/snapshot/create",
                 &json!({
-                    "snapshot_type": if diff { "Diff" } else { "Full" },
+                    "snapshot_type": if diff { SnapshotType::Diff } else { SnapshotType::Full }.as_str(),
                     "snapshot_path": "/snap.vmstate",
                     "mem_file_path": "/snap.mem",
                 }),
@@ -943,7 +985,7 @@ impl Runtime for Firecracker {
                 &self.sock(&jail),
                 "PATCH",
                 "/vm",
-                &json!({"state": "Resumed"}),
+                &json!({"state": VmState::Resumed.as_str()}),
             )
             .await?;
             self.wait_for_agent(&jail, id).await

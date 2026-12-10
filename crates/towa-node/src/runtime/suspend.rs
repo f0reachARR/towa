@@ -85,9 +85,13 @@ impl Images {
         }
     }
 
-    /// Removes the machine's image directory. Idempotent.
+    /// Removes the machine's image directory, the marker first: a removal cut short leaves no
+    /// marker over a half image. Idempotent.
     pub fn remove(&self, id: &str) -> Result<()> {
         let dir = self.of(id);
+        if dir.exists() {
+            self.uncommit(id)?;
+        }
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

@@ -136,9 +136,10 @@ pub struct Gvisor {
 /// restored sandbox runs it again, whatever agent new sandboxes get).
 const IMAGE: &str = "image";
 const AGENT_OF: &str = "agent";
-/// Beside the marker while a restore runs: a sandbox that does not come up gives the marker
-/// back.
-const RESTORING: &str = "restoring.json";
+/// Where a checkpoint is written; renamed to `IMAGE` with the marker. One found here with no
+/// marker and no sandbox is a checkpoint that finished (the sandbox ends with it) before the
+/// marker was written, and is taken as the image.
+const IMAGE_NEW: &str = "image.new";
 /// runsc runs this in the sandbox before a checkpoint and after a restore (see the agent).
 const SAVE_RESTORE_ARGV: &str = "/run/towa/agent --save-restore";
 
@@ -671,6 +672,28 @@ impl Gvisor {
     }
 }
 
+impl Gvisor {
+    /// A finished checkpoint (`IMAGE_NEW` with runsc's state file) becomes the machine's image:
+    /// renamed and committed. Whether there was one.
+    fn adopt_checkpoint(&self, id: &str) -> Result<bool> {
+        let dir = self.images.of(id);
+        if !dir.join(IMAGE_NEW).join("checkpoint.img").exists() {
+            return Ok(false);
+        }
+        let _ = std::fs::remove_dir_all(dir.join(IMAGE));
+        std::fs::rename(dir.join(IMAGE_NEW), dir.join(IMAGE))
+            .map_err(|e| internal(format!("keeping the checkpoint: {e}")))?;
+        self.images.commit(
+            id,
+            &Marker {
+                fingerprint: self.fingerprint.clone(),
+                diff_pending: false,
+            },
+        )?;
+        Ok(true)
+    }
+}
+
 #[async_trait]
 impl Runtime for Gvisor {
     fn guest_sets_network(&self) -> bool {
@@ -689,15 +712,8 @@ impl Runtime for Gvisor {
     }
 
     async fn observe(&self, id: &str) -> Result<Observed> {
-        let dir = self.images.of(id);
-        if dir.join(RESTORING).exists() {
-            // A restore towa-node did not see through: it ran, or the image is kept.
-            if self.running_sandbox(id).await?.is_some() {
-                self.images.remove(id)?;
-                return Ok(Observed::Running);
-            }
-            std::fs::rename(dir.join(RESTORING), dir.join(suspend::MARKER))
-                .map_err(|e| internal(format!("giving the marker back: {e}")))?;
+        if self.images.marker(id)?.is_none() && self.running_sandbox(id).await?.is_none() {
+            self.adopt_checkpoint(id)?;
         }
         if self.images.marker(id)?.is_some() {
             if let Some(slot) = self.slot(id)? {
@@ -712,7 +728,7 @@ impl Runtime for Gvisor {
         if self.running_sandbox(id).await?.is_some() {
             return Ok(Observed::Running);
         }
-        // A checkpoint whose marker was never written: the sandbox ended with it.
+        // An image whose marker is gone was restored from, or never finished.
         self.images.remove(id)?;
         // What a sandbox that ended or never started leaves goes before the
         // machine is called stopped: a stopped machine holds only its disk.
@@ -812,7 +828,8 @@ impl Runtime for Gvisor {
             .unwrap_or(0);
         self.images.check_room(limit)?;
         let dir = self.images.make(id)?;
-        let image = dir.join(IMAGE);
+        let image = dir.join(IMAGE_NEW);
+        let _ = std::fs::remove_dir_all(dir.join(IMAGE));
         let _ = std::fs::remove_dir_all(&image);
         std::fs::create_dir(&image).map_err(|e| internal(format!("{}: {e}", image.display())))?;
         // The agent this sandbox runs, from its bundle.
@@ -843,14 +860,25 @@ impl Runtime for Gvisor {
             )
             .await;
         if let Err(e) = checkpoint {
-            let _ = self.images.remove(id);
-            if !self.processes(&sandbox)?.is_empty() {
+            if self.processes(&sandbox)?.is_empty() {
+                // It ended all the same: what it wrote is all there is of it.
+                tracing::warn!(machine = %id, error = %e.detail.message, "a checkpoint failed and the sandbox ended; keeping what it wrote");
+                if !self.adopt_checkpoint(id)? {
+                    return Err(e);
+                }
+            } else {
+                let _ = self.images.remove(id);
                 // Serving again at once, not after the agent's own timeout.
+                let env = format!(
+                    "{}={}",
+                    towa_guest_proto::save_restore::MODE_ENV,
+                    towa_guest_proto::save_restore::Mode::Restore.as_str()
+                );
                 let back = self
                     .runsc(&[
                         "exec",
                         "--env",
-                        "GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE=restore",
+                        &env,
                         &sandbox,
                         "/run/towa/agent",
                         "--save-restore",
@@ -859,16 +887,11 @@ impl Runtime for Gvisor {
                 if let Err(b) = back {
                     tracing::warn!(machine = %id, error = %b.detail.message, "telling the agent to serve again");
                 }
+                return Err(e);
             }
-            return Err(e);
+        } else {
+            self.adopt_checkpoint(id)?;
         }
-        self.images.commit(
-            id,
-            &Marker {
-                fingerprint: self.fingerprint.clone(),
-                diff_pending: false,
-            },
-        )?;
         if let Some(slot) = self.slot(id)? {
             self.kill_and_teardown(id, slot).await?;
         }
@@ -896,34 +919,39 @@ impl Runtime for Gvisor {
         let agent = std::fs::read_to_string(dir.join(AGENT_OF))
             .map(PathBuf::from)
             .unwrap_or_else(|_| self.agent.clone());
-        // The sandbox writes its disk from the moment it runs: the marker goes aside first.
-        std::fs::rename(dir.join(suspend::MARKER), dir.join(RESTORING))
-            .map_err(|e| internal(format!("setting the marker aside: {e}")))?;
-        let boot = async {
+        let prepare = async {
             disk::ensure_parent_cgroup(&self.cfg.prefix)?;
             if let Some(n) = net {
                 super::net::attach_gvisor(&sandbox, &n.link_prefix, n.addr).await?;
             }
             let disk = self.pool.activate(thin_id, sectors).await?;
             self.prepare(&sandbox, &disk, spec, net.is_some(), &agent)
-                .await?;
+                .await
+        };
+        if let Err(e) = prepare.await {
+            if let Err(t) = self.kill_and_teardown(id, slot).await {
+                tracing::warn!(machine = %id, error = %t.detail.message, "cleaning up a failed restore");
+            }
+            return Err(e);
+        }
+        // The sandbox writes its disk from the moment it runs: from here the image no longer
+        // holds, whatever happens.
+        self.images.uncommit(id)?;
+        let run = async {
             self.spawn(&sandbox, spec, net.is_some(), Some(&dir.join(IMAGE)))
                 .await?;
             self.check_isolated(&sandbox, net.is_some())?;
             self.wait_for_agent(&sandbox, id).await
         };
-        match boot.await {
-            Ok(()) => self.images.remove(id),
-            Err(e) => {
-                if let Err(t) = self.kill_and_teardown(id, slot).await {
-                    tracing::warn!(machine = %id, error = %t.detail.message, "cleaning up a failed restore");
-                }
-                if let Err(r) = std::fs::rename(dir.join(RESTORING), dir.join(suspend::MARKER)) {
-                    tracing::warn!(machine = %id, error = %r, "giving the marker back");
-                }
-                Err(e)
+        let r = run.await;
+        if let Err(e) = &r {
+            tracing::warn!(machine = %id, error = %e.detail.message, "a restored sandbox did not come up; it is lost");
+            if let Err(t) = self.kill_and_teardown(id, slot).await {
+                tracing::warn!(machine = %id, error = %t.detail.message, "cleaning up a failed restore");
             }
         }
+        self.images.remove(id)?;
+        r
     }
 
     async fn discard(&self, id: &str) -> Result<()> {

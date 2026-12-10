@@ -97,21 +97,24 @@ async fn idle_loop(db: Db, cfg: Config) {
     }
 }
 
-/// The idle condition on `machines` (`m`) at `$1` (now), with `$2` the desired state and `$3`
-/// the phase `running`, as a literal for `concat!`.
+/// The idle condition on `machines` at `$1` (now), with `$2` the desired state and `$3` the
+/// phase `running`, as a literal for `concat!`. On the row itself, not through a subquery of
+/// `machines`: PostgreSQL checks the row's columns again when another transaction changed it
+/// meanwhile, and everything that holds a machine off (a lease, a connect, a PATCH) changes the
+/// row (`active_ms`, `idle_suspend_ms`, `desired`).
 macro_rules! idle {
     () => {
-        "m.desired = $2 AND m.phase = $3 AND m.forgotten = 0 \
-         AND m.idle_suspend_ms IS NOT NULL AND m.active_ms + m.idle_suspend_ms <= $1 \
-         AND COALESCE((SELECT MAX(l.expires_ms) FROM leases l WHERE l.machine = m.id), 0) \
-         + m.idle_suspend_ms <= $1"
+        "machines.desired = $2 AND machines.phase = $3 AND machines.forgotten = 0 \
+         AND machines.idle_suspend_ms IS NOT NULL AND machines.active_ms + machines.idle_suspend_ms <= $1 \
+         AND COALESCE((SELECT MAX(l.expires_ms) FROM leases l WHERE l.machine = machines.id), 0) \
+         + machines.idle_suspend_ms <= $1"
     };
 }
 
 pub async fn suspend_idle(db: &Db) -> anyhow::Result<usize> {
     let now = now_ms();
     let rows = sqlx::query(concat!(
-        "SELECT m.id, m.project, m.generation, m.idle_suspend_ms FROM machines m WHERE ",
+        "SELECT machines.id, machines.project, machines.generation, machines.idle_suspend_ms FROM machines WHERE ",
         idle!()
     ))
     .bind(now)
@@ -126,9 +129,8 @@ pub async fn suspend_idle(db: &Db) -> anyhow::Result<usize> {
         let mut tx = db.begin().await?;
         let n = sqlx::query(concat!(
             "UPDATE machines SET desired = $4, generation = generation + 1, updated_ms = $1 \
-             WHERE id = $5 AND generation = $6 AND id IN (SELECT m.id FROM machines m WHERE ",
-            idle!(),
-            ")"
+             WHERE id = $5 AND generation = $6 AND ",
+            idle!()
         ))
         .bind(now)
         .bind(states::Desired::Running.as_str())

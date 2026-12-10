@@ -58,10 +58,11 @@ async fn a_suspended_machine_comes_back_as_it_was() {
     let r = m.last_restore.expect("the restore is reported");
     assert_eq!((r.generation, r.cold_boot), (3, false));
     assert_eq!(h.runtime.starts(), starts, "restored, not started again");
-    assert_eq!(
-        h.runtime.notified(),
-        ["m1"],
-        "the guest was told (its clock)"
+    // Once at its first start's reconcile (harmless), and once restored.
+    let told = h.runtime.notified();
+    assert!(
+        told.len() >= 2 && told.iter().all(|m| m == "m1"),
+        "the guest was told (its clock): {told:?}"
     );
     let execs = h.runtime.execs_of("m1").unwrap();
     assert!(execs.get(&exec).is_some(), "the process lives on");
@@ -197,4 +198,23 @@ async fn a_failed_suspend_leaves_the_machine_running_and_is_retried() {
         reconciled(m, 2, Phase::Suspended)
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_restore_that_loses_the_machine_is_told_as_a_cold_boot() {
+    let mut h = Harness::new().await;
+    h.import("img").await;
+    running(&mut h, "m1", 1).await;
+    h.put(spec("m1", 2, DesiredState::Suspended)).await.unwrap();
+    h.wait_machine("m1", "suspended", |m| reconciled(m, 2, Phase::Suspended))
+        .await;
+    h.runtime.lose_next_restore();
+    let starts = h.runtime.starts();
+    h.put(spec("m1", 3, DesiredState::Running)).await.unwrap();
+    let m = h
+        .wait_machine("m1", "started afresh", |m| reconciled(m, 3, Phase::Running))
+        .await;
+    let r = m.last_restore.expect("told");
+    assert!(r.cold_boot && r.reason.contains("did not answer"), "{r:?}");
+    assert_eq!(h.runtime.starts(), starts + 1);
 }

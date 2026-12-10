@@ -24,6 +24,7 @@ use towa_guest_agent::exec::{Config, Execs};
 use towa_guest_agent::init::{self, Machine};
 use towa_guest_agent::say;
 use towa_guest_agent::service::GuestService;
+use towa_guest_proto::save_restore;
 
 const VSOCK_PORT: u32 = 52;
 /// Where a sandbox's agent takes `save` and `restore`: inside the sandbox, on its own tmpfs.
@@ -79,11 +80,12 @@ fn role() -> Role {
 
 /// The `--save-restore` role: tells the sandbox's agent what runsc is about to do, or did.
 fn save_restore() -> ! {
-    let mode = std::env::var("GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE").unwrap_or_default();
-    if mode != "save" && mode != "restore" {
-        say!("towa-guest-agent: --save-restore: unknown mode {mode:?}");
+    let raw = std::env::var(save_restore::MODE_ENV).unwrap_or_default();
+    let Some(mode) = save_restore::Mode::parse(&raw) else {
+        say!("towa-guest-agent: --save-restore: unknown mode {raw:?}");
         std::process::exit(2);
-    }
+    };
+    let mode = mode.as_str();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -101,7 +103,7 @@ fn save_restore() -> ! {
             .unwrap_or_else(|_| Err(std::io::Error::other("no answer")))
     });
     match r {
-        Ok(l) if l.trim() == "ok" => std::process::exit(0),
+        Ok(l) if l.trim() == save_restore::OK => std::process::exit(0),
         Ok(l) => say!("towa-guest-agent: --save-restore {mode}: {}", l.trim()),
         Err(e) => say!("towa-guest-agent: --save-restore {mode}: {e}"),
     }
@@ -184,11 +186,15 @@ async fn serve_sandbox(service: Arc<GuestService>, path: String) {
     tokio::spawn(control(tx));
     loop {
         let _ = std::fs::remove_file(&path);
-        let listener = match tokio::net::UnixListener::bind(&path) {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!(error = %e, path, "binding the unix socket");
-                std::process::exit(1);
+        // Not given up on: as PID 1, the agent ending would end the machine.
+        let listener = loop {
+            match tokio::net::UnixListener::bind(&path) {
+                Ok(l) => break l,
+                Err(e) => {
+                    tracing::error!(error = %e, path, "binding the unix socket; trying again");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let _ = std::fs::remove_file(&path);
+                }
             }
         };
         tracing::info!(path, "listening on a unix socket");
@@ -263,16 +269,20 @@ async fn control(tx: mpsc::Sender<Control>) {
                 return;
             }
             let (done_tx, done_rx) = oneshot::channel();
-            let c = match line.trim() {
-                "save" => Control::Save(done_tx),
-                "restore" => Control::Restore(done_tx),
-                other => {
-                    let _ = w.write_all(format!("unknown {other:?}\n").as_bytes()).await;
+            let c = match save_restore::Mode::parse(line.trim()) {
+                Some(save_restore::Mode::Save) => Control::Save(done_tx),
+                Some(save_restore::Mode::Restore) => Control::Restore(done_tx),
+                None => {
+                    let _ = w
+                        .write_all(format!("unknown {:?}\n", line.trim()).as_bytes())
+                        .await;
                     return;
                 }
             };
             if tx.send(c).await.is_ok() && done_rx.await.is_ok() {
-                let _ = w.write_all(b"ok\n").await;
+                let _ = w
+                    .write_all(format!("{}\n", save_restore::OK).as_bytes())
+                    .await;
             }
         });
     }

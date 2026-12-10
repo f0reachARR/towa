@@ -42,14 +42,6 @@ async fn connect(
     if m.get::<i64, _>("forgotten") != 0 {
         return Err(ApiError::not_found("machine"));
     }
-    // A suspended machine is resumed by asking for it, not by connecting (ADR 3).
-    if crate::states::Desired::parse(&m.get::<String, _>("desired"))
-        == Some(crate::states::Desired::Suspended)
-    {
-        return Err(ApiError::precondition(
-            "the machine is suspended: set desired_state to running first",
-        ));
-    }
     let ops: Vec<Op> = match body.as_ref().and_then(|b| b.get("ops")) {
         None | Some(Value::Null) => Op::ALL.to_vec(),
         Some(v) => serde_json::from_value::<Vec<String>>(v.clone())
@@ -87,12 +79,24 @@ async fn connect(
     let token = data_token::sign(&key, &claims);
     let project: String = m.get("project");
     let mut tx = s.db.begin().await?;
-    // A connect is use: the idle time starts again.
-    sqlx::query("UPDATE machines SET active_ms = $1 WHERE id = $2 AND active_ms < $1")
-        .bind(now)
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
+    // A connect is use: the idle time starts again. In the same statement, a suspended machine
+    // is refused: it is resumed by asking for it, not by connecting (ADR 3), and an idle
+    // suspend that came first wins.
+    let n = sqlx::query(
+        "UPDATE machines SET active_ms = CASE WHEN active_ms < $1 THEN $1 ELSE active_ms END \
+         WHERE id = $2 AND desired <> $3",
+    )
+    .bind(now)
+    .bind(&id)
+    .bind(crate::states::Desired::Suspended.as_str())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(ApiError::precondition(
+            "the machine is suspended: set desired_state to running first",
+        ));
+    }
     emit(
         &mut tx,
         Some(&project),
@@ -163,6 +167,15 @@ async fn create_lease(
     .bind(&note)
     .bind(now + ttl)
     .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    // The machine's row too: an idle suspend deciding at the same time sees it changed and
+    // checks again (see control::idle).
+    sqlx::query(
+        "UPDATE machines SET active_ms = CASE WHEN active_ms < $1 THEN $1 ELSE active_ms END WHERE id = $2",
+    )
+    .bind(now)
+    .bind(&id)
     .execute(&mut *tx)
     .await?;
     emit(
@@ -248,6 +261,16 @@ async fn renew_lease(
         .bind(&id)
         .execute(&mut *tx)
         .await?;
+    // The machine's row too: an idle suspend deciding at the same time sees it changed and
+    // checks again (see control::idle).
+    sqlx::query(
+        "UPDATE machines SET active_ms = CASE WHEN active_ms < $1 THEN $1 ELSE active_ms END WHERE id = $2",
+    )
+    .bind(now)
+    .bind(r.get::<String, _>("machine"))
+    .execute(&mut *tx)
+    .await?;
+
     emit(
         &mut tx,
         Some(&project),

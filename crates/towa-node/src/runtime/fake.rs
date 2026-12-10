@@ -52,6 +52,8 @@ pub struct FakeRuntime {
     fail_suspend: Mutex<Vec<Failure>>,
     /// The class does not report `suspend`.
     no_suspend: std::sync::atomic::AtomicBool,
+    /// The next restore fails once the machine ran: its image is gone.
+    lose_restore: std::sync::atomic::AtomicBool,
 }
 
 /// The guest side of a running fake machine.
@@ -101,6 +103,12 @@ impl FakeRuntime {
     /// Machines told they were restored, in order.
     pub fn notified(&self) -> Vec<String> {
         self.notified.lock().unwrap().clone()
+    }
+
+    /// The next restore fails after the machine ran, which takes its image.
+    pub fn lose_next_restore(&self) {
+        self.lose_restore
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The class stops reporting `suspend`.
@@ -299,6 +307,20 @@ impl Runtime for FakeRuntime {
                 "restore while not suspended",
             ));
         };
+        if self
+            .lose_restore
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            execs.kill_all();
+            self.machines
+                .lock()
+                .unwrap()
+                .insert(spec.id.clone(), Observed::Stopped);
+            return Err(Failure::retry(
+                ErrorKind::GuestUnreachable,
+                "the guest did not answer",
+            ));
+        }
         self.guests.lock().unwrap().insert(
             spec.id.clone(),
             FakeGuest {

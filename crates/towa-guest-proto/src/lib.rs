@@ -20,6 +20,37 @@ pub mod capability {
     pub const RESTORE: &str = "restore";
 }
 
+/// What runsc tells `towa-guest-agent --save-restore` in a gVisor sandbox, and what that tells
+/// the sandbox's agent over its control socket (one line each way).
+pub mod save_restore {
+    /// The variable runsc sets for the hook (`runsc checkpoint --save-restore-exec-argv`).
+    pub const MODE_ENV: &str = "GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE";
+    /// The agent's answer once done.
+    pub const OK: &str = "ok";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Mode {
+        /// Before a checkpoint: let go of the host socket.
+        Save,
+        /// After a restore (or a failed checkpoint): serve again.
+        Restore,
+    }
+
+    impl Mode {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Mode::Save => "save",
+                Mode::Restore => "restore",
+            }
+        }
+        pub fn parse(s: &str) -> Option<Mode> {
+            [Mode::Save, Mode::Restore]
+                .into_iter()
+                .find(|m| m.as_str() == s)
+        }
+    }
+}
+
 pub mod v1 {
     tonic::include_proto!("towa.guest.v1");
 

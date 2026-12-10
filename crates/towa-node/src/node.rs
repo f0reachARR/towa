@@ -117,6 +117,8 @@ struct Inner {
     /// this process. One running without it (towa-node restarted between its start and the
     /// check) is configured and checked again.
     egress_checked: Mutex<HashSet<String>>,
+    /// Running machines whose clock was checked under this process (see `check_clock`).
+    clock_checked: Mutex<HashSet<String>>,
     suspends: tokio::sync::Semaphore,
     restores: tokio::sync::Semaphore,
 }
@@ -231,6 +233,7 @@ impl Node {
                 machines_changed: Notify::new(),
                 shutdown: watch::channel(false).0,
                 egress_checked: Mutex::new(HashSet::new()),
+                clock_checked: Mutex::new(HashSet::new()),
                 suspends: tokio::sync::Semaphore::new(config_limits.0.max(1)),
                 restores: tokio::sync::Semaphore::new(config_limits.1.max(1)),
             }),
@@ -831,6 +834,7 @@ impl Node {
         for _ in 0..MAX_ACTIONS {
             let action = match (desired, observed) {
                 (DesiredState::Running, Observed::Running) => {
+                    self.check_clock(&rt, id).await;
                     return self.egress_recheck(&rt, record).await.map(|()| Step::Done);
                 }
                 (DesiredState::Stopped, Observed::Stopped) => return Ok(Step::Done),
@@ -868,6 +872,7 @@ impl Node {
             };
             if !matches!(action, Action::Create) {
                 self.inner.egress_checked.lock().unwrap().remove(id);
+                self.inner.clock_checked.lock().unwrap().remove(id);
             }
             let result = match action {
                 Action::Create => {
@@ -1007,24 +1012,40 @@ impl Node {
                 }
             },
         };
-        rt.restore(spec, net.as_ref()).await?;
-        // The clock first: it stood still while the machine was suspended.
-        let mut told = rt.notify_restored(id).await;
-        for _ in 0..2 {
-            if told.is_ok() {
-                break;
+        if let Err(f) = rt.restore(spec, net.as_ref()).await {
+            // A restore that got as far as running the machine took its image with it: the
+            // machine is lost and boots afresh next, which is told, never silent.
+            if !matches!(rt.observe(id).await, Ok(Observed::Suspended)) {
+                self.update_status(id, |s| {
+                    s.last_restore = Some(Restore {
+                        generation: record.generation(),
+                        cold_boot: true,
+                        reason: format!(
+                            "the restore failed once the machine ran: {}",
+                            f.detail.message
+                        ),
+                        at: Some(now()),
+                    });
+                });
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            told = rt.notify_restored(id).await;
+            return Err(f);
         }
-        if let Err(f) = told {
-            tracing::warn!(machine = %id, error = %f.detail.message, "the restored guest's clock may be off");
-        }
+        // The clock first: it stood still while the machine was suspended. Until it is set,
+        // the running machine's reconciles try again (`clock_checked`).
+        self.inner.clock_checked.lock().unwrap().remove(id);
+        self.check_clock(rt, id).await;
         if let (Some(n), Some(e)) = (&net, self.egress_of(spec)) {
             // Not running until it holds; but suspended again rather than stopped, so its
             // processes are not lost to a check that may pass later.
             if let Err(f) = self.egress_check(rt, e, id, n.addr).await {
-                if let Err(s) = rt.suspend(id).await {
+                let again = match self.inner.suspends.acquire().await {
+                    Ok(_turn) => rt.suspend(id).await,
+                    Err(_) => Err(Failure::retry(
+                        ErrorKind::Internal,
+                        "the node is shutting down",
+                    )),
+                };
+                if let Err(s) = again {
                     tracing::warn!(machine = %id, error = %s.detail.message, "suspending again after a failed egress check; stopping it");
                     if let Err(s) = rt.stop(id).await {
                         tracing::warn!(machine = %id, error = %s.detail.message, "stopping after a failed egress check");
@@ -1042,6 +1063,30 @@ impl Node {
             });
         });
         Ok(None)
+    }
+
+    /// Sets a running machine's clock to the host's once under this process, if its guest can:
+    /// after a restore, and after a towa-node restart (which may have resumed a VM that a
+    /// restore left paused, before it was told). A failure is tried again at the next reconcile.
+    async fn check_clock(&self, rt: &Arc<dyn Runtime>, id: &str) {
+        if self.inner.clock_checked.lock().unwrap().contains(id) {
+            return;
+        }
+        let can = match rt.guest_capabilities(id).await {
+            Ok(caps) => caps
+                .iter()
+                .any(|c| c == towa_guest_proto::capability::RESTORE),
+            Err(_) => return,
+        };
+        if can && let Err(f) = rt.notify_restored(id).await {
+            tracing::warn!(machine = %id, error = %f.detail.message, "setting the guest's clock; trying again later");
+            return;
+        }
+        self.inner
+            .clock_checked
+            .lock()
+            .unwrap()
+            .insert(id.to_owned());
     }
 
     /// The node's egress, if the machine goes out through it.
