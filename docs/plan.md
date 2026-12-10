@@ -293,16 +293,35 @@ egress の段階（1e）を suspend の段階（1f）より前に置くのは、
 
 ### 段階 2：上位層とつなぐ
 
+towa-broker と towa-mcp を先に作り、その上に、マシンの中のエージェントが別のマシンを作る仕組みを載せる（[ADR 6](adr/0006-machine-authority-and-broker.md)）。
+
+#### 2a：towa-broker
+
+- kanata の `grpc` の secret source（broker v2 の `Resolve`）。問い合わせのたびに、マシンに Credential が結びついているかを確かめる。値は DB に共通鍵で暗号化して置き、利用者が自分の値を自分の Credential として登録できるようにする（段階 1 では運用者だけが登録する）。
+- 完了条件：利用者が登録した値でプレースホルダーが置き換わり、本物の値がゲストに入らないこと。その Credential が結びついていない別のマシンには値が渡らないこと。取り消すと、次の配り直しから置き換えが止まること。
+
+#### 2b：towa-mcp
+
+- AI がマシンを操作するための MCP の変換。Streamable HTTP のサーバーで、自分の権限は持たず、呼び出し元のトークンで towa-api とデータプレーンを使う。ツールは、マシンの作成、一覧、停止、削除、exec、ファイル、commit、Template と Image の一覧。
+- 完了条件：MCP クライアントが委任のトークンで、マシンを作り、exec し、ファイルを読み書きし、commit できること。
+
+#### 2c：マシンのトークンと子のマシン
+
+- kanata が注入するマシンのトークン、子を作る方針（`spawn`）、子は親より広げないこと、親を消すと子も消えること、親と子がデータプレーンで話すこと。
+- 完了条件：gVisor のマシンの中のエージェントが、別の Template から Firecracker の子を作り、データプレーンで子と話せること。親を超える要求は拒否され、トークンはゲストに入らないこと。親を suspend しても子の作業が続き、親を消すと子も消えること。
+
+#### 2c より後
+
 - 上位層の最初のアプリとして、SSH の入口を別リポジトリで作る。
-- towa-mcp（AI がマシンを操作するための MCP 変換）。
 - Webhook によるイベントの配信。
 - 拒否、イベント、期限つきの許可、再試行による承認の流れ。
-- towa-broker（Credential を使うときに確かめる secret source、利用者ごとの OAuth のトークン）。towa-broker が値を持ち、利用者が自分の Credential を自分で登録できるようにする（段階 1 では運用者だけが登録する）。
+- towa-broker での利用者ごとの OAuth のトークン（kanata の `Rewrite`）。
 - assertion を受けたサービスが、マシンの egress の Principal を引ける API。
 
 ### 段階 3：資源を広げる
 
 - フォークと Checkpoint。Checkpoint を元にした Template。
+- 動いているマシンのディスクだけのスナップショット（ランタイムクラスをまたいでディスクを引き継ぐため。段階 2 では、親と子が別の Image を使う形を先にした）。
 - towa-build（Dockerfile のビルドと `docker export` での取り込み）。
 - 後からつなぐ Volume。
 
