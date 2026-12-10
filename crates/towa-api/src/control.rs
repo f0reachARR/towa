@@ -13,7 +13,7 @@ use sqlx::Row;
 use tonic::transport::{Channel, Endpoint};
 use towa_node_proto::v1::node_client::NodeClient;
 use towa_node_proto::v1::{
-    DeleteImage, EgressConfig, EgressMode, EgressStatus, ErrorDetail, ErrorKind,
+    CommitImage, DeleteImage, EgressConfig, EgressMode, EgressStatus, ErrorDetail, ErrorKind,
     ForgetMachineRequest, GetStateRequest, HelloRequest, Image, ImageState, ImportImage,
     MachineSpec, MachineStatus, NetworkSpec, NodeState, NodeStatus, OciSource, Operation,
     OperationSpec, OperationState, Phase, PutEgressRequest, PutMachineRequest, ReadDenialsRequest,
@@ -771,15 +771,21 @@ async fn images(
                 Some(op) => op.clone(),
                 None => {
                     let reference: String = r.get("reference");
-                    let spec = OperationSpec {
-                        kind: Some(operation_spec::Kind::ImportImage(ImportImage {
+                    let kind = match r.get::<Option<String>, _>("source_machine") {
+                        Some(machine) => operation_spec::Kind::CommitImage(CommitImage {
+                            image_id: id.clone(),
+                            machine_id: machine,
+                            generation: r.get::<i64, _>("source_generation") as u64,
+                        }),
+                        None => operation_spec::Kind::ImportImage(ImportImage {
                             image_id: id.clone(),
                             source: Some(import_image::Source::Oci(OciSource {
                                 reference,
                                 platform: String::new(),
                             })),
-                        })),
+                        }),
                     };
+                    let spec = OperationSpec { kind: Some(kind) };
                     // The same ID again does not import twice.
                     match client
                         .start_operation(StartOperationRequest {
@@ -915,7 +921,8 @@ async fn image_ready(
 ) -> anyhow::Result<()> {
     let mut tx = db.begin().await?;
     let n = sqlx::query(
-        "UPDATE images SET state = $5, digest = $1, size_bytes = $2, user_name = $3 WHERE id = $4 AND state = $6",
+        "UPDATE images SET state = $5, digest = $1, size_bytes = $2, user_name = $3, guest_written = $7 \
+         WHERE id = $4 AND state = $6",
     )
     .bind(&img.digest)
     .bind(img.size_bytes as i64)
@@ -923,11 +930,26 @@ async fn image_ready(
     .bind(id)
     .bind(states::ImageState::Ready.as_str())
     .bind(states::ImageState::Importing.as_str())
+    .bind(img.guest_written as i64)
     .execute(&mut *tx)
     .await?
     .rows_affected();
     if n > 0 {
         finish_op(&mut tx, op, None).await?;
+        if let Some(tag) = commit_done(&mut tx, id, op).await? {
+            let before = crate::api::put_tag(&mut tx, project, &tag, id)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.message))?;
+            emit(
+                &mut tx,
+                Some(project),
+                EventKind::ImageTagged,
+                id,
+                json!({"tag": tag, "previous": before}),
+                &Actor::default(),
+            )
+            .await?;
+        }
         emit(
             &mut tx,
             Some(project),
@@ -941,6 +963,32 @@ async fn image_ready(
     tx.commit().await?;
     db.events.notify_waiters();
     Ok(())
+}
+
+/// A commit's image is ready or failed: its machine may change again. The tag the commit asked
+/// for, if any (moved only to a ready image).
+async fn commit_done(
+    tx: &mut crate::db::Tx<'_>,
+    image: &str,
+    op: &str,
+) -> anyhow::Result<Option<String>> {
+    sqlx::query(
+        "UPDATE machines SET committing = committing - 1 \
+         WHERE id = (SELECT source_machine FROM images WHERE id = $1) AND committing > 0",
+    )
+    .bind(image)
+    .execute(&mut **tx)
+    .await?;
+    let args: Option<String> =
+        sqlx::query("SELECT args FROM operations WHERE id = $1 AND kind = $2")
+            .bind(op)
+            .bind(states::OperationKind::CommitImage.as_str())
+            .fetch_optional(&mut **tx)
+            .await?
+            .map(|r| r.get(0));
+    Ok(args
+        .and_then(|a| serde_json::from_str::<Value>(&a).ok())
+        .and_then(|a| a["tag"].as_str().map(str::to_owned)))
 }
 
 async fn image_failed(
@@ -961,6 +1009,7 @@ async fn image_failed(
         .rows_affected();
     if n > 0 {
         finish_op(&mut tx, op, Some(e)).await?;
+        commit_done(&mut tx, id, op).await?;
         emit(
             &mut tx,
             Some(project),

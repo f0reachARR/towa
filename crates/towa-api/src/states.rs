@@ -87,6 +87,8 @@ crate::str_enum! {
     pub enum OperationKind {
         ImportImage = "import_image",
         DeleteImage = "delete_image",
+        /// Stage 1g: an image from a stopped machine's disk.
+        CommitImage = "commit_image",
     }
 }
 

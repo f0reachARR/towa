@@ -20,12 +20,17 @@ crate::str_enum! {
         EgressDenialsSuppressed = "egress.denials_suppressed",
         EgressResourceChanged = "egress.resource_changed",
         EgressResourceDeleted = "egress.resource_deleted",
+        /// Stage 1g: an image is being made from a stopped machine's disk.
+        ImageCommitting = "image.committing",
         ImageDeleteFailed = "image.delete_failed",
         ImageDeleted = "image.deleted",
         ImageDeleting = "image.deleting",
         ImageFailed = "image.failed",
         ImageImporting = "image.importing",
         ImageReady = "image.ready",
+        /// A tag now names an image (it may have named another before).
+        ImageTagged = "image.tagged",
+        ImageUntagged = "image.untagged",
         LeaseCreated = "lease.created",
         LeaseReleased = "lease.released",
         LeaseRenewed = "lease.renewed",

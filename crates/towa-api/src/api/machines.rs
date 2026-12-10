@@ -150,7 +150,18 @@ async fn create(
             .fetch_optional(&mut **tx)
             .await?
             .ok_or_else(|| ApiError::invalid("template", "no such template in this project"))?;
-        let image_id: String = t.get("image");
+        // A template that follows a tag takes the image the tag names now; the machine keeps it
+        // whatever the tag names later (ADR 4).
+        let image_id: String = match t.get::<Option<String>, _>("image_tag") {
+            None => t.get("image"),
+            Some(tag) => sqlx::query("SELECT image FROM image_tags WHERE project = $1 AND tag = $2")
+                .bind(&project)
+                .bind(&tag)
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, Kind::ImageNotFound, format!("the template's tag {tag} names no image")))?
+                .get(0),
+        };
         let class: String = t.get("runtime_class");
         let network = Network::parse(&t.get::<String, _>("network"))
             .ok_or_else(|| ApiError::internal("a template with an unknown network"))?;
@@ -162,7 +173,7 @@ async fn create(
         let version = if egress { Some(crate::egress::bump(tx).await?) } else { None };
         let fields = if egress { Some(fields_from(tx, &project, egress_body.as_ref()).await?) } else { None };
         let (vcpus, memory, disk) = overrides.unwrap_or((t.get("vcpus"), t.get("memory_bytes"), t.get("disk_bytes")));
-        let image = sqlx::query("SELECT state, node, size_bytes FROM images WHERE id = $1")
+        let image = sqlx::query("SELECT state, node, size_bytes, guest_written FROM images WHERE id = $1")
             .bind(&image_id)
             .fetch_one(&mut **tx)
             .await?;
@@ -191,6 +202,7 @@ async fn create(
         if egress && !node_has_egress(&hello, &class) {
             return Err(ApiError::new(StatusCode::CONFLICT, Kind::Unsupported, format!("the node no longer has egress for {class}")));
         }
+        super::commits::check_guest_written(&hello, &class, image.get::<i64, _>("guest_written") != 0, "template")?;
         if idle.is_some() && !class_suspends(&hello, &class) {
             return Err(ApiError::new(StatusCode::CONFLICT, Kind::Unsupported, format!("{class} cannot suspend"))
                 .with("field", "idle_suspend_secs"));
@@ -374,7 +386,7 @@ async fn apply(
     if cur_desired != Some(want) || policy != cur_policy {
         let changed = sqlx::query(
             "UPDATE machines SET desired = $1, restore_policy = $2, generation = generation + 1, updated_ms = $3, \
-             active_ms = CASE WHEN $1 = $6 THEN $3 ELSE active_ms END WHERE id = $4 AND generation = $5",
+             active_ms = CASE WHEN $1 = $6 THEN $3 ELSE active_ms END WHERE id = $4 AND generation = $5 AND committing = 0",
         )
         .bind(want.as_str())
         .bind(policy.as_str())
@@ -386,6 +398,16 @@ async fn apply(
         .await?
         .rows_affected();
         if changed == 0 {
+            let committing: i64 = sqlx::query("SELECT committing FROM machines WHERE id = $1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?
+                .get(0);
+            if committing > 0 {
+                return Err(ApiError::precondition(
+                    "an image is being committed from the machine: it stays as it is until that is done",
+                ));
+            }
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 Kind::GenerationMismatch,

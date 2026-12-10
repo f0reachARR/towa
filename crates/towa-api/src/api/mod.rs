@@ -1,6 +1,8 @@
 //! The HTTP API (docs/design/api.md). Handlers write only the database;
 //! the control loop alone talks to nodes.
 
+mod commits;
+pub(crate) use commits::put_tag;
 mod egress;
 mod events;
 mod images;
@@ -61,6 +63,7 @@ pub fn router(state: AppState) -> Router {
         .merge(projects::routes())
         .merge(nodes::routes())
         .merge(images::routes())
+        .merge(commits::routes())
         .merge(machines::routes())
         .merge(events::routes())
         .merge(sessions::routes())

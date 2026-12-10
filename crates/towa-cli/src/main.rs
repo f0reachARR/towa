@@ -207,6 +207,20 @@ enum ImageCmd {
     Rm {
         id: String,
     },
+    /// Points a tag of the project at an image (an id or a name); templates made with
+    /// `--image-tag` take the image it names when each machine is made.
+    Tag {
+        project: String,
+        tag: String,
+        image: String,
+    },
+    Untag {
+        project: String,
+        tag: String,
+    },
+    Tags {
+        project: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -214,8 +228,16 @@ enum TemplateCmd {
     Create {
         project: String,
         name: String,
+        /// The image, an id or a name.
+        #[arg(
+            long,
+            required_unless_present = "image_tag",
+            conflicts_with = "image_tag"
+        )]
+        image: Option<String>,
+        /// A tag to follow instead: each machine takes the image the tag names then.
         #[arg(long)]
-        image: String,
+        image_tag: Option<String>,
         #[arg(long = "class")]
         runtime_class: String,
         #[arg(long, default_value_t = 1)]
@@ -315,6 +337,16 @@ enum MachineCmd {
     /// Suspends a running machine: it comes back as it ran with `start`.
     Suspend {
         id: String,
+    },
+    /// Makes an image from a stopped machine's disk; the machine stays as it is until the
+    /// image is ready.
+    Commit {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// Points this tag at the image once it is ready.
+        #[arg(long)]
+        tag: Option<String>,
     },
     /// Changes the restore policy or the idle suspend.
     SetSuspend {
@@ -744,11 +776,24 @@ fn main() {
         Cmd::Image(ImageCmd::List { project }) => c.get(&format!("/v1/projects/{project}/images")),
         Cmd::Image(ImageCmd::Show { id }) => c.get(&format!("/v1/images/{id}")),
         Cmd::Image(ImageCmd::Rm { id }) => c.delete(&format!("/v1/images/{id}"), true),
-        Cmd::Template(TemplateCmd::Create { project, name, image, runtime_class, vcpus, memory_mib, disk_gib, network }) => c.post(
-            &format!("/v1/projects/{project}/templates"),
-            json!({"name": name, "image": image, "runtime_class": runtime_class, "network": spelled(network),
-                   "resources": {"vcpus": vcpus, "memory_bytes": memory_mib * MIB, "disk_bytes": disk_gib * 1024 * MIB}}),
+        Cmd::Image(ImageCmd::Tag { project, tag, image }) => c.call(
+            reqwest::Method::PUT,
+            &format!("/v1/projects/{project}/image-tags/{tag}"),
+            Some(json!({"image": image})),
+            true,
         ),
+        Cmd::Image(ImageCmd::Untag { project, tag }) => c.delete(&format!("/v1/projects/{project}/image-tags/{tag}"), false),
+        Cmd::Image(ImageCmd::Tags { project }) => c.get(&format!("/v1/projects/{project}/image-tags")),
+        Cmd::Template(TemplateCmd::Create { project, name, image, image_tag, runtime_class, vcpus, memory_mib, disk_gib, network }) => {
+            let mut body = json!({"name": name, "runtime_class": runtime_class, "network": spelled(network),
+                                  "resources": {"vcpus": vcpus, "memory_bytes": memory_mib * MIB, "disk_bytes": disk_gib * 1024 * MIB}});
+            match (image, image_tag) {
+                (_, Some(t)) => body["image_tag"] = json!(t),
+                (Some(i), None) => body["image"] = json!(i),
+                (None, None) => unreachable!("clap requires one"),
+            }
+            c.post(&format!("/v1/projects/{project}/templates"), body)
+        }
         Cmd::Template(TemplateCmd::List { project }) => c.get(&format!("/v1/projects/{project}/templates")),
         Cmd::Template(TemplateCmd::Show { id }) => c.get(&format!("/v1/templates/{id}")),
         Cmd::Template(TemplateCmd::Rm { id }) => c.delete(&format!("/v1/templates/{id}"), false),
@@ -764,6 +809,9 @@ fn main() {
         Cmd::Machine(MachineCmd::Start { id }) => c.patch(&format!("/v1/machines/{id}"), json!({"desired_state": spelled(Desired::Running)})),
         Cmd::Machine(MachineCmd::Stop { id }) => c.patch(&format!("/v1/machines/{id}"), json!({"desired_state": spelled(Desired::Stopped)})),
         Cmd::Machine(MachineCmd::Suspend { id }) => c.patch(&format!("/v1/machines/{id}"), json!({"desired_state": spelled(Desired::Suspended)})),
+        Cmd::Machine(MachineCmd::Commit { id, name, tag }) => {
+            c.post(&format!("/v1/machines/{id}/commit"), json!({"name": name, "tag": tag}))
+        }
         Cmd::Machine(MachineCmd::SetSuspend { id, suspend, no_idle_suspend }) => {
             let mut body = json!({});
             suspend.fill(&mut body);

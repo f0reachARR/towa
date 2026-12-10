@@ -235,6 +235,24 @@ ALTER TABLE machines ADD COLUMN idle_suspend_ms BIGINT;
 ALTER TABLE machines ADD COLUMN active_ms BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE machines ADD COLUMN last_restore TEXT;
 "#,
+    // Stage 1g: commits and tags (docs/design/api.md).
+    r#"
+ALTER TABLE images ADD COLUMN parent TEXT;
+ALTER TABLE images ADD COLUMN source_machine TEXT;
+ALTER TABLE images ADD COLUMN source_generation BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE images ADD COLUMN created_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE images ADD COLUMN guest_written BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE templates ADD COLUMN image_tag TEXT;
+ALTER TABLE machines ADD COLUMN committing BIGINT NOT NULL DEFAULT 0;
+CREATE TABLE image_tags (
+    project TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    image TEXT NOT NULL,
+    updated_ms BIGINT NOT NULL,
+    PRIMARY KEY (project, tag)
+);
+CREATE INDEX image_tags_image ON image_tags (image);
+"#,
 ];
 
 pub fn now_ms() -> i64 {

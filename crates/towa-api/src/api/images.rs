@@ -51,6 +51,12 @@ pub(crate) fn image_json(r: &sqlx::any::AnyRow) -> Value {
         "error": r.get::<Option<String>, _>("error").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
         "node": r.get::<String, _>("node"),
         "created_ms": r.get::<i64, _>("created_ms"),
+        // Where it came from (ADR 4): the image and machine a commit was made from, and who.
+        "parent": r.get::<Option<String>, _>("parent"),
+        "source_machine": r.get::<Option<String>, _>("source_machine"),
+        "created_by": r.get::<String, _>("created_by"),
+        // A guest wrote its disk's blocks: only classes that report disk.guest_blocks take it.
+        "guest_written": r.get::<i64, _>("guest_written") != 0,
     })
 }
 
@@ -60,6 +66,8 @@ pub(crate) fn template_json(r: &sqlx::any::AnyRow) -> Value {
         "project": r.get::<String, _>("project"),
         "name": r.get::<String, _>("name"),
         "image": r.get::<String, _>("image"),
+        // Followed: each machine made from the template takes the image the tag names then.
+        "image_tag": r.get::<Option<String>, _>("image_tag"),
         "runtime_class": r.get::<String, _>("runtime_class"),
         "network": r.get::<String, _>("network"),
         "resources": {
@@ -325,8 +333,9 @@ async fn delete_image(
             return Err(ApiError::precondition(format!("the image is {state}")));
         }
         let used: i64 = sqlx::query(
-            "SELECT (SELECT COUNT(*) FROM templates WHERE image = $1) + \
-             (SELECT COUNT(*) FROM machines WHERE image = $1 AND forgotten = 0)",
+            "SELECT (SELECT COUNT(*) FROM templates WHERE image = $1 AND image_tag IS NULL) + \
+             (SELECT COUNT(*) FROM machines WHERE image = $1 AND forgotten = 0) + \
+             (SELECT COUNT(*) FROM image_tags WHERE image = $1)",
         )
         .bind(&id)
         .fetch_one(&mut **tx)
@@ -335,7 +344,7 @@ async fn delete_image(
         if used > 0 {
             // Rolled back with the transaction: the image stays as it was.
             return Err(ApiError::precondition(
-                "templates or machines use this image",
+                "templates, machines or tags use this image",
             ));
         }
         let op = new_operation(tx, &project, OperationKind::DeleteImage, &id, &json!({})).await?;
@@ -460,7 +469,16 @@ async fn create_template(
     let project = project(&s.db, &caller, &p, Scope::ImagesWrite).await?;
     let name = field(&body, "name")?.to_owned();
     check_name("name", &name)?;
-    let image_ref = field(&body, "image")?.to_owned();
+    let (image_ref, follow) = match (opt_field(&body, "image")?, opt_field(&body, "image_tag")?) {
+        (Some(i), None) => (i.to_owned(), false),
+        (None, Some(t)) => (t.to_owned(), true),
+        _ => {
+            return Err(ApiError::invalid(
+                "image",
+                "either image (an id or a name) or image_tag",
+            ));
+        }
+    };
     let class = field(&body, "runtime_class")?.to_owned();
     let net = network(super::opt_field(&body, "network")?)?;
     let (vcpus, memory, disk) = resources(body.get("resources"), "resources")?;
@@ -470,12 +488,24 @@ async fn create_template(
     };
     let tx = &mut p.tx;
     let result: ApiResult<Reply> = async move {
-        let image = sqlx::query("SELECT id, node, state, size_bytes FROM images WHERE project = $1 AND (id = $2 OR name = $2)")
+        let image = if follow {
+            sqlx::query(
+                "SELECT i.id, i.node, i.state, i.size_bytes, i.guest_written FROM image_tags t \
+                 JOIN images i ON i.id = t.image WHERE t.project = $1 AND t.tag = $2",
+            )
             .bind(&project)
             .bind(&image_ref)
             .fetch_optional(&mut **tx)
             .await?
-            .ok_or_else(|| ApiError::invalid("image", "no such image in this project"))?;
+            .ok_or_else(|| ApiError::invalid("image_tag", "no such tag in this project"))?
+        } else {
+            sqlx::query("SELECT id, node, state, size_bytes, guest_written FROM images WHERE project = $1 AND (id = $2 OR name = $2)")
+                .bind(&project)
+                .bind(&image_ref)
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or_else(|| ApiError::invalid("image", "no such image in this project"))?
+        };
         if !claim_image(tx, &image.get::<String, _>("id"), &[ImageState::Ready, ImageState::Importing, ImageState::Failed]).await? {
             return Err(ApiError::invalid("image", "the image is being deleted or gone"));
         }
@@ -494,11 +524,12 @@ async fn create_template(
             return Err(ApiError::new(StatusCode::BAD_REQUEST, Kind::Unsupported, format!("the image's node has no egress for {class}"))
                 .with("field", "network"));
         }
+        super::commits::check_guest_written(&hello, &class, image.get::<i64, _>("guest_written") != 0, "runtime_class")?;
         let id = new_id("tpl");
         let image_id: String = image.get("id");
         let r = sqlx::query(
-            "INSERT INTO templates (id, project, name, image, runtime_class, vcpus, memory_bytes, disk_bytes, created_ms, network) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            "INSERT INTO templates (id, project, name, image, runtime_class, vcpus, memory_bytes, disk_bytes, created_ms, network, image_tag) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(&id)
         .bind(&project)
@@ -510,6 +541,7 @@ async fn create_template(
         .bind(disk)
         .bind(now_ms())
         .bind(net.as_str())
+        .bind(follow.then_some(image_ref.as_str()))
         .execute(&mut **tx)
         .await;
         if let Err(e) = r {
