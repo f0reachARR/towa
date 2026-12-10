@@ -159,8 +159,8 @@ for m in $f $g; do
   log "$m: exec, files"
   r=$(tool exec "{\"machine\": \"$m\", \"command\": \"cat; echo e >&2; exit 7\", \"stdin\": \"in-$m\"}")
   echo "$r" | jq -e ".exit_code == 7 and .stdout.text == \"in-$m\" and .stderr.text == \"e\\n\"" >/dev/null || fail "$m: exec: $r"
-  tool write_file "{\"machine\": \"$m\", \"path\": \"/root/note\", \"content\": \"note-$m\"}" | jq -e '.size > 0' >/dev/null
-  r=$(tool exec "{\"machine\": \"$m\", \"argv\": [\"cat\", \"/root/note\"]}")
+  tool write_file "{\"machine\": \"$m\", \"path\": \"/tmp/note\", \"content\": \"note-$m\"}" | jq -e '.size > 0' >/dev/null
+  r=$(tool exec "{\"machine\": \"$m\", \"argv\": [\"cat\", \"/tmp/note\"]}")
   echo "$r" | jq -e ".stdout.text == \"note-$m\"" >/dev/null || fail "$m: the written file: $r"
   r=$(tool read_file "{\"machine\": \"$m\", \"path\": \"/etc/hostname\"}")
   echo "$r" | jq -e '.encoding == "utf8" and (.content | length) > 0' >/dev/null || fail "$m: read_file: $r"
