@@ -374,7 +374,10 @@ fn held_value(body: &Value, slot: &Value) -> ApiResult<BTreeMap<String, String>>
                 };
                 out.insert(k.clone(), v.to_owned());
             }
-            if out.keys().ne(want.iter().collect::<std::collections::BTreeSet<_>>()) {
+            if out
+                .keys()
+                .ne(want.iter().collect::<std::collections::BTreeSet<_>>())
+            {
                 return Err(ApiError::invalid(
                     "fields",
                     format!("this slot's fields are {}", want.join(", ")),
@@ -419,7 +422,10 @@ async fn create_held_credential(
     caller.require_scope(Scope::CredentialsWrite)?;
     for f in ["source", "ref"] {
         if body.get(f).is_some() {
-            return Err(ApiError::invalid(f, "a Credential with a value has no source or ref"));
+            return Err(ApiError::invalid(
+                f,
+                "a Credential with a value has no source or ref",
+            ));
         }
     }
     let owner = match opt_field(&body, "owner")? {

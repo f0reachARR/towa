@@ -69,15 +69,19 @@ async fn main() {
             fail("[tls] is for tcp: listeners");
         }
         let _ = std::fs::remove_file(socket);
-        let listener =
-            tokio::net::UnixListener::bind(socket).unwrap_or_else(|e| fail(format!("{socket}: {e}")));
+        let listener = tokio::net::UnixListener::bind(socket)
+            .unwrap_or_else(|e| fail(format!("{socket}: {e}")));
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
                 .unwrap_or_else(|e| fail(format!("{socket}: {e}")));
         }
         tracing::info!(listen = %cfg.listen, "towa-broker started");
-        tokio::spawn(server.add_service(service).serve_with_incoming(UnixListenerStream::new(listener)))
+        tokio::spawn(
+            server
+                .add_service(service)
+                .serve_with_incoming(UnixListenerStream::new(listener)),
+        )
     } else if let Some(addr) = cfg.listen.strip_prefix("tcp:") {
         let Some(tls) = &cfg.tls else {
             fail("a tcp: listener takes [tls] with client_ca: an answer is a value");
@@ -94,7 +98,11 @@ async fn main() {
             .await
             .unwrap_or_else(|e| fail(format!("{addr}: {e}")));
         tracing::info!(listen = %cfg.listen, "towa-broker started");
-        tokio::spawn(server.add_service(service).serve_with_incoming(TcpListenerStream::new(listener)))
+        tokio::spawn(
+            server
+                .add_service(service)
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        )
     } else {
         fail("listen is unix:PATH or tcp:HOST:PORT");
     };

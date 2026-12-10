@@ -156,7 +156,10 @@ mod tests {
         let rotated = Vault::from_keys(&[key(2), key(1)]).unwrap();
         assert_eq!(rotated.open("crd_a", &s).unwrap(), b"hunter2");
         let s2 = rotated.seal("crd_a", b"x");
-        assert!(matches!(v.open("crd_a", &s2), Err(OpenError::UnknownKey(_))));
+        assert!(matches!(
+            v.open("crd_a", &s2),
+            Err(OpenError::UnknownKey(_))
+        ));
         let mut tampered = s.clone();
         let last = tampered.pop().unwrap();
         tampered.push(if last == '0' { '1' } else { '0' });

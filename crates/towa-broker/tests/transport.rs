@@ -33,7 +33,9 @@ async fn kanata_asks_over_a_unix_socket() {
         .connect_with_connector(tower::service_fn(move |_| {
             let socket = socket.clone();
             async move {
-                Ok::<_, std::io::Error>(TokioIo::new(tokio::net::UnixStream::connect(socket).await?))
+                Ok::<_, std::io::Error>(TokioIo::new(
+                    tokio::net::UnixStream::connect(socket).await?,
+                ))
             }
         }))
         .await
@@ -49,7 +51,13 @@ async fn kanata_asks_over_a_unix_socket() {
         .unwrap()
         .into_inner();
     assert!(r.value.is_none());
-    assert_eq!(r.reason, towa_api::broker::Refusal::NoSuchCredential.as_str());
-    let e = client.rewrite(towa_broker::proto::RewriteRequest::default()).await.unwrap_err();
+    assert_eq!(
+        r.reason,
+        towa_api::broker::Refusal::NoSuchCredential.as_str()
+    );
+    let e = client
+        .rewrite(towa_broker::proto::RewriteRequest::default())
+        .await
+        .unwrap_err();
     assert_eq!(e.code(), tonic::Code::Unimplemented);
 }

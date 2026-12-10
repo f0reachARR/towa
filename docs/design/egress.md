@@ -135,18 +135,37 @@ towa-node は kanata の `GET /v1/denials` をそのまま中継し、カーソ�
 | EgressSecretSource | `/v1/egress/secret-sources/{name}` | kanata の secret source の JSON | 運用者（`operator`） |
 | EgressRuleset | `/v1/egress/rulesets/{name}` | kanata の ruleset の JSON | 運用者 |
 | EgressProfile | `/v1/egress/profiles/{name}` | kanata の profile の JSON（slot の割り当ては持たない） | 運用者 |
-| Credential | `/v1/credentials` | 持ち主の Principal、secret source と `ref`、使える `<ruleset>.<slot>`、Project で共有するか | 登録は運用者、取り消しは持ち主（`credentials:write`）か運用者 |
+| Credential | `/v1/credentials` | 持ち主の Principal、secret source と `ref`、使える `<ruleset>.<slot>`、Project で共有するか | `ref` で登録するのは運用者、値を送って登録するのは持ち主（`credentials:write`、段階 2a）。取り消しは持ち主（`credentials:write`）か運用者 |
 | Machine の egress の欄 | `/v1/machines/{id}/egress` | profile、追加の ruleset、slot ごとの Credential | `machines:write` |
 | 期限つきの許可 | `/v1/machines/{id}/egress/grants`、`/v1/grants/{id}` | allow だけの ruleset（宛先とポート）と期限（省くとマシンの削除まで） | `egress:grant`（Project の admin） |
 
 - 運用者の資源は、名前ごとに全体を書く（PUT）。CLI の `towa egress put` は、手元の JSON か TOML のファイルを送る。
-- Credential の登録を運用者に限ったのは、段階 1 では `ref` が kanata の読める値を直接指すためである。持ち主が自分で書けると、他人の `ref` を指す Credential を作り、その値を許された宛先へ自分のマシンから送れてしまう。broker（段階 2）では、towa-broker が値そのものを持つようにし、利用者が自分の値（API で送る値や、OAuth で得たトークン）を自分の Credential として登録できるようにする（2026-12-10 に決めた）。利用者が送れるのは自分の値だけで、他人の値を指す `ref` がなくなるためである。
+- Credential の登録を運用者に限ったのは、段階 1 では `ref` が kanata の読める値を直接指すためである。持ち主が自分で書けると、他人の `ref` を指す Credential を作り、その値を許された宛先へ自分のマシンから送れてしまう。broker（段階 2）では、towa-broker が値そのものを持つようにし、利用者が自分の値（API で送る値や、OAuth で得たトークン）を自分の Credential として登録できるようにする（2026-12-10 に決めた）。利用者が送れるのは自分の値だけで、他人の値を指す `ref` がなくなるためである。段階 2a で作った（[towa-broker](#towa-broker段階-2a)）。
 - Project は既定の profile を一つ持てる（`PATCH /v1/projects/{id}` の `default_profile`）。マシンの作成で profile を省くと、その名前をマシンの欄に書く（後から既定が変わっても追従しない）。
 - Template と Machine の `network` は `none`（既定）か `egress` である。`egress` は、ノードが kanata を持ち、runtime class が `egress.managed` を申告しているときだけ選べる。
 - Credential の結びつけの検査は ADR 5 のとおりである（egress の Principal 自身のものか Project の共有のもの、Credential の slot と結びつける slot が同じこと、ruleset がマシンに入っていること、slot ごとに一つ）。
 - 組み立ての時点でも、Credential が使えるかを確かめ直す。取り消された Credential、無効になった持ち主の Credential、持ち主が Project を抜けた個人の Credential は、マシンの欄に残っていても配らない。
 - Credential を取り消すと、使っているマシンの欄から割り当てを外し、egress の版を上げ、`credential.revoked` と、マシンごとの `machine.egress_changed` のイベントを出す。
 - egress の設定を変える書き込み（運用者の資源、Credential の取り消し、マシンの欄、許可、egress のマシンの作成と忘却、Project の所属の変更）は、トランザクションの最初で egress の版を一つ上げる。制御ループは、版を読んでから行を読み、ノードの申告した版が古ければ組み立て直して送る。ノードの `egress`（`version`、`applied_version`、`error`）と、towa-api の版（`latest_version`）は `GET /v1/nodes/{id}` で読める。
+
+## towa-broker（段階 2a）
+
+[ADR 6](../adr/0006-machine-authority-and-broker.md) の towa-broker は、kanata の broker v2 の `Resolve` に答える別のプロセス（`towa-broker CONFIG.toml`）である。
+
+- **登録**：持ち主は `POST /v1/credentials` に `slot` と値を送る。slot が placeholder を一つ持つなら `value`（文字列）、`fields` を持つなら、その名前をすべて持つ `fields` にする。`source` と `ref` は送らない。towa-api は、towa-broker の secret source を `source` に、Credential の ID を `ref` に書く。値は合わせて 64 KiB までで、応答にもイベントにも出さない。CLI は `towa credential store --slot S [--value-file F | --field NAME=FILE ...]` で、値をコマンドラインに置かない（ファイルか標準入力から読む）。
+- **登録できる人**：値の持ち主は、送った本人である。他人を持ち主にできるのは運用者だけで、Project で共有するには、その Project の admin（`projects:admin`）が要る。運用者が `ref` で登録するときに、towa-broker の secret source は使えない。
+- **保管**：値は `credential_values` の表に、共通鍵（ChaCha20-Poly1305）で封をして置く。封には鍵の ID と、関連データとして Credential の ID を含めるので、別の行に移しても開かない。鍵は `towa-api credential-keygen` で作り（16 進の 32 バイト、0600）、towa-api と towa-broker の設定の `[broker]` の `key_files` に並べる。先頭の鍵で封をし、どの鍵でも開くので、新しい鍵を先頭に足せば替えられる。取り消すと、値の行を消す。
+- **答え**：`Resolve` の `ref` を Credential の ID、`client` をマシンの ID として、Credential が towa-broker のものであること、マシンの欄のその slot に今結びついていること、組み立てと同じ条件で使えること（取り消されていない、持ち主が無効でない、個人のものなら持ち主が Project にいる）を毎回確かめる。満たさなければ値を返さず、理由（`reason`）だけを返す。値には設定の `ttl_secs`（既定 60 秒）の `ttl` を付ける。
+- **待ち受け**：同じホストの kanata には Unix ソケット（`listen = "unix:PATH"`。ソケットは 0600）、ほかのホストからは mTLS（`listen = "tcp:HOST:PORT"` と `[tls]` の `cert`、`key`、`client_ca`）で待ち受ける。答えは値そのものなので、クライアント証明書なしの TCP では待ち受けない。
+- **DB**：towa-api と同じ DB を読み、スキーマは変えない。towa-api より古いスキーマの DB では起動しない。
+- kanata への定義は、運用者が towa-broker を指す `grpc` の secret source を登録し、その名前を towa-api と towa-broker の `[broker]` の `source` に書く。
+
+### 段階 2a で作っていないもの
+
+- 値の差し替え。今は取り消して作り直す。
+- towa-broker が、問い合わせてきた kanata のノードと、マシンのノードが同じかを確かめること。ノードごとのクライアント証明書から、ノードを引けるようにしてから足す（段階 4 の mTLS と合わせる）。
+- OAuth のトークンの交換（kanata の `Rewrite`）。今は `UNIMPLEMENTED` を返す。
+- 鍵が共通鍵なので、towa-api を乗っ取られると値を読まれる（ADR 6）。
 
 ### 段階 1e で作っていないもの
 

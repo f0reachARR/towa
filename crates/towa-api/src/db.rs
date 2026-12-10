@@ -317,7 +317,9 @@ impl Db {
             let current: i64 = sqlx::query("SELECT COUNT(*) FROM schema_version")
                 .fetch_one(&db.pool)
                 .await
-                .map_err(|e| anyhow::anyhow!("the database has no schema yet ({e}): start towa-api first"))?
+                .map_err(|e| {
+                    anyhow::anyhow!("the database has no schema yet ({e}): start towa-api first")
+                })?
                 .get(0);
             anyhow::ensure!(
                 current as usize >= MIGRATIONS.len(),

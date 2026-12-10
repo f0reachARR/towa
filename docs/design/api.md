@@ -96,7 +96,7 @@ egress の Principal（[ADR 5](../adr/0005-principal-egress.md)）は、作成�
 | `images:write` | Image の取り込みと削除、Template の作成と削除 | member |
 | `projects:admin` | Project のメンバーの変更 | admin |
 | `tokens:write` | 自分のトークンから狭めたトークンを作る、取り消す | （役割は問わない） |
-| `credentials:write` | 自分の Credential を取り消す（段階 1e） | （役割は問わない） |
+| `credentials:write` | 自分の Credential を取り消す（段階 1e）。自分の値を送って、自分の Credential を登録する（段階 2a） | （役割は問わない） |
 | `egress:grant` | マシンへの期限つきの許可の作成と取り消し（段階 1e） | admin |
 | `operator` | Node、Principal、Project の作成。egress の資源（secret source、ruleset、profile）の変更と、Credential の登録（段階 1e） | 運用者 |
 

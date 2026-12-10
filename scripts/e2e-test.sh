@@ -2,7 +2,8 @@
 # Builds towa-api, towa-node and the CLI here and runs an end-to-end test on a KVM host
 # (sagit) as root: stages 1c and 1d (scripts/e2e/1c.sh, which sources 1d.sh), or with
 # TOWA_E2E=1e stage 1e (scripts/e2e/1e.sh, with kanata built from TOWA_KANATA_DIR, default
-# ../kanata), or TOWA_E2E=1f / 1g stages 1f and 1g (scripts/e2e/1f.sh, 1g.sh, with kanata too).
+# ../kanata), or TOWA_E2E=1f / 1g stages 1f and 1g (scripts/e2e/1f.sh, 1g.sh, with kanata too),
+# or TOWA_E2E=2a stage 2a (scripts/e2e/2a.sh, with kanata and towa-broker).
 # Usage: scripts/e2e-test.sh [postgres]   (postgres: towa-api on PostgreSQL
 #        in a container on the host instead of SQLite)
 set -euo pipefail

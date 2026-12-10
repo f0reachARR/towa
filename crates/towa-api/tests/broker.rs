@@ -14,7 +14,10 @@ async fn put(api: &TestApi, path: &str, body: Value) -> (u16, Value) {
 }
 
 async fn value_for(api: &TestApi, cred: &str, machine: &str) -> Result<String, Refusal> {
-    match resolve(&api.db, &test_broker(), cred, machine).await.unwrap() {
+    match resolve(&api.db, &test_broker(), cred, machine)
+        .await
+        .unwrap()
+    {
         Resolved::Value(f) => Ok(String::from_utf8(f["value"].clone()).unwrap()),
         Resolved::Refused(r) => Err(r),
     }
@@ -120,11 +123,12 @@ async fn owners_register_their_values_and_only_bound_machines_get_them() {
             !cred.to_string().contains("alice-secret"),
             "{name}: the value came back: {cred}"
         );
-        let sealed: String = sqlx::query_scalar("SELECT sealed FROM credential_values WHERE credential = $1")
-            .bind(&cred_id)
-            .fetch_one(&api.db.pool)
-            .await
-            .unwrap();
+        let sealed: String =
+            sqlx::query_scalar("SELECT sealed FROM credential_values WHERE credential = $1")
+                .bind(&cred_id)
+                .fetch_one(&api.db.pool)
+                .await
+                .unwrap();
         assert!(!sealed.contains("alice-secret"), "{name}: stored as is");
         // The same key again: the first answer, and no second Credential.
         let (st, again) = alice_call(
@@ -142,14 +146,38 @@ async fn owners_register_their_values_and_only_bound_machines_get_them() {
 
         // What she may not do.
         for (key, body, want) in [
-            ("c2", json!({"slot": "web.token", "fields": {"value": "x"}}), 400),
+            (
+                "c2",
+                json!({"slot": "web.token", "fields": {"value": "x"}}),
+                400,
+            ),
             ("c3", json!({"slot": "oauth.session", "value": "x"}), 400),
-            ("c4", json!({"slot": "oauth.session", "fields": {"access_token": "x"}}), 400),
-            ("c5", json!({"slot": "web.token", "value": "x", "source": "towa", "ref": "crd_x"}), 400),
-            ("c6", json!({"slot": "web.token", "value": "x", "owner": "admin"}), 403),
-            ("c7", json!({"slot": "web.token", "value": "x", "project": s.project}), 404),
+            (
+                "c4",
+                json!({"slot": "oauth.session", "fields": {"access_token": "x"}}),
+                400,
+            ),
+            (
+                "c5",
+                json!({"slot": "web.token", "value": "x", "source": "towa", "ref": "crd_x"}),
+                400,
+            ),
+            (
+                "c6",
+                json!({"slot": "web.token", "value": "x", "owner": "admin"}),
+                403,
+            ),
+            (
+                "c7",
+                json!({"slot": "web.token", "value": "x", "project": s.project}),
+                404,
+            ),
             ("c8", json!({"slot": "web.nope", "value": "x"}), 400),
-            ("c9", json!({"slot": "web.token", "value": "x".repeat(70 * 1024)}), 400),
+            (
+                "c9",
+                json!({"slot": "web.token", "value": "x".repeat(70 * 1024)}),
+                400,
+            ),
         ] {
             let (st, v) = alice_call(key, body.clone()).await;
             assert_eq!(st, want, "{name}: {body}: {v}");
@@ -178,7 +206,13 @@ async fn owners_register_their_values_and_only_bound_machines_get_them() {
             let (api, t, p) = (&api, alice_token.clone(), s.project.clone());
             async move {
                 let (st, v) = api
-                    .call(&t, Method::POST, &format!("/v1/projects/{p}/machines"), Some(key), Some(body))
+                    .call(
+                        &t,
+                        Method::POST,
+                        &format!("/v1/projects/{p}/machines"),
+                        Some(key),
+                        Some(body),
+                    )
                     .await;
                 assert_eq!(st, 201, "{v}");
                 v["id"].as_str().unwrap().to_owned()
@@ -190,18 +224,36 @@ async fn owners_register_their_values_and_only_bound_machines_get_them() {
         )
         .await;
         let without = machine("m2", json!({"name": "without", "template": "net"})).await;
-        api.wait("running", &format!("/v1/machines/{with}"), |m| observed(m, "running", 1))
-            .await;
+        api.wait("running", &format!("/v1/machines/{with}"), |m| {
+            observed(m, "running", 1)
+        })
+        .await;
         assert_eq!(
             kanata.config().unwrap()["secrets"][&cred_id],
             json!({"source": BROKER_SOURCE, "ref": cred_id}),
             "{name}: kanata asks towa-broker for it by its ID"
         );
 
-        assert_eq!(value_for(&api, &cred_id, &with).await, Ok("alice-secret".into()), "{name}");
-        assert_eq!(value_for(&api, &cred_id, &without).await, Err(Refusal::NotBound), "{name}");
-        assert_eq!(value_for(&api, &cred_id, "mch_nope").await, Err(Refusal::NoSuchMachine), "{name}");
-        assert_eq!(value_for(&api, "crd_nope", &with).await, Err(Refusal::NoSuchCredential), "{name}");
+        assert_eq!(
+            value_for(&api, &cred_id, &with).await,
+            Ok("alice-secret".into()),
+            "{name}"
+        );
+        assert_eq!(
+            value_for(&api, &cred_id, &without).await,
+            Err(Refusal::NotBound),
+            "{name}"
+        );
+        assert_eq!(
+            value_for(&api, &cred_id, "mch_nope").await,
+            Err(Refusal::NoSuchMachine),
+            "{name}"
+        );
+        assert_eq!(
+            value_for(&api, "crd_nope", &with).await,
+            Err(Refusal::NoSuchCredential),
+            "{name}"
+        );
 
         // Out of the project: her personal Credential is no longer usable there.
         let (st, _) = api
@@ -214,7 +266,11 @@ async fn owners_register_their_values_and_only_bound_machines_get_them() {
             )
             .await;
         assert!(st == 200 || st == 204, "{name}: {st}");
-        assert_eq!(value_for(&api, &cred_id, &with).await, Err(Refusal::NotUsable), "{name}");
+        assert_eq!(
+            value_for(&api, &cred_id, &with).await,
+            Err(Refusal::NotUsable),
+            "{name}"
+        );
         let (st, _) = api
             .call(
                 &api.token,
@@ -236,18 +292,29 @@ async fn owners_register_their_values_and_only_bound_machines_get_them() {
             )
             .await;
         assert_eq!(st, 200, "{name}: {v}");
-        assert_eq!(value_for(&api, &cred_id, &with).await, Ok("alice-secret".into()), "{name}");
+        assert_eq!(
+            value_for(&api, &cred_id, &with).await,
+            Ok("alice-secret".into()),
+            "{name}"
+        );
 
         // Revoked: the value is gone with it.
         let (st, _) = api
-            .call(&alice_token, Method::DELETE, &format!("/v1/credentials/{cred_id}"), None, None)
+            .call(
+                &alice_token,
+                Method::DELETE,
+                &format!("/v1/credentials/{cred_id}"),
+                None,
+                None,
+            )
             .await;
         assert_eq!(st, 204, "{name}");
-        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM credential_values WHERE credential = $1")
-            .bind(&cred_id)
-            .fetch_one(&api.db.pool)
-            .await
-            .unwrap();
+        let left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM credential_values WHERE credential = $1")
+                .bind(&cred_id)
+                .fetch_one(&api.db.pool)
+                .await
+                .unwrap();
         assert_eq!(left, 0, "{name}");
         assert!(value_for(&api, &cred_id, &with).await.is_err(), "{name}");
     }
