@@ -261,6 +261,14 @@ CREATE TABLE credential_values (
     created_ms BIGINT NOT NULL
 );
 "#,
+    // Stage 2c: machines that make machines (docs/adr/0006-machine-authority-and-broker.md).
+    r#"
+ALTER TABLE tokens ADD COLUMN machine TEXT;
+ALTER TABLE credentials ADD COLUMN machine TEXT;
+ALTER TABLE machines ADD COLUMN parent TEXT;
+ALTER TABLE machines ADD COLUMN spawn TEXT;
+CREATE INDEX machines_parent ON machines (parent);
+"#,
 ];
 
 pub fn now_ms() -> i64 {

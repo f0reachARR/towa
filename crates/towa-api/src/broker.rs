@@ -24,6 +24,8 @@ pub struct Broker {
     /// hold their value in towa, and their `ref` is their own ID.
     pub source: String,
     pub vault: Vault,
+    /// Where a machine's token goes (`Settings::machine_token_slot`).
+    pub machine_token_slot: Option<String>,
 }
 
 /// The `[broker]` table of towa-api's and towa-broker's settings: the same in both.
@@ -34,6 +36,10 @@ pub struct Settings {
     pub source: String,
     /// The keys that seal values (`towa-api credential-keygen`); the first seals.
     pub key_files: Vec<std::path::PathBuf>,
+    /// `<ruleset>.<slot>` that carries a machine's own token to towa (ADR 6); without it, no
+    /// machine is given one.
+    #[serde(default)]
+    pub machine_token_slot: Option<String>,
 }
 
 impl Settings {
@@ -41,6 +47,7 @@ impl Settings {
         Ok(Broker {
             source: self.source.clone(),
             vault: Vault::load(&self.key_files)?,
+            machine_token_slot: self.machine_token_slot.clone(),
         })
     }
 }
@@ -77,7 +84,7 @@ pub async fn resolve(
     use Resolved::Refused;
     let mut conn = db.pool.acquire().await?;
     let Some(c) = sqlx::query(
-        "SELECT owner, project, source, ref, slot, revoked FROM credentials WHERE id = $1",
+        "SELECT owner, project, source, ref, slot, revoked, machine FROM credentials WHERE id = $1",
     )
     .bind(reference)
     .fetch_optional(&mut *conn)
@@ -92,6 +99,7 @@ pub async fn resolve(
         reference: c.get(3),
         slot: c.get(4),
         revoked: c.get::<i64, _>(5) != 0,
+        machine: c.get(6),
     };
     if c.source != broker.source || c.reference != reference {
         return Ok(Refused(Refusal::NotHeldHere));
@@ -118,7 +126,9 @@ pub async fn resolve(
         principal: m.get(2),
         fields,
     };
-    if m.fields.credentials.get(&c.slot).map(String::as_str) != Some(reference) {
+    if m.fields.credentials.get(&c.slot).map(String::as_str) != Some(reference)
+        || c.machine.as_ref().is_some_and(|own| own != client)
+    {
         return Ok(Refused(Refusal::NotBound));
     }
     // Only what `usable` reads: the owner's standing and membership.

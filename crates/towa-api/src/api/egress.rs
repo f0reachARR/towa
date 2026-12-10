@@ -724,6 +724,21 @@ pub(crate) async fn fields_from(
 
 /// The binding rules of ADR 5, before kanata's validation: references that exist, Credentials
 /// the machine may use for their own slot, and their rulesets in the machine.
+/// A machine's token goes to that machine only (ADR 6).
+pub(crate) fn check_machine_tokens(w: &World, id: &str, f: &Fields) -> ApiResult<()> {
+    for cid in f.credentials.values() {
+        if let Some(own) = w.credentials.get(cid).and_then(|c| c.machine.as_ref())
+            && own != id
+        {
+            return Err(ApiError::invalid(
+                "egress.credentials",
+                format!("{cid} is another machine's token"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_fields(w: &World, m: &Machine) -> ApiResult<()> {
     let f = &m.fields;
     let profile = w
@@ -855,6 +870,7 @@ async fn put_machine_egress(
         }
     }
     check_fields(&new, &new.machines[&id])?;
+    check_machine_tokens(&new, &id, &fields)?;
     validate(&old, &new, &s.egress, false)?;
     sqlx::query("UPDATE machines SET egress = $1, updated_ms = $2 WHERE id = $3")
         .bind(serde_json::to_string(&fields).expect("JSON"))

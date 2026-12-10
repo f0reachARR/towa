@@ -103,6 +103,8 @@ pub struct Credential {
     pub reference: String,
     pub slot: String,
     pub revoked: bool,
+    /// A machine's token (ADR 6): bound to that machine only.
+    pub machine: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -179,10 +181,11 @@ impl World {
                 w.resources.entry(kind).or_default().insert(r.get(1), body);
             }
         }
-        for r in
-            sqlx::query("SELECT id, owner, project, source, ref, slot, revoked FROM credentials")
-                .fetch_all(&mut *conn)
-                .await?
+        for r in sqlx::query(
+            "SELECT id, owner, project, source, ref, slot, revoked, machine FROM credentials",
+        )
+        .fetch_all(&mut *conn)
+        .await?
         {
             w.credentials.insert(
                 r.get(0),
@@ -193,6 +196,7 @@ impl World {
                     reference: r.get(4),
                     slot: r.get(5),
                     revoked: r.get::<i64, _>(6) != 0,
+                    machine: r.get(7),
                 },
             );
         }
@@ -516,6 +520,7 @@ mod tests {
                 reference: "KANATA_SECRET_A".into(),
                 slot: "web.token".into(),
                 revoked: false,
+                machine: None,
             },
         );
         w.members.insert(("prj_1".into(), "prn_a".into()));

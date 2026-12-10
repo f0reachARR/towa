@@ -284,6 +284,20 @@ pub(crate) async fn owned(
             e
         }
     })?;
+    // A machine's token: the machines it made and theirs, and itself to read (ADR 6). Any
+    // other machine is answered as one that is not there.
+    if let Some(me) = &caller.machine {
+        let reaches = match table {
+            Table::Machines => {
+                (id == me && scope == Scope::MachinesRead)
+                    || super::machines::descends(&s.db, me, id).await?
+            }
+            _ => scope == Scope::MachinesRead,
+        };
+        if !reaches {
+            return Err(ApiError::not_found(what));
+        }
+    }
     Ok(r)
 }
 

@@ -101,6 +101,12 @@ pub struct Caller {
     /// None: every project the authority may use.
     pub projects: Option<BTreeSet<String>>,
     pub expires_ms: Option<i64>,
+    /// A machine's token (ADR 6): it acts for that machine and reaches only the machines it
+    /// made and theirs.
+    pub machine: Option<String>,
+    /// The authority is an operator, who has every role in every project: what a machine's
+    /// token, which never acts as an operator, still counts as its role.
+    pub authority_operator: bool,
 }
 
 impl Caller {
@@ -164,7 +170,7 @@ impl Caller {
             // which names exist beyond its reach.
             return Err(ApiError::not_found("project"));
         }
-        if self.is_operator() {
+        if self.is_operator() || (self.machine.is_some() && self.authority_operator) {
             return Ok(());
         }
         let role = sqlx::query("SELECT role FROM members WHERE project = $1 AND principal = $2")
@@ -235,7 +241,7 @@ pub async fn authenticate(db: &Db, bearer: &str) -> ApiResult<Caller> {
         }
         let r = sqlx::query(
             "SELECT t.id, t.secret_hash, t.authority, t.holder, t.parent, t.scopes, t.projects, \
-             t.expires_ms, t.revoked, a.operator, a.disabled AS a_disabled, h.disabled AS h_disabled \
+             t.expires_ms, t.revoked, t.machine, a.operator, a.disabled AS a_disabled, h.disabled AS h_disabled \
              FROM tokens t JOIN principals a ON a.id = t.authority JOIN principals h ON h.id = t.holder \
              WHERE t.id = $1",
         )
@@ -269,14 +275,18 @@ pub async fn authenticate(db: &Db, bearer: &str) -> ApiResult<Caller> {
                 .map(|p| serde_json::from_str(&p))
                 .transpose()
                 .map_err(ApiError::internal)?;
+            let machine: Option<String> = r.get("machine");
             caller = Some(Caller {
                 token: r.get("id"),
                 authority: r.get("authority"),
                 holder: r.get("holder"),
-                operator: r.get::<i64, _>("operator") != 0,
+                // A machine never acts as an operator, whoever it works for.
+                operator: machine.is_none() && r.get::<i64, _>("operator") != 0,
+                authority_operator: r.get::<i64, _>("operator") != 0,
                 scopes,
                 projects,
                 expires_ms: expires,
+                machine,
             });
         }
         next = r.get("parent");
@@ -419,6 +429,42 @@ async fn insert_token(
         token: format!("towa_{id}_{secret}"),
         id,
     })
+}
+
+/// The scopes of a machine's token: its descendants, read, changed and entered.
+pub const MACHINE_SCOPES: &[Scope] = &[
+    Scope::MachinesRead,
+    Scope::MachinesWrite,
+    Scope::MachinesExec,
+];
+
+/// A token for `machine` (ADR 6), for its egress principal in its project only, with no
+/// parent: it lives until the machine goes.
+pub async fn issue_machine_token(
+    tx: &mut Tx<'_>,
+    authority: &str,
+    project: &str,
+    machine: &str,
+) -> ApiResult<IssuedToken> {
+    let scopes: BTreeSet<Scope> = MACHINE_SCOPES.iter().copied().collect();
+    let projects = BTreeSet::from([project.to_owned()]);
+    let t = insert_token(
+        tx,
+        authority,
+        authority,
+        None,
+        &scopes,
+        Some(&projects),
+        None,
+        &format!("the token of machine {machine}"),
+    )
+    .await?;
+    sqlx::query("UPDATE tokens SET machine = $1 WHERE id = $2")
+        .bind(machine)
+        .bind(&t.id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(t)
 }
 
 /// Revokes the caller's token or one made from it (down the chain), or any

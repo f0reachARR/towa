@@ -27,11 +27,15 @@ pub const MIB: i64 = 1024 * 1024;
 /// The egress secret source that points at towa-broker in these tests.
 pub const BROKER_SOURCE: &str = "towa";
 
+/// The slot that carries a machine's token to towa in these tests.
+pub const MACHINE_TOKEN_SLOT: &str = "towa.token";
+
 /// The broker towa-api seals values for in these tests; `resolve` opens them with the same.
 pub fn test_broker() -> towa_api::broker::Broker {
     towa_api::broker::Broker {
         source: BROKER_SOURCE.into(),
         vault: towa_api::vault::Vault::from_keys(&[[7; towa_api::vault::KEY_LEN]]).unwrap(),
+        machine_token_slot: Some(MACHINE_TOKEN_SLOT.into()),
     }
 }
 

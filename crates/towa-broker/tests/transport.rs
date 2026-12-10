@@ -21,6 +21,7 @@ async fn kanata_asks_over_a_unix_socket() {
     let broker = towa_api::broker::Broker {
         source: "towa".into(),
         vault: towa_api::vault::Vault::from_keys(&[[1; 32]]).unwrap(),
+        machine_token_slot: None,
     };
     let socket = dir.path().join("broker.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();

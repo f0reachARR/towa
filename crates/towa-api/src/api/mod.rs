@@ -92,9 +92,45 @@ impl FromRequestParts<AppState> for Caller {
         let token = header
             .strip_prefix("Bearer ")
             .ok_or_else(|| ApiError::unauthenticated("the Authorization header is not Bearer"))?;
-        authenticate(&state.db, token.trim()).await
+        let caller = authenticate(&state.db, token.trim()).await?;
+        if caller.machine.is_some() {
+            let route = parts
+                .extensions
+                .get::<axum::extract::MatchedPath>()
+                .map(|p| p.as_str().to_owned())
+                .unwrap_or_default();
+            if !MACHINE_ROUTES
+                .iter()
+                .any(|(m, r)| *m == parts.method && *r == route)
+            {
+                return Err(ApiError::denied(
+                    "a machine's token reaches only the machines it made (ADR 6)",
+                ));
+            }
+        }
+        Ok(caller)
     }
 }
+
+/// What a machine's token may call (ADR 6): reading the project's templates and images, and
+/// making, reading, changing and entering machines. Which machines is checked where each
+/// machine is looked up (`images::owned`): its own descendants, and itself to read.
+const MACHINE_ROUTES: &[(Method, &str)] = &[
+    (Method::GET, "/v1/whoami"),
+    (Method::GET, "/v1/projects"),
+    (Method::GET, "/v1/projects/{project}"),
+    (Method::GET, "/v1/projects/{project}/templates"),
+    (Method::GET, "/v1/projects/{project}/images"),
+    (Method::GET, "/v1/projects/{project}/image-tags"),
+    (Method::GET, "/v1/images/{id}"),
+    (Method::GET, "/v1/projects/{project}/machines"),
+    (Method::POST, "/v1/projects/{project}/machines"),
+    (Method::GET, "/v1/machines/{id}"),
+    (Method::PATCH, "/v1/machines/{id}"),
+    (Method::DELETE, "/v1/machines/{id}"),
+    (Method::POST, "/v1/machines/{id}/connect"),
+    (Method::GET, "/v1/machines/{id}/egress"),
+];
 
 /// JSON with a status.
 pub struct Reply(pub StatusCode, pub Value);

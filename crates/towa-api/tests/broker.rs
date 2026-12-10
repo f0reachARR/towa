@@ -348,6 +348,7 @@ async fn owners_register_their_values_and_only_bound_machines_get_them() {
         let other = towa_api::broker::Broker {
             source: BROKER_SOURCE.into(),
             vault: towa_api::vault::Vault::from_keys(&[[9; towa_api::vault::KEY_LEN]]).unwrap(),
+            machine_token_slot: None,
         };
         assert!(
             matches!(
