@@ -488,16 +488,31 @@ pub async fn issue_machine_token(
     Ok(t)
 }
 
-/// A machine's principal and with it its token end (ADR 6).
-pub async fn end_machine_principal(tx: &mut Tx<'_>, machine: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE principals SET disabled = 1 WHERE machine = $1")
-        .bind(machine)
-        .execute(&mut **tx)
-        .await?;
-    sqlx::query("UPDATE tokens SET revoked = 1 WHERE holder IN (SELECT id FROM principals WHERE machine = $1)")
-        .bind(machine)
-        .execute(&mut **tx)
-        .await?;
+/// A machine's principal and with it its token end (ADR 6); with `lineage`, those of every
+/// machine below it as well (they were made with its authority).
+pub async fn end_machine_principal(
+    tx: &mut Tx<'_>,
+    machine: &str,
+    lineage: bool,
+) -> Result<(), sqlx::Error> {
+    let machines = if lineage {
+        "WITH RECURSIVE d(id) AS (SELECT CAST($1 AS TEXT) UNION SELECT m.id FROM machines m JOIN d ON m.parent = d.id) SELECT id FROM d"
+    } else {
+        "SELECT CAST($1 AS TEXT)"
+    };
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE principals SET disabled = 1 WHERE machine IN ({machines})"
+    )))
+    .bind(machine)
+    .execute(&mut **tx)
+    .await?;
+    // Only the two fixed statements above.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE tokens SET revoked = 1 WHERE holder IN (SELECT id FROM principals WHERE machine IN ({machines}))"
+    )))
+    .bind(machine)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 

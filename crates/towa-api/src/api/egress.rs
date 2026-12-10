@@ -624,7 +624,8 @@ async fn revoke_credential(
         .await?;
     // A machine's token carried by it ends with it.
     if let Some(m) = r.get::<Option<String>, _>("machine") {
-        crate::auth::end_machine_principal(&mut tx, &m).await?;
+        // Its children were made with it: they stop too (deleting goes down the line the same way).
+        crate::auth::end_machine_principal(&mut tx, &m, true).await?;
     }
     // A value towa held goes with it: nothing can bring it back.
     sqlx::query("DELETE FROM credential_values WHERE credential = $1")

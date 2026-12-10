@@ -104,6 +104,9 @@ impl Filter {
     }
 }
 
+/// Beyond this many machines in a line, its events are picked here from the whole log.
+const MAX_LINEAGE_BINDS: usize = 1000;
+
 /// Up to `limit` readable events after `after`. With `member`, stops
 /// before a change of that principal's membership after `refreshed` (the
 /// third value is true): the filter is made again, then the change and what
@@ -119,10 +122,31 @@ async fn page(
     let mut cursor = after;
     // Unreadable events are skipped; read on until enough or the end.
     loop {
-        let rows = sqlx::query("SELECT * FROM events WHERE seq > $1 ORDER BY seq LIMIT 500")
-            .bind(cursor)
-            .fetch_all(&db.pool)
-            .await?;
+        // A machine's token reads a few machines' events: the database picks them (and every
+        // creation, by which its line grows) rather than this reading the whole log.
+        let rows = match f.lineage.as_ref().filter(|l| l.len() <= MAX_LINEAGE_BINDS) {
+            Some(lineage) => {
+                let marks: Vec<String> =
+                    (0..lineage.len()).map(|i| format!("${}", i + 3)).collect();
+                let sql = format!(
+                    "SELECT * FROM events WHERE seq > $1 AND (kind = $2 OR subject IN ({})) ORDER BY seq LIMIT 500",
+                    marks.join(", ")
+                );
+                let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(cursor)
+                    .bind(EventKind::MachineCreated.as_str());
+                for m in lineage {
+                    q = q.bind(m);
+                }
+                q.fetch_all(&db.pool).await?
+            }
+            None => {
+                sqlx::query("SELECT * FROM events WHERE seq > $1 ORDER BY seq LIMIT 500")
+                    .bind(cursor)
+                    .fetch_all(&db.pool)
+                    .await?
+            }
+        };
         let end = rows.len() < 500;
         for r in &rows {
             let e = from_row(r);

@@ -717,7 +717,7 @@ async fn apply(
         }
         if want == Desired::Deleted {
             // Its own token goes with it, and with the token what it could reach (ADR 6).
-            crate::auth::end_machine_principal(&mut tx, id).await?;
+            crate::auth::end_machine_principal(&mut tx, id, false).await?;
             sqlx::query("DELETE FROM credential_values WHERE credential IN (SELECT id FROM credentials WHERE machine = $1)")
                 .bind(id)
                 .execute(&mut *tx)

@@ -544,6 +544,26 @@ async fn a_machine_makes_machines_within_its_own_reach() {
                 .all(|s| [top_id.as_str(), mid_id.as_str(), leaf_id.as_str()].contains(s)),
             "{name}: {subjects:?}"
         );
+        // Revoking the top's Credential stops the tokens of the machines below it too.
+        let top_m = api.get(&format!("/v1/machines/{top_id}")).await;
+        let crd = top_m["egress"]["credentials"][MACHINE_TOKEN_SLOT]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::DELETE,
+                &format!("/v1/credentials/{crd}"),
+                None,
+                None,
+            )
+            .await;
+        assert!(st == 200 || st == 204, "{name}: {st}");
+        for t in [&top_token, &mid_token] {
+            let (st, _) = api.call(t, Method::GET, &machines, None, None).await;
+            assert_eq!(st, 401, "{name}: a token outlived the Credential above it");
+        }
         let (st, _) = api
             .call(
                 &api.token,
