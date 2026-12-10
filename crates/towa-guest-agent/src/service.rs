@@ -127,11 +127,11 @@ impl guest_server::Guest for GuestService {
                 let _one = lock.lock_owned().await;
                 tokio::task::spawn_blocking(move || {
                     let root = std::path::Path::new("/");
-                    let previous = crate::identity::previous(root);
+                    let previous = crate::identity::previous(root).unwrap_or_default();
                     let made = if init {
                         crate::identity::ensure(root, &m)
                     } else {
-                        Ok(None)
+                        None
                     };
                     (previous, made)
                 })
@@ -140,16 +140,10 @@ impl guest_server::Guest for GuestService {
             .await
             .map_err(|e| Status::internal(e.to_string()))?
             .map_err(|e| Status::internal(e.to_string()))?;
-            match made {
-                Ok(Some(done)) => crate::say!(
+            if let Some(done) = made {
+                crate::say!(
                     "towa-guest-agent: first boot of {machine} on this disk (it was {previous:?}): {done:?}"
-                ),
-                Ok(None) => {}
-                Err(e) => {
-                    return Err(Status::internal(format!(
-                        "making the machine's identity: {e}"
-                    )));
-                }
+                );
             }
             previous
         };

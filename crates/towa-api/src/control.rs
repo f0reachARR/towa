@@ -796,7 +796,17 @@ async fn images(
                     {
                         Ok(op) => op.into_inner(),
                         Err(status) => match ErrorDetail::from_status(&status) {
-                            Some(e) if permanent(e.kind()) => {
+                            // A commit the node refuses for its machine (not stopped, or gone)
+                            // fails too: the machine must not stay held for ever.
+                            Some(e)
+                                if permanent(e.kind())
+                                    || (r.get::<Option<String>, _>("source_machine").is_some()
+                                        && matches!(
+                                            e.kind(),
+                                            ErrorKind::MachineNotStopped
+                                                | ErrorKind::MachineNotFound
+                                        )) =>
+                            {
                                 image_failed(db, &project, &id, &op_id, &e).await?;
                                 continue;
                             }
@@ -921,7 +931,9 @@ async fn image_ready(
 ) -> anyhow::Result<()> {
     let mut tx = db.begin().await?;
     let n = sqlx::query(
-        "UPDATE images SET state = $5, digest = $1, size_bytes = $2, user_name = $3, guest_written = $7 \
+        // The mark only ever goes up: what the commit knew stays, whatever the node says.
+        "UPDATE images SET state = $5, digest = $1, size_bytes = $2, user_name = $3, \
+         guest_written = CASE WHEN guest_written <> 0 OR $7 <> 0 THEN 1 ELSE 0 END \
          WHERE id = $4 AND state = $6",
     )
     .bind(&img.digest)
@@ -936,19 +948,34 @@ async fn image_ready(
     .rows_affected();
     if n > 0 {
         finish_op(&mut tx, op, None).await?;
-        if let Some(tag) = commit_done(&mut tx, id, op).await? {
-            let before = crate::api::put_tag(&mut tx, project, &tag, id)
-                .await
-                .map_err(|e| anyhow::anyhow!(e.message))?;
-            emit(
-                &mut tx,
-                Some(project),
-                EventKind::ImageTagged,
-                id,
-                json!({"tag": tag, "previous": before}),
-                &Actor::default(),
-            )
-            .await?;
+        if let Some((tag, was)) = commit_done(&mut tx, id, op).await? {
+            let now: Option<String> =
+                sqlx::query("SELECT image FROM image_tags WHERE project = $1 AND tag = $2")
+                    .bind(project)
+                    .bind(&tag)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .map(|r| r.get(0));
+            if now != was {
+                tracing::info!(
+                    image = id,
+                    tag,
+                    "the tag moved since the commit was asked for; left as it is"
+                );
+            } else {
+                let before = crate::api::put_tag(&mut tx, project, &tag, id)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.message))?;
+                emit(
+                    &mut tx,
+                    Some(project),
+                    EventKind::ImageTagged,
+                    id,
+                    json!({"tag": tag, "previous": before}),
+                    &Actor::default(),
+                )
+                .await?;
+            }
         }
         emit(
             &mut tx,
@@ -966,12 +993,13 @@ async fn image_ready(
 }
 
 /// A commit's image is ready or failed: its machine may change again. The tag the commit asked
-/// for, if any (moved only to a ready image).
+/// for, if any, and the image it named then (moved only to a ready image, and only if it still
+/// names that one).
 async fn commit_done(
     tx: &mut crate::db::Tx<'_>,
     image: &str,
     op: &str,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<(String, Option<String>)>> {
     sqlx::query(
         "UPDATE machines SET committing = committing - 1 \
          WHERE id = (SELECT source_machine FROM images WHERE id = $1) AND committing > 0",
@@ -988,7 +1016,10 @@ async fn commit_done(
             .map(|r| r.get(0));
     Ok(args
         .and_then(|a| serde_json::from_str::<Value>(&a).ok())
-        .and_then(|a| a["tag"].as_str().map(str::to_owned)))
+        .and_then(|a| {
+            let tag = a["tag"].as_str()?.to_owned();
+            Some((tag, a["tag_was"].as_str().map(str::to_owned)))
+        }))
 }
 
 async fn image_failed(

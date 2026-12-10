@@ -142,12 +142,23 @@ async fn commit(
         let guest_written = m.get::<i64, _>("guest_written") != 0
             || class_has(&hello, &class, capability::CLASS_GUEST_BLOCKS);
         let image = new_id("img");
+        // What the tag names now: it moves once the image is ready only if it still does (a
+        // tag moved meanwhile, by hand or by another commit, is not taken back).
+        let tag_was: Option<String> = match &tag {
+            None => None,
+            Some(t) => sqlx::query("SELECT image FROM image_tags WHERE project = $1 AND tag = $2")
+                .bind(&project)
+                .bind(t)
+                .fetch_optional(&mut **tx)
+                .await?
+                .map(|r| r.get(0)),
+        };
         let op = new_operation(
             tx,
             &project,
             OperationKind::CommitImage,
             &image,
-            &json!({"machine": id, "generation": generation, "tag": tag}),
+            &json!({"machine": id, "generation": generation, "tag": tag, "tag_was": tag_was}),
         )
         .await?;
         let r = sqlx::query(

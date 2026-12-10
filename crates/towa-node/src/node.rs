@@ -1701,9 +1701,11 @@ impl Node {
                         .and_then(|r| st.store.image(&r.spec.image_id).ok().flatten());
                     (parent, record.map(|r| r.spec.runtime_class))
                 };
+                // Fails closed: a class or a parent the node cannot tell about (a class no longer
+                // configured, a store that cannot be read) marks the image as a guest's.
                 let guest_blocks = class
                     .and_then(|c| self.inner.runtimes.get(&c).map(|rt| rt.class()))
-                    .is_some_and(|c| {
+                    .is_none_or(|c| {
                         c.capabilities
                             .iter()
                             .any(|x| x == towa_node_proto::capability::CLASS_GUEST_BLOCKS)
@@ -1721,7 +1723,7 @@ impl Node {
                             // What the machine ran as by default, it still does.
                             user: parent.as_ref().map(|p| p.user.clone()).unwrap_or_default(),
                             guest_written: guest_blocks
-                                || parent.as_ref().is_some_and(|p| p.guest_written),
+                                || parent.as_ref().is_none_or(|p| p.guest_written),
                         };
                         op.state = OperationState::Succeeded as i32;
                         op.result = Some(operation::Result::Image(img.clone()));

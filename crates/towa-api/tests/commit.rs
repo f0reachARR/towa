@@ -280,6 +280,35 @@ async fn an_image_a_guest_wrote_is_marked_so() {
             })
             .await;
         assert_eq!(img["guest_written"], true, "{name}: {img}");
+        // A tag moved by hand while a commit asked for it is not taken back.
+        let gate = node.images.hold().await;
+        let c2 = api
+            .post(
+                &format!("/v1/machines/{id}/commit"),
+                "c-2",
+                json!({"tag": "t"}),
+            )
+            .await;
+        let image2 = c2["image"]["id"].as_str().unwrap().to_owned();
+        let (st, v) = api
+            .call(
+                &api.token,
+                reqwest::Method::PUT,
+                &format!("/v1/projects/{}/image-tags/t", s.project),
+                Some("tag-t"),
+                Some(json!({"image": image})),
+            )
+            .await;
+        assert_eq!(st, 200, "{name}: {v}");
+        drop(gate);
+        api.wait("ready", &format!("/v1/images/{image2}"), |v| {
+            v["state"] == "ready"
+        })
+        .await;
+        let t = api
+            .get(&format!("/v1/projects/{}/image-tags/t", s.project))
+            .await;
+        assert_eq!(t["image"], image.as_str(), "{name}: {t}");
         // The fake node has one class, which reports disk.guest_blocks: it takes the image (the
         // refusal on a class without it is the node's test, tests/commit.rs in towa-node).
         api.post(

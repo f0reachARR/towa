@@ -133,9 +133,6 @@ pub fn boot() -> io::Result<()> {
     Ok(())
 }
 
-/// Forks the agent and reaps every process that ends up with PID 1, for
-/// ever. The agent is started again if it dies; its execs are then gone.
-/// Returns only in the child, which runs the agent.
 /// The filesystem's size in blocks and its block size, from the ext4 superblock of `dev`.
 fn ext4_blocks(dev: &str) -> io::Result<(u64, u64)> {
     use std::io::{Read, Seek, SeekFrom};
@@ -183,6 +180,9 @@ fn grow_root(dev: &str, mnt: &str) -> io::Result<Option<(u64, u64)>> {
     Ok(Some((blocks, want)))
 }
 
+/// Forks the agent and reaps every process that ends up with PID 1, for
+/// ever. The agent is started again if it dies; its execs are then gone.
+/// Returns only in the child, which runs the agent.
 pub fn supervise() {
     let mut backoff = Duration::from_millis(100);
     loop {
