@@ -263,7 +263,8 @@ CREATE TABLE credential_values (
 "#,
     // Stage 2c: machines that make machines (docs/adr/0006-machine-authority-and-broker.md).
     r#"
-ALTER TABLE tokens ADD COLUMN machine TEXT;
+ALTER TABLE principals ADD COLUMN machine TEXT;
+CREATE INDEX principals_machine ON principals (machine);
 ALTER TABLE credentials ADD COLUMN machine TEXT;
 ALTER TABLE machines ADD COLUMN parent TEXT;
 ALTER TABLE machines ADD COLUMN spawn TEXT;

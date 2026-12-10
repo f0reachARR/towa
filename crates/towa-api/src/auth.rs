@@ -46,6 +46,9 @@ crate::str_enum! {
         Human = "human",
         Service = "service",
         Agent = "agent",
+        /// A machine that makes machines (ADR 6): the holder of its own token, made and
+        /// disabled by towa with the machine; it holds no other token and is no member.
+        Machine = "machine",
     }
 }
 
@@ -101,7 +104,7 @@ pub struct Caller {
     /// None: every project the authority may use.
     pub projects: Option<BTreeSet<String>>,
     pub expires_ms: Option<i64>,
-    /// A machine's token (ADR 6): it acts for that machine and reaches only the machines it
+    /// The holder is a machine (ADR 6): it acts for that machine and reaches only the machines it
     /// made and theirs.
     pub machine: Option<String>,
     /// The authority is an operator, who has every role in every project: what a machine's
@@ -242,7 +245,7 @@ pub async fn authenticate(db: &Db, bearer: &str) -> ApiResult<Caller> {
         }
         let r = sqlx::query(
             "SELECT t.id, t.secret_hash, t.authority, t.holder, t.parent, t.scopes, t.projects, \
-             t.expires_ms, t.revoked, t.machine, a.operator, a.disabled AS a_disabled, h.disabled AS h_disabled \
+             t.expires_ms, t.revoked, h.machine, a.operator, a.disabled AS a_disabled, h.disabled AS h_disabled \
              FROM tokens t JOIN principals a ON a.id = t.authority JOIN principals h ON h.id = t.holder \
              WHERE t.id = $1",
         )
@@ -376,10 +379,13 @@ pub async fn issue(tx: &mut Tx<'_>, caller: &Caller, spec: TokenSpec) -> ApiResu
     };
     let holder = spec.holder.unwrap_or_else(|| caller.holder.clone());
     if holder != caller.holder {
-        let exists = sqlx::query("SELECT id FROM principals WHERE id = $1 AND disabled = 0")
-            .bind(&holder)
-            .fetch_optional(&mut **tx)
-            .await?;
+        // A machine's principal holds its own token only.
+        let exists = sqlx::query(
+            "SELECT id FROM principals WHERE id = $1 AND disabled = 0 AND machine IS NULL",
+        )
+        .bind(&holder)
+        .fetch_optional(&mut **tx)
+        .await?;
         if exists.is_none() {
             return Err(ApiError::invalid("holder", "no such principal"));
         }
@@ -439,9 +445,10 @@ pub const MACHINE_SCOPES: &[Scope] = &[
     Scope::MachinesExec,
 ];
 
-/// A token for `machine` (ADR 6), for its egress principal in its project only. It is made
-/// from the token that made the machine, so it ends with that one (revoked or expired) as well
-/// as with the machine; and it never has a scope that token lacks.
+/// A token for `machine` (ADR 6): its egress principal's authority, held by a principal of
+/// its own (kind `machine`), in its project only. It is made from the token that made the
+/// machine, so it ends with that one (revoked or expired) as well as with the machine (whose
+/// principal is disabled then); and it never has a scope that token lacks.
 pub async fn issue_machine_token(
     tx: &mut Tx<'_>,
     creator: &Caller,
@@ -456,10 +463,21 @@ pub async fn issue_machine_token(
     }
     let projects = BTreeSet::from([project.to_owned()]);
     let authority = creator.authority.as_str();
+    let holder = new_id("prn");
+    sqlx::query(
+        "INSERT INTO principals (id, name, kind, operator, disabled, created_ms, machine) VALUES ($1, $2, $3, 0, 0, $4, $5)",
+    )
+    .bind(&holder)
+    .bind(format!("machine-{machine}"))
+    .bind(PrincipalKind::Machine.as_str())
+    .bind(now_ms())
+    .bind(machine)
+    .execute(&mut **tx)
+    .await?;
     let t = insert_token(
         tx,
         authority,
-        authority,
+        &holder,
         Some(&creator.token),
         &scopes,
         Some(&projects),
@@ -467,12 +485,20 @@ pub async fn issue_machine_token(
         &format!("the token of machine {machine}"),
     )
     .await?;
-    sqlx::query("UPDATE tokens SET machine = $1 WHERE id = $2")
+    Ok(t)
+}
+
+/// A machine's principal and with it its token end (ADR 6).
+pub async fn end_machine_principal(tx: &mut Tx<'_>, machine: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE principals SET disabled = 1 WHERE machine = $1")
         .bind(machine)
-        .bind(&t.id)
         .execute(&mut **tx)
         .await?;
-    Ok(t)
+    sqlx::query("UPDATE tokens SET revoked = 1 WHERE holder IN (SELECT id FROM principals WHERE machine = $1)")
+        .bind(machine)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 /// Revokes the caller's token or one made from it (down the chain), or any

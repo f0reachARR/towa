@@ -127,6 +127,49 @@ async fn a_machine_makes_machines_within_its_own_reach() {
             Resolved::Refused(r) => panic!("{name}: {r:?}"),
         };
         assert!(token.starts_with("towa_"), "{name}");
+        // The token is held by the machine's own principal, for the parent's egress principal.
+        let (_, who) = api
+            .call(&token, Method::GET, "/v1/whoami", None, None)
+            .await;
+        assert_eq!(
+            who["authority"], parent["egress_principal"],
+            "{name}: {who}"
+        );
+        let holder = who["holder"].as_str().unwrap().to_owned();
+        assert_ne!(holder, who["authority"].as_str().unwrap(), "{name}");
+        let p = api.get(&format!("/v1/principals/{holder}")).await;
+        assert_eq!(p["kind"], "machine", "{name}: {p}");
+        // A machine's principal holds no other token and is no member; none is made by hand.
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::PUT,
+                &format!("/v1/projects/{}/members/{holder}", s.project),
+                None,
+                Some(json!({"role": "member"})),
+            )
+            .await;
+        assert_eq!(st, 404, "{name}");
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::POST,
+                "/v1/tokens",
+                None,
+                Some(json!({"scopes": ["machines:read"], "holder": holder})),
+            )
+            .await;
+        assert_eq!(st, 400, "{name}");
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::POST,
+                "/v1/principals",
+                None,
+                Some(json!({"name": "fake-machine", "kind": "machine"})),
+            )
+            .await;
+        assert_eq!(st, 400, "{name}");
         let call = |method: Method, path: String, body: Option<Value>| {
             let (api, token) = (&api, token.clone());
             async move {
@@ -237,6 +280,21 @@ async fn a_machine_makes_machines_within_its_own_reach() {
             observed(m, "running", 1)
         })
         .await;
+
+        // The child's creation names the machine as its holder.
+        let events = api.get("/v1/events").await;
+        let created = events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "machine.created" && e["subject"] == cid.as_str())
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(created["holder"], holder.as_str(), "{name}: {created}");
+        assert_eq!(
+            created["authority"], parent["egress_principal"],
+            "{name}: {created}"
+        );
 
         // What the token reaches: its children, itself to read; nothing else.
         let (st, _) = call(Method::GET, format!("/v1/machines/{cid}"), None).await;

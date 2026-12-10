@@ -197,12 +197,14 @@ async fn set_member(
     let mut tx = s.db.begin().await?;
     // A personal Credential works only while its owner is in the machine's project (ADR 5).
     crate::egress::bump(&mut tx).await?;
-    let who: String = sqlx::query("SELECT id FROM principals WHERE id = $1 OR name = $1")
-        .bind(&principal)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| ApiError::not_found("principal"))?
-        .get(0);
+    // A machine's principal is no member: its token's reach is its authority's (ADR 6).
+    let who: String =
+        sqlx::query("SELECT id FROM principals WHERE (id = $1 OR name = $1) AND machine IS NULL")
+            .bind(&principal)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| ApiError::not_found("principal"))?
+            .get(0);
     // One statement: two of the same request at once both succeed.
     sqlx::query(
         "INSERT INTO members (project, principal, role) VALUES ($1, $2, $3) \

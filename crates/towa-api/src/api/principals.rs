@@ -48,8 +48,13 @@ async fn create_principal(
     let name = field(&body, "name")?.to_owned();
     let kind = match opt_field(&body, "kind")? {
         None => PrincipalKind::Human,
-        Some(k) => PrincipalKind::parse(k)
-            .ok_or_else(|| ApiError::invalid("kind", PrincipalKind::choices()))?,
+        Some(k) => match PrincipalKind::parse(k) {
+            // towa makes those with their machines (ADR 6).
+            Some(PrincipalKind::Machine) | None => {
+                return Err(ApiError::invalid("kind", "human, service or agent"));
+            }
+            Some(k) => k,
+        },
     };
     let operator = match body.get("operator") {
         None | Some(Value::Null) => false,
