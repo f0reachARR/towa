@@ -44,7 +44,7 @@ service Node {
 - `PutMachine` は、同じ `id` と `generation` で何度送っても同じ結果になる。古い `generation` の宣言は、種類つきの誤り（`STALE_GENERATION`）で断る。
 - `runtime_class`、`image_id`、`resources.disk_bytes` は作るときに決まり、変えた宣言は `INVALID_SPEC` で断る。ディスクを作ったあとで広げると、テナントが書いたファイルシステムをホストの道具で触ることになるためである。`resources` の残りと `network` は、受け付け済みの宣言が `STOPPED` で、マシンが動いていないあいだだけ変えられ、変えた値は次の起動で効く。動いているあいだも受け付けると、マシンが古い資源のまま新しい世代を寄せ終えたと報告することになり、towa-api から区別できないためである。
 - 宣言を受け付けたことと、寄せ終えたことは別である。`PutMachine` はすぐに返り、寄せ終えたかは `MachineStatus` の `observed_generation` で分かる。
-- `network.mode` が `MANAGED` の宣言は、runtime class が capability `egress.managed` を申告していなければ `UNSUPPORTED` で断る（段階 1e まではどの runtime class も申告しない）。
+- `network.mode` が `MANAGED` の宣言は、runtime class が capability `egress.managed` を申告していなければ `UNSUPPORTED` で断る（段階 1e から、Firecracker と gVisor は申告する）。egress の設定は `PutEgress` で別に受け取り、kanata に適用した結果は `NodeStatus.egress`（受け取った版、適用できた版、適用できなかった理由）に出す。適用の結果が変わるたびに、`Watch` に `Node` のイベントが出る。拒否は `ReadDenials` で、kanata のカーソルのまま読む（[egress](egress.md)）。
 - `PutMachine` がその場で断るのは、宣言とノードの記録だけで決まる誤りである：`STALE_GENERATION`、`ALREADY_EXISTS`、`INVALID_SPEC`、`UNSUPPORTED`、`IMAGE_NOT_FOUND`（記録にない Image、`DELETING` の Image）。取り込み中の Image を指す宣言は受け付け、取り込みが終わるまで寄せを待つ。ノードの実体に依る誤り（`NO_CAPACITY`、`GUEST_UNREACHABLE`、`NODE_UNHEALTHY` など）は、受け付けてから `MachineStatus.error` で報告する。
 - 寄せの状態は次の三つで読む。
   - 寄せている：condition の `Reconciling` が真。途中で失敗していれば `error` を持ち、間隔を空けてやり直す。一度寄せ終えたマシンが落ちて起動し直すときもこれにあたるので、`observed_generation` が `generation` と等しいまま `Reconciling` が真になることがある。
