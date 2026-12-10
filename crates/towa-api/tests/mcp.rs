@@ -309,6 +309,11 @@ async fn an_mcp_client_makes_and_uses_a_machine_with_its_own_token() {
     )
     .await;
     assert!(!err, "{r}");
+    let image = r["image"]["id"].as_str().unwrap().to_owned();
+    api.wait("the image", &format!("/v1/images/{image}"), |v| {
+        v["state"] == "ready"
+    })
+    .await;
 
     // Another principal's token reaches nothing of this project.
     let bob = client(&url, &bob_token).await;
