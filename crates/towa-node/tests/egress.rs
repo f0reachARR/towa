@@ -304,3 +304,49 @@ async fn a_node_without_egress_refuses_it() {
         ErrorKind::Unsupported
     );
 }
+
+/// kanata down while a machine is deleted: the runtime's delete is done, but the machine is
+/// deleted (and may be forgotten) only once kanata has let go of it, and its address is free
+/// again then, not leaked.
+#[tokio::test]
+async fn a_delete_kanata_did_not_take_is_finished_once_it_does() {
+    let (mut h, kanata) = egress_harness().await;
+    put_egress(&mut h, config(1, &[("m1", web()), ("m2", web())])).await;
+    h.put(managed("m1", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    assert_eq!(h.runtime.net_of("m1").unwrap().index, 0);
+
+    kanata.state.lock().unwrap().unreachable = true;
+    h.put(managed("m1", 2, DesiredState::Deleted))
+        .await
+        .unwrap();
+    h.wait_machine("m1", "the detach failing", |m| {
+        m.error.as_ref().is_some_and(|e| e.message.contains("down"))
+    })
+    .await;
+    let forget = h
+        .client
+        .forget_machine(towa_node_proto::v1::ForgetMachineRequest { id: "m1".into() })
+        .await;
+    assert!(forget.is_err(), "forgotten while kanata still had it");
+    assert!(kanata.clients().contains_key("m1"));
+
+    kanata.state.lock().unwrap().unreachable = false;
+    h.wait_machine("m1", "deleted", |m| m.phase() == Phase::Deleted)
+        .await;
+    assert!(!kanata.clients().contains_key("m1"));
+    h.client
+        .forget_machine(towa_node_proto::v1::ForgetMachineRequest { id: "m1".into() })
+        .await
+        .unwrap();
+    // The address came back.
+    h.put(managed("m2", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    h.wait_machine("m2", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    assert_eq!(h.runtime.net_of("m2").unwrap().index, 0);
+}

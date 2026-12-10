@@ -600,6 +600,8 @@ pub mod fake {
         pub configs: Vec<Value>,
         /// The next put fails with this.
         pub refuse: Option<String>,
+        /// Every put fails, as when kanata is down.
+        pub unreachable: bool,
         pub store: String,
         pub denials: Vec<(u64, String, Value)>,
         pub seq: u64,
@@ -670,6 +672,9 @@ pub mod fake {
             let mut st = self.state.lock().unwrap();
             if let Some(r) = st.refuse.take() {
                 return Err(PutError::Refused(r));
+            }
+            if st.unreachable {
+                return Err(PutError::Other("kanata is down".into()));
             }
             if expected != st.generation {
                 return Err(PutError::Conflict);

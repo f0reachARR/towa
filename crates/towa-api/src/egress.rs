@@ -559,6 +559,42 @@ mod tests {
         validate(&w, &w, &settings(), true).unwrap();
     }
 
+    /// A source that only a ruleset names (a broker rule's): a node's kanata needs it too,
+    /// and each node's configuration is validated as well as the whole.
+    #[test]
+    fn a_source_only_a_ruleset_names_reaches_the_node() {
+        let mut w = world();
+        w.resources
+            .get_mut(&ResourceKind::SecretSources)
+            .unwrap()
+            .insert(
+                "brk".into(),
+                json!({"type": "grpc", "endpoint": "unix:/run/brk.sock"}),
+            );
+        w.resources
+            .get_mut(&ResourceKind::Rulesets)
+            .unwrap()
+            .insert(
+                "svc".into(),
+                json!({
+                    "slots": {"signing_key": {"placeholder": "sk-{id}"}},
+                    "broker": [{"name": "hmac", "source": "brk", "slots": ["signing_key"],
+                                "hosts": ["api.example.com"], "may_change": ["headers"]}],
+                }),
+            );
+        w.resources
+            .get_mut(&ResourceKind::Profiles)
+            .unwrap()
+            .insert("web".into(), json!({"rulesets": ["web", "svc"]}));
+        let a = w.assemble(Some("nod_1"));
+        assert!(
+            a.shared["secret_sources"].get("brk").is_some(),
+            "{:?}",
+            a.shared
+        );
+        validate(&w, &w, &settings(), false).unwrap();
+    }
+
     #[test]
     fn a_revoked_credential_or_one_whose_owner_left_is_not_assigned() {
         let mut w = world();
