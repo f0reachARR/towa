@@ -1,0 +1,317 @@
+//! Stage 1e through the API, with a towa-node whose kanata is in memory: egress resources
+//! checked with kanata's library, a machine whose kanata client has its Credential, denials
+//! read into events, a revoked Credential gone from the client, and grants.
+
+mod common;
+
+use common::stack::*;
+use reqwest::Method;
+use serde_json::{Value, json};
+use towa_node::egress::fake::FakeKanata;
+
+fn web_ruleset(inject_hosts: &[&str]) -> Value {
+    json!({
+        "slots": {"token": {"placeholder": "tok_{id}", "hints": {"env": ["TOKEN"]}}},
+        "allow": [{"hosts": ["example.com"]}],
+        "inject": [{"slot": "token", "hosts": inject_hosts, "header": "authorization"}],
+    })
+}
+
+async fn put(api: &TestApi, path: &str, body: Value) -> (u16, Value) {
+    api.call(&api.token, Method::PUT, path, None, Some(body))
+        .await
+}
+
+/// Waits until kanata's configuration satisfies `f`.
+async fn kanata_until(kanata: &FakeKanata, what: &str, f: impl Fn(&FakeKanata) -> bool) {
+    for _ in 0..400 {
+        if f(kanata) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("kanata never had {what}: {:?}", kanata.config());
+}
+
+/// Every event readable by the operator, of `kind`.
+async fn events(api: &TestApi, kind: &str) -> Vec<Value> {
+    let v = api.get("/v1/events?after=0&limit=1000").await;
+    v["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == kind)
+        .cloned()
+        .collect()
+}
+
+async fn events_until(api: &TestApi, kind: &str, n: usize) -> Vec<Value> {
+    for _ in 0..400 {
+        let e = events(api, kind).await;
+        if e.len() >= n {
+            return e;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!(
+        "fewer than {n} {kind} events: {:?}",
+        events(api, kind).await
+    );
+}
+
+#[tokio::test]
+async fn egress_from_the_api_to_kanata_and_back() {
+    for (name, db, _d) in common::dbs().await {
+        let node = TestNode::with_egress().await;
+        let kanata = node.kanata.clone().unwrap();
+        let api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+
+        // The operator's resources, each checked whole with kanata's library.
+        let (st, v) = put(
+            &api,
+            "/v1/egress/secret-sources/env",
+            json!({"type": "env"}),
+        )
+        .await;
+        assert_eq!(st, 200, "{name}: {v}");
+        let (st, v) = put(
+            &api,
+            "/v1/egress/rulesets/web",
+            web_ruleset(&["api.example.com"]),
+        )
+        .await;
+        assert_eq!(st, 200, "{name}: {v}");
+        let (st, v) = put(
+            &api,
+            "/v1/egress/profiles/web",
+            json!({"rulesets": ["web"]}),
+        )
+        .await;
+        assert_eq!(st, 200, "{name}: {v}");
+        let (st, v) = put(
+            &api,
+            "/v1/egress/profiles/broken",
+            json!({"rulesets": ["missing"]}),
+        )
+        .await;
+        assert_eq!(
+            (st, v["error"]["kind"].as_str()),
+            (400, Some("EGRESS_INVALID")),
+            "{name}: {v}"
+        );
+        let (st, v) = put(
+            &api,
+            "/v1/egress/profiles/assigns",
+            json!({"rulesets": ["web"], "secrets": {"web.token": "x"}}),
+        )
+        .await;
+        assert_eq!(st, 400, "{name}: a profile assigned a secret: {v}");
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::PATCH,
+                &format!("/v1/projects/{}", s.project),
+                None,
+                Some(json!({"default_profile": "web"})),
+            )
+            .await;
+        assert_eq!(st, 200, "{name}");
+
+        // A template with egress; the operator's own Credential for web.token.
+        let t = api
+            .post(
+                &format!("/v1/projects/{}/templates", s.project),
+                "template-net",
+                json!({"name": "net", "image": "base", "runtime_class": CLASS, "network": "egress",
+                       "resources": {"vcpus": 1, "memory_bytes": 256 * MIB, "disk_bytes": 1024 * MIB}}),
+            )
+            .await;
+        assert_eq!(t["network"], "egress", "{name}");
+        let me = api.get("/v1/whoami").await;
+        let cred = api
+            .post(
+                "/v1/credentials",
+                "cred-1",
+                json!({"owner": me["authority"], "source": "env", "ref": "KANATA_SECRET_TOKEN",
+                       "slot": "web.token", "description": "token"}),
+            )
+            .await;
+        let cred_id = cred["id"].as_str().unwrap().to_owned();
+
+        // A Credential for another slot is refused; then the machine with its own.
+        let (st, v) = api
+            .call(
+                &api.token,
+                Method::POST,
+                &format!("/v1/projects/{}/machines", s.project),
+                Some("m-bad"),
+                Some(json!({"template": "net", "egress": {"credentials": {"web.other": cred_id}}})),
+            )
+            .await;
+        assert_eq!(st, 400, "{name}: {v}");
+        let m = api
+            .post(
+                &format!("/v1/projects/{}/machines", s.project),
+                "m-1",
+                json!({"name": "m1", "template": "net", "egress": {"credentials": {"web.token": cred_id}}}),
+            )
+            .await;
+        let id = m["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            m["egress"]["profile"], "web",
+            "{name}: the project's default"
+        );
+        let path = format!("/v1/machines/{id}");
+        api.wait("running", &path, |m| observed(m, "running", 1))
+            .await;
+        let client = kanata.clients()[&id].clone();
+        assert_eq!(client["profile"], "web", "{name}");
+        assert_eq!(client["secrets"]["web.token"], cred_id, "{name}");
+        let config = kanata.config().unwrap();
+        assert_eq!(
+            config["secrets"][&cred_id]["ref"], "KANATA_SECRET_TOKEN",
+            "{name}"
+        );
+        api.wait(
+            "the node applied it",
+            &format!("/v1/nodes/{}", s.node),
+            |n| n["egress"]["applied_version"] == n["egress"]["latest_version"],
+        )
+        .await;
+
+        // The token written to one more host: refused unless confirmed.
+        let wider = web_ruleset(&["api.example.com", "more.example.com"]);
+        let (st, v) = put(&api, "/v1/egress/rulesets/web", wider.clone()).await;
+        assert_eq!(
+            (st, v["error"]["kind"].as_str()),
+            (409, Some("REACH_GROWTH")),
+            "{name}: {v}"
+        );
+        let (st, v) = put(
+            &api,
+            "/v1/egress/rulesets/web?confirm_reach_growth=true",
+            wider,
+        )
+        .await;
+        assert_eq!(st, 200, "{name}: {v}");
+        kanata_until(&kanata, "the wider ruleset", |k| {
+            k.config().is_some_and(|c| {
+                c["rulesets"]["web"]["inject"][0]["hosts"][1] == "more.example.com"
+            })
+        })
+        .await;
+        // A ruleset in use cannot go.
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::DELETE,
+                "/v1/egress/rulesets/web",
+                None,
+                None,
+            )
+            .await;
+        assert!(st >= 400, "{name}");
+
+        // Denials become events: the machine's, the records lost between, and a node's.
+        kanata.deny(
+            &id,
+            json!({"event": "request", "decision": "blocked", "reason": "not-allowed",
+                                "host": "blocked.test", "port": 443, "method": "GET", "path": "/"}),
+        );
+        let denied = events_until(&api, "machine.egress_denied", 1).await;
+        assert_eq!(denied[0]["subject"], id.as_str(), "{name}");
+        assert_eq!(denied[0]["project"], s.project.as_str(), "{name}");
+        assert_eq!(denied[0]["data"]["host"], "blocked.test", "{name}");
+        assert_eq!(denied[0]["data"]["reason"], "not-allowed", "{name}");
+        kanata.lose_denials(2);
+        kanata.deny("", json!({"event": "dropped", "count": 3}));
+        kanata.deny("", json!({"event": "connection", "decision": "blocked", "reason": "client-unknown", "port": 443}));
+        let lost = events_until(&api, "egress.denials_lost", 1).await;
+        assert_eq!(
+            lost[0]["data"]["count"], 5,
+            "{name}: 2 skipped and 3 dropped"
+        );
+        let at_node = events_until(&api, "node.egress_denied", 1).await;
+        assert_eq!(at_node[0]["subject"], s.node.as_str(), "{name}");
+        // kanata's store made again: read from its start, nothing counted twice.
+        kanata.replace_store("store-2");
+        kanata.deny(
+            &id,
+            json!({"event": "request", "decision": "blocked", "reason": "not-allowed",
+                                "host": "again.test", "port": 443, "method": "GET", "path": "/"}),
+        );
+        let denied = events_until(&api, "machine.egress_denied", 2).await;
+        assert_eq!(denied[1]["data"]["host"], "again.test", "{name}");
+        assert_eq!(events(&api, "egress.denials_lost").await.len(), 1, "{name}");
+
+        // A grant: in the client's rulesets, with its expiry.
+        let expires = towa_api::db::now_ms() + 3_600_000;
+        let g = api
+            .post(&format!("{path}/egress/grants"), "grant-1",
+                  json!({"allow": [{"hosts": ["extra.test"], "ports": [443]}], "expires_ms": expires}))
+            .await;
+        let gid = g["id"].as_str().unwrap().to_owned();
+        kanata_until(&kanata, "the grant", |k| {
+            k.clients()
+                .get(&id)
+                .is_some_and(|c| c["rulesets"].to_string().contains(&gid))
+        })
+        .await;
+        let (st, v) = api
+            .call(
+                &api.token,
+                Method::POST,
+                &format!("{path}/egress/grants"),
+                Some("grant-bad"),
+                Some(json!({"allow": [{"hosts": ["x.test"], "deny": true}]})),
+            )
+            .await;
+        assert_eq!(st, 400, "{name}: a grant with more than allow rules: {v}");
+
+        // Revoked: the Credential leaves the client at the next version.
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::DELETE,
+                &format!("/v1/credentials/{cred_id}"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(st, 204, "{name}");
+        kanata_until(&kanata, "the client without the Credential", |k| {
+            k.clients()
+                .get(&id)
+                .is_some_and(|c| c.get("secrets").is_none())
+                && k.config()
+                    .is_some_and(|c| c["secrets"].get(&cred_id).is_none())
+        })
+        .await;
+        let e = api.get(&format!("{path}/egress")).await;
+        assert_eq!(e["egress"].get("credentials"), None, "{name}: {e}");
+        assert_eq!(events(&api, "credential.revoked").await.len(), 1, "{name}");
+        let changed = events(&api, "machine.egress_changed").await;
+        assert!(
+            changed.iter().any(|c| c["subject"] == id.as_str()),
+            "{name}"
+        );
+        // And cannot be bound again.
+        let (st, _) = put(
+            &api,
+            &format!("{path}/egress"),
+            json!({"profile": "web", "credentials": {"web.token": cred_id}}),
+        )
+        .await;
+        assert_eq!(st, 400, "{name}");
+
+        // Deleted and forgotten: out of kanata.
+        let (st, _) = api
+            .call(&api.token, Method::DELETE, &path, None, None)
+            .await;
+        assert_eq!(st, 202, "{name}");
+        api.wait("forgotten", &path, |m| m["forgotten"] == true)
+            .await;
+        kanata_until(&kanata, "no client", |k| !k.clients().contains_key(&id)).await;
+    }
+}

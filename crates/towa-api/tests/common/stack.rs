@@ -31,11 +31,22 @@ pub struct TestNode {
     pub addr: SocketAddr,
     /// The most machines it takes.
     pub machines: u32,
+    /// kanata in memory, when the node has egress.
+    pub kanata: Option<Arc<towa_node::egress::fake::FakeKanata>>,
     rt: Option<tokio::runtime::Runtime>,
 }
 
 impl TestNode {
     pub async fn start() -> TestNode {
+        Self::start_with(None).await
+    }
+
+    /// A node with egress through kanata in memory.
+    pub async fn with_egress() -> TestNode {
+        Self::start_with(Some(Arc::new(towa_node::egress::fake::FakeKanata::new()))).await
+    }
+
+    async fn start_with(kanata: Option<Arc<towa_node::egress::fake::FakeKanata>>) -> TestNode {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         drop(l);
@@ -45,6 +56,7 @@ impl TestNode {
             images: Arc::new(FakeImages::new()),
             addr,
             machines: 64,
+            kanata,
             rt: None,
         };
         n.up().await;
@@ -67,11 +79,12 @@ impl TestNode {
             },
             ..NodeConfig::default()
         };
-        let (runtime, images, dir, addr) = (
+        let (runtime, images, dir, addr, kanata) = (
             self.runtime.clone(),
             self.images.clone(),
             self.dir.path().to_owned(),
             self.addr,
+            self.kanata.clone(),
         );
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -81,6 +94,21 @@ impl TestNode {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
             let store = Store::open(&dir.join("node.db")).unwrap();
+            let mut cfg = cfg;
+            if let Some(k) = kanata {
+                // Its own connection to the node's store, as the process opens it.
+                let egress =
+                    towa_node::egress::Egress::open(k, Store::open(&dir.join("node.db")).unwrap())
+                        .unwrap();
+                cfg.egress = Some(towa_node::node::EgressSettings {
+                    egress,
+                    link_prefix: "tw".into(),
+                    ca_pem: b"-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n"
+                        .to_vec(),
+                    internal_host: "proxy.internal".into(),
+                    tables: vec![],
+                });
+            }
             let runtime: Arc<dyn towa_node::runtime::Runtime> = runtime;
             let node = Node::start(store, vec![runtime], images, cfg)
                 .await
@@ -163,7 +191,12 @@ impl TestApi {
     /// connections and the control loop, as a process that dies.
     pub async fn up(&mut self) {
         let (db, addr) = (self.db.clone(), self.addr);
-        let state = AppState::new(db.clone()).with_signing_key(signing_key());
+        let state = AppState::new(db.clone())
+            .with_signing_key(signing_key())
+            .with_egress(towa_api::egress::Settings {
+                env_refs: vec!["KANATA_SECRET_".into()],
+                ..Default::default()
+            });
         self.streams = state.streams.clone();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

@@ -632,6 +632,19 @@ pub mod fake {
             self.state.lock().unwrap().generation += 100;
         }
 
+        /// Numbers taken by records that kanata's limits dropped before anyone read them.
+        pub fn lose_denials(&self, n: u64) {
+            self.state.lock().unwrap().seq += n;
+        }
+
+        /// The store made again: another `store`, numbers from 1, the old records gone.
+        pub fn replace_store(&self, store: &str) {
+            let mut st = self.state.lock().unwrap();
+            st.store = store.into();
+            st.seq = 0;
+            st.denials.clear();
+        }
+
         pub fn deny(&self, client: &str, record: Value) -> u64 {
             let mut st = self.state.lock().unwrap();
             st.seq += 1;
