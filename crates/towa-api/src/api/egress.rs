@@ -622,6 +622,11 @@ async fn revoke_credential(
         .bind(&id)
         .execute(&mut *tx)
         .await?;
+    // A machine's token carried by it ends with it.
+    sqlx::query("UPDATE tokens SET revoked = 1 WHERE machine IS NOT NULL AND machine = (SELECT machine FROM credentials WHERE id = $1)")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
     // A value towa held goes with it: nothing can bring it back.
     sqlx::query("DELETE FROM credential_values WHERE credential = $1")
         .bind(&id)

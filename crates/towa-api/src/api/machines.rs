@@ -323,6 +323,42 @@ async fn create(
                 return Err(ApiError::invalid("egress", "the template's network is none"));
             }
         }
+        // The parent's row, locked before anything about it is read again: its deletion and
+        // other children made at once wait here (or this waits for them), so that none outlives
+        // it and max_children holds. After the egress version, the order every writer takes.
+        let parent = match parent {
+            None => None,
+            Some((me, _, _, _, principal)) => {
+                crate::egress::bump(tx).await?;
+                let locked = sqlx::query("UPDATE machines SET spawn = spawn WHERE id = $1 AND desired != $2")
+                    .bind(&me)
+                    .bind(Desired::Deleted.as_str())
+                    .execute(&mut **tx)
+                    .await?
+                    .rows_affected();
+                if locked == 0 {
+                    return Err(denied_spawn("its machine is going"));
+                }
+                let r = sqlx::query("SELECT spawn, network, egress, egress_principal FROM machines WHERE id = $1")
+                    .bind(&me)
+                    .fetch_one(&mut **tx)
+                    .await?;
+                let policy: Spawn = r
+                    .get::<Option<String>, _>(0)
+                    .and_then(|p| serde_json::from_str(&p).ok())
+                    .ok_or_else(|| denied_spawn("its machine was given no spawn policy"))?;
+                let parent_network: String = r.get(1);
+                let fields: Option<crate::egress::Fields> =
+                    r.get::<Option<String>, _>(2).and_then(|f| serde_json::from_str(&f).ok());
+                if parent_network == Network::Egress.as_str() && fields.is_none() {
+                    return Err(denied_spawn("its machine's egress cannot be read"));
+                }
+                if r.get::<String, _>(3) != principal || principal != caller.authority {
+                    return Err(denied_spawn("its machine works for someone else"));
+                }
+                Some((me, policy, parent_network, fields, principal))
+            }
+        };
         if let Some((me, policy, parent_network, _, _)) = &parent {
             if !policy.classes.contains(&class) {
                 return Err(denied_spawn(format!("{class} is not in its policy's classes")));
@@ -362,6 +398,9 @@ async fn create(
             }
             // Never wider than the parent: its profile, some of its rulesets, some of its
             // Credentials (not its own token).
+            if fields.is_some() && parent_fields.is_none() {
+                return Err(denied_spawn("its machine has no egress to share"));
+            }
             if let (Some(f), Some(pf)) = (&fields, parent_fields) {
                 if f.profile != pf.profile {
                     return Err(denied_spawn("another egress profile than its own"));
@@ -443,7 +482,7 @@ async fn create(
             let Some(slot) = &b.machine_token_slot else {
                 return Err(ApiError::new(StatusCode::BAD_REQUEST, Kind::Unsupported, "towa-broker has no machine_token_slot: no machine gets a token"));
             };
-            let token = crate::auth::issue_machine_token(tx, &caller.authority, &project, &id).await?;
+            let token = crate::auth::issue_machine_token(tx, &caller, &project, &id).await?;
             let cid = new_id("crd");
             sqlx::query(
                 "INSERT INTO credentials (id, owner, project, description, source, ref, slot, revoked, created_ms, machine) \
@@ -746,7 +785,12 @@ async fn change(
         restore_policy: restore_policy(&body)?,
         idle_suspend_ms: idle_suspend(&body)?,
     };
-    Ok(axum::Json(apply(&s, &caller, &headers, &id, change).await?))
+    let deleting = change.desired == Some(Desired::Deleted);
+    let m = apply(&s, &caller, &headers, &id, change).await?;
+    if deleting {
+        delete_children(&s, &caller, &id).await;
+    }
+    Ok(axum::Json(m))
 }
 
 async fn delete(

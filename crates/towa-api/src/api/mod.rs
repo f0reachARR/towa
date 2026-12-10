@@ -182,13 +182,19 @@ pub async fn idempotent(
         })?;
     let hash = sha256_hex(format!("{method} {path}\n{body}").as_bytes());
     let mut tx = db.begin().await?;
-    if let Some(r) = stored(&mut tx, &caller.authority, key).await? {
+    // A machine's token keeps its keys apart from its principal's and its other machines'
+    // (they share the authority): no one gets another's answer by sending the same key.
+    let scope = match &caller.machine {
+        Some(m) => format!("{}#{m}", caller.authority),
+        None => caller.authority.clone(),
+    };
+    if let Some(r) = stored(&mut tx, &scope, key).await? {
         return replay(r, &hash).map(Begun::Replay);
     }
     Ok(Begun::Fresh(Pending {
         tx,
         db: db.clone(),
-        authority: caller.authority.clone(),
+        authority: scope,
         key: key.to_owned(),
         hash,
     }))

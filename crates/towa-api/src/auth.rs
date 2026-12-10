@@ -188,22 +188,23 @@ impl Caller {
 
     /// The projects this caller can see.
     pub async fn visible_projects(&self, db: &Db) -> ApiResult<Vec<String>> {
-        let all: Vec<String> = if self.is_operator() {
-            sqlx::query("SELECT id FROM projects")
-                .fetch_all(&db.pool)
-                .await?
-                .iter()
-                .map(|r| r.get(0))
-                .collect()
-        } else {
-            sqlx::query("SELECT project FROM members WHERE principal = $1")
-                .bind(&self.authority)
-                .fetch_all(&db.pool)
-                .await?
-                .iter()
-                .map(|r| r.get(0))
-                .collect()
-        };
+        let all: Vec<String> =
+            if self.is_operator() || (self.machine.is_some() && self.authority_operator) {
+                sqlx::query("SELECT id FROM projects")
+                    .fetch_all(&db.pool)
+                    .await?
+                    .iter()
+                    .map(|r| r.get(0))
+                    .collect()
+            } else {
+                sqlx::query("SELECT project FROM members WHERE principal = $1")
+                    .bind(&self.authority)
+                    .fetch_all(&db.pool)
+                    .await?
+                    .iter()
+                    .map(|r| r.get(0))
+                    .collect()
+            };
         Ok(all
             .into_iter()
             .filter(|p| self.projects.as_ref().is_none_or(|s| s.contains(p)))
@@ -438,24 +439,31 @@ pub const MACHINE_SCOPES: &[Scope] = &[
     Scope::MachinesExec,
 ];
 
-/// A token for `machine` (ADR 6), for its egress principal in its project only, with no
-/// parent: it lives until the machine goes.
+/// A token for `machine` (ADR 6), for its egress principal in its project only. It is made
+/// from the token that made the machine, so it ends with that one (revoked or expired) as well
+/// as with the machine; and it never has a scope that token lacks.
 pub async fn issue_machine_token(
     tx: &mut Tx<'_>,
-    authority: &str,
+    creator: &Caller,
     project: &str,
     machine: &str,
 ) -> ApiResult<IssuedToken> {
     let scopes: BTreeSet<Scope> = MACHINE_SCOPES.iter().copied().collect();
+    if let Some(s) = scopes.iter().find(|s| !creator.has_scope(**s)) {
+        return Err(ApiError::denied(format!(
+            "the token lacks {s}, which the machine's token would have"
+        )));
+    }
     let projects = BTreeSet::from([project.to_owned()]);
+    let authority = creator.authority.as_str();
     let t = insert_token(
         tx,
         authority,
         authority,
-        None,
+        Some(&creator.token),
         &scopes,
         Some(&projects),
-        None,
+        creator.expires_ms,
         &format!("the token of machine {machine}"),
     )
     .await?;

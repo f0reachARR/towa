@@ -44,6 +44,12 @@ async fn a_machine_makes_machines_within_its_own_reach() {
         .await;
         put(
             &api,
+            "/v1/egress/rulesets/extra",
+            json!({"allow": [{"hosts": ["extra.test"]}]}),
+        )
+        .await;
+        put(
+            &api,
             "/v1/egress/profiles/agent",
             json!({"rulesets": ["towa"]}),
         )
@@ -103,7 +109,7 @@ async fn a_machine_makes_machines_within_its_own_reach() {
         // The parent: the token's slot comes with it.
         let parent = api.post(&machines, "p1", json!({"name": "light", "template": "net",
             "egress": {"profile": "agent", "rulesets": ["web"], "credentials": {"web.key": web_key}},
-            "spawn": {"classes": [CLASS], "templates": ["harness", "plain"], "max_children": 2}})).await;
+            "spawn": {"classes": [CLASS], "templates": ["harness", "plain"], "max_children": 2, "max_vcpus": 1}})).await;
         let pid = parent["id"].as_str().unwrap().to_owned();
         let token_cred = parent["egress"]["credentials"][MACHINE_TOKEN_SLOT]
             .as_str()
@@ -180,12 +186,16 @@ async fn a_machine_makes_machines_within_its_own_reach() {
                 "a policy at depth 1",
             ),
             (
-                json!({"template": "harness", "resources": {"vcpus": 1, "memory_bytes": 256 * MIB, "disk_bytes": 1024 * MIB}, "egress": {"rulesets": ["nope"]}}),
+                json!({"template": "harness", "egress": {"rulesets": ["extra"]}}),
                 "a ruleset it has not",
+            ),
+            (
+                json!({"template": "harness", "resources": {"vcpus": 2, "memory_bytes": 256 * MIB, "disk_bytes": 1024 * MIB}}),
+                "more than max_vcpus",
             ),
         ] {
             let (st, v) = call(Method::POST, machines.clone(), Some(body.clone())).await;
-            assert!(st == 403 || st == 400, "{name}: {why}: {st} {v}");
+            assert_eq!(st, 403, "{name}: {why}: {v}");
         }
         // Within: its profile filled in, a Credential it has.
         let (st, child) = call(
@@ -295,6 +305,43 @@ async fn a_machine_makes_machines_within_its_own_reach() {
             assert_eq!(st, 403, "{name}: {m} {path}: {v}");
         }
 
+        // Its keys are its own: the same key and body from its principal make another machine.
+        let body = json!({"template": "plain", "name": "same-key"});
+        let (st, theirs) = api
+            .call(
+                &token,
+                Method::POST,
+                &machines,
+                Some("shared-key"),
+                Some(body.clone()),
+            )
+            .await;
+        assert_eq!(st, 403, "{name}: max_children: {theirs}");
+        let (st, mine) = api
+            .call(
+                &api.token,
+                Method::POST,
+                &machines,
+                Some("shared-key"),
+                Some(body),
+            )
+            .await;
+        assert_eq!(
+            st, 201,
+            "{name}: the principal got the machine's answer: {mine}"
+        );
+        assert!(mine["parent"].is_null(), "{name}");
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::DELETE,
+                &format!("/v1/machines/{}", mine["id"].as_str().unwrap()),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(st, 202, "{name}");
+
         // Its child may go by its hand; the rest go with it.
         let (st, _) = call(
             Method::DELETE,
@@ -324,6 +371,139 @@ async fn a_machine_makes_machines_within_its_own_reach() {
         assert_eq!(
             sib["desired_state"], "running",
             "{name}: a machine it did not make went"
+        );
+
+        // Two levels: a parent whose children may make machines within its own policy; the
+        // whole line goes when the top is deleted through PATCH.
+        let token_of = |m: Value| {
+            let api = &api;
+            async move {
+                let id = m["id"].as_str().unwrap().to_owned();
+                let c = m["egress"]["credentials"][MACHINE_TOKEN_SLOT]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                match resolve(&api.db, &test_broker(), &c, &id).await.unwrap() {
+                    Resolved::Value(f) => (id, String::from_utf8(f[VALUE_FIELD].clone()).unwrap()),
+                    Resolved::Refused(r) => panic!("{r:?}"),
+                }
+            }
+        };
+        let top = api
+            .post(
+                &machines,
+                "top",
+                json!({"name": "top", "template": "net", "egress": {"profile": "agent"},
+            "spawn": {"classes": [CLASS], "max_children": 2, "depth": 2}}),
+            )
+            .await;
+        let (top_id, top_token) = token_of(top).await;
+        for (key, body, why) in [
+            (
+                "mid-wide",
+                json!({"template": "net", "spawn": {"classes": [CLASS], "max_children": 3}}),
+                "wider",
+            ),
+            (
+                "mid-deep",
+                json!({"template": "net", "spawn": {"classes": [CLASS], "max_children": 1, "depth": 2}}),
+                "as deep",
+            ),
+        ] {
+            let (st, v) = api
+                .call(&top_token, Method::POST, &machines, Some(key), Some(body))
+                .await;
+            assert_eq!(
+                st, 403,
+                "{name}: a child's policy {why} than its parent's: {v}"
+            );
+        }
+        let (st, mid) = api.call(&top_token, Method::POST, &machines, Some("mid"),
+            Some(json!({"name": "mid", "template": "net", "spawn": {"classes": [CLASS], "max_children": 1}}))).await;
+        assert_eq!(st, 201, "{name}: {mid}");
+        let (mid_id, mid_token) = token_of(mid).await;
+        let (st, leaf) = api
+            .call(
+                &mid_token,
+                Method::POST,
+                &machines,
+                Some("leaf"),
+                Some(json!({"name": "leaf", "template": "plain"})),
+            )
+            .await;
+        assert_eq!(st, 201, "{name}: {leaf}");
+        let leaf_id = leaf["id"].as_str().unwrap().to_owned();
+        let (st, _) = api
+            .call(
+                &top_token,
+                Method::GET,
+                &format!("/v1/machines/{leaf_id}"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(st, 200, "{name}: a grandchild is the top's too");
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::PATCH,
+                &format!("/v1/machines/{top_id}"),
+                None,
+                Some(json!({"desired_state": "deleted"})),
+            )
+            .await;
+        assert_eq!(st, 200, "{name}");
+        for id in [&mid_id, &leaf_id] {
+            assert_eq!(
+                api.get(&format!("/v1/machines/{id}")).await["desired_state"],
+                "deleted",
+                "{name}: {id} stayed"
+            );
+        }
+        for t in [&mid_token, &top_token] {
+            let (st, _) = api
+                .call(
+                    t,
+                    Method::POST,
+                    &machines,
+                    Some("after"),
+                    Some(json!({"template": "plain"})),
+                )
+                .await;
+            assert_eq!(st, 401, "{name}: a token outlived its machine");
+        }
+
+        // A machine's token ends with the token that made the machine.
+        let (_, narrowed) = api.call(&api.token, Method::POST, "/v1/tokens", None,
+            Some(json!({"scopes": ["machines:read", "machines:write", "machines:exec", "tokens:write", "operator"], "expires_in_secs": 3600}))).await;
+        let narrowed_token = narrowed["token"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| narrowed["token"]["token"].as_str().unwrap().to_owned());
+        let narrowed_id = narrowed["id"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| narrowed["token"]["id"].as_str().unwrap().to_owned());
+        let (st, m) = api.call(&narrowed_token, Method::POST, &machines, Some("by-narrowed"),
+            Some(json!({"name": "by-narrowed", "template": "net", "egress": {"profile": "agent"}, "spawn": {"classes": [CLASS], "max_children": 1}}))).await;
+        assert_eq!(st, 201, "{name}: {m}");
+        let (_, m_token) = token_of(m).await;
+        let (st, _) = api.call(&m_token, Method::GET, &machines, None, None).await;
+        assert_eq!(st, 200, "{name}");
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::DELETE,
+                &format!("/v1/tokens/{narrowed_id}"),
+                None,
+                None,
+            )
+            .await;
+        assert!(st == 200 || st == 204, "{name}: {st}");
+        let (st, _) = api.call(&m_token, Method::GET, &machines, None, None).await;
+        assert_eq!(
+            st, 401,
+            "{name}: the machine's token outlived the token that made it"
         );
     }
 }
