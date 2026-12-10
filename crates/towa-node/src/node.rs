@@ -220,6 +220,14 @@ impl Node {
         };
         if let Some(e) = &node.inner.config.egress {
             node.spawn(e.egress.clone().run());
+            // Watchers learn how the configuration was applied (towa-api shows it).
+            let (n, mut applied) = (node.clone(), e.egress.subscribe_applied());
+            node.spawn(async move {
+                let mut last = None;
+                while applied.changed().await.is_ok() {
+                    n.egress_status_changed(&mut last);
+                }
+            });
         }
         for r in records.iter().filter(|r| !r.deleted) {
             node.spawn_reconciler(r.id());
@@ -980,6 +988,28 @@ impl Node {
     // ---- egress ----
 
     /// Takes the node's egress configuration.
+    /// Emits the node's status when the egress status differs from `last`.
+    fn egress_status_changed(&self, last: &mut Option<towa_node_proto::v1::EgressStatus>) {
+        let Some(e) = &self.inner.config.egress else {
+            return;
+        };
+        let now = e.egress.status();
+        if last.as_ref() == Some(&now) {
+            return;
+        }
+        *last = Some(now);
+        let mut st = self.state();
+        let revision = match st.store.write(|tx| Ok(tx.bump())) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, "telling the egress status");
+                return;
+            }
+        };
+        let status = node_status(&st, &self.inner.config);
+        Self::emit(&mut st, revision, event::Object::Node(status));
+    }
+
     pub fn put_egress(
         &self,
         config: towa_node_proto::v1::EgressConfig,

@@ -284,6 +284,11 @@ impl Egress {
         })
     }
 
+    /// Bumped after every attempt to apply (its status may have changed).
+    pub fn subscribe_applied(&self) -> watch::Receiver<u64> {
+        self.inner.applied.subscribe()
+    }
+
     pub fn kanata(&self) -> &Arc<dyn Kanata> {
         &self.inner.kanata
     }

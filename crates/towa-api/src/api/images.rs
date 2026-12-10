@@ -58,6 +58,7 @@ pub(crate) fn template_json(r: &sqlx::any::AnyRow) -> Value {
         "name": r.get::<String, _>("name"),
         "image": r.get::<String, _>("image"),
         "runtime_class": r.get::<String, _>("runtime_class"),
+        "network": r.get::<String, _>("network"),
         "resources": {
             "vcpus": r.get::<i64, _>("vcpus"),
             "memory_bytes": r.get::<i64, _>("memory_bytes"),
@@ -390,6 +391,30 @@ pub(crate) fn node_has_class(hello: &Value, class: &str) -> bool {
         .is_some_and(|a| a.iter().any(|c| c["name"] == class))
 }
 
+/// `none` (no network, the default) or `egress` (out through kanata).
+pub(crate) fn network(v: Option<&str>) -> ApiResult<&'static str> {
+    match v {
+        None | Some("none") => Ok("none"),
+        Some("egress") => Ok("egress"),
+        Some(_) => Err(ApiError::invalid("network", "none or egress")),
+    }
+}
+
+/// Whether the node has kanata and the class takes machines with egress.
+pub(crate) fn node_has_egress(hello: &Value, class: &str) -> bool {
+    hello["capabilities"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|c| c == "egress"))
+        && hello["runtime_classes"].as_array().is_some_and(|a| {
+            a.iter().any(|c| {
+                c["name"] == class
+                    && c["capabilities"]
+                        .as_array()
+                        .is_some_and(|caps| caps.iter().any(|x| x == "egress.managed"))
+            })
+        })
+}
+
 async fn create_template(
     State(s): State<AppState>,
     caller: Caller,
@@ -404,6 +429,7 @@ async fn create_template(
     check_name("name", &name)?;
     let image_ref = field(&body, "image")?.to_owned();
     let class = field(&body, "runtime_class")?.to_owned();
+    let net = network(super::opt_field(&body, "network")?)?;
     let (vcpus, memory, disk) = resources(body.get("resources"), "resources")?;
     let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
         Begun::Replay(r) => return Ok(r),
@@ -431,11 +457,15 @@ async fn create_template(
             return Err(ApiError::new(StatusCode::BAD_REQUEST, "UNSUPPORTED", format!("no runtime class {class} on the image's node"))
                 .with("field", "runtime_class"));
         }
+        if net == "egress" && !node_has_egress(&hello, &class) {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "UNSUPPORTED", format!("the image's node has no egress for {class}"))
+                .with("field", "network"));
+        }
         let id = new_id("tpl");
         let image_id: String = image.get("id");
         let r = sqlx::query(
-            "INSERT INTO templates (id, project, name, image, runtime_class, vcpus, memory_bytes, disk_bytes, created_ms) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            "INSERT INTO templates (id, project, name, image, runtime_class, vcpus, memory_bytes, disk_bytes, created_ms, network) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(&id)
         .bind(&project)
@@ -446,6 +476,7 @@ async fn create_template(
         .bind(memory)
         .bind(disk)
         .bind(now_ms())
+        .bind(net)
         .execute(&mut **tx)
         .await;
         if let Err(e) = r {

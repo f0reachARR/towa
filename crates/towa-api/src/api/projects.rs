@@ -17,7 +17,7 @@ use crate::ids::new_id;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/projects", post(create).get(list))
-        .route("/v1/projects/{project}", get(show))
+        .route("/v1/projects/{project}", get(show).patch(change))
         .route("/v1/projects/{project}/members", get(members))
         .route(
             "/v1/projects/{project}/members/{principal}",
@@ -94,15 +94,69 @@ async fn show(
     Path(p): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
     let id = project(&s.db, &caller, &p, "machines:read").await?;
-    let r = sqlx::query("SELECT id, name, created_ms FROM projects WHERE id = $1")
+    let r = sqlx::query("SELECT id, name, default_profile, created_ms FROM projects WHERE id = $1")
         .bind(&id)
         .fetch_one(&s.db.pool)
         .await?;
-    Ok(axum::Json(json!({
+    Ok(axum::Json(project_json(&r)))
+}
+
+fn project_json(r: &sqlx::any::AnyRow) -> Value {
+    json!({
         "id": r.get::<String, _>("id"),
         "name": r.get::<String, _>("name"),
+        // Written into a machine's egress field when its creation names no profile; a later
+        // change does not follow into machines (ADR 5).
+        "default_profile": r.get::<Option<String>, _>("default_profile"),
         "created_ms": r.get::<i64, _>("created_ms"),
-    })))
+    })
+}
+
+/// Only `default_profile` changes (an EgressProfile's name, or null).
+async fn change(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(p): Path<String>,
+    axum::Json(body): axum::Json<Value>,
+) -> ApiResult<axum::Json<Value>> {
+    let id = project(&s.db, &caller, &p, "projects:admin").await?;
+    if let Some(obj) = body.as_object()
+        && let Some(k) = obj.keys().find(|k| *k != "default_profile")
+    {
+        return Err(ApiError::invalid(k, "only default_profile can change"));
+    }
+    let profile = super::opt_field(&body, "default_profile")?.map(str::to_owned);
+    let mut tx = s.db.begin().await?;
+    if let Some(name) = &profile {
+        let found = sqlx::query("SELECT name FROM egress_resources WHERE kind = 'profiles' AND name = $1")
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if found.is_none() {
+            return Err(ApiError::invalid("default_profile", "no such egress profile"));
+        }
+    }
+    sqlx::query("UPDATE projects SET default_profile = $1 WHERE id = $2")
+        .bind(profile.as_deref())
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    emit(
+        &mut tx,
+        Some(&id),
+        "project.changed",
+        &id,
+        json!({"default_profile": profile}),
+        &caller.actor(),
+    )
+    .await?;
+    let r = sqlx::query("SELECT id, name, default_profile, created_ms FROM projects WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    s.db.events.notify_waiters();
+    Ok(axum::Json(project_json(&r)))
 }
 
 async fn members(
@@ -135,6 +189,8 @@ async fn set_member(
     let role = Role::parse(field(&body, "role")?)
         .ok_or_else(|| ApiError::invalid("role", "viewer, member or admin"))?;
     let mut tx = s.db.begin().await?;
+    // A personal Credential works only while its owner is in the machine's project (ADR 5).
+    crate::egress::bump(&mut tx).await?;
     let who: String = sqlx::query("SELECT id FROM principals WHERE id = $1 OR name = $1")
         .bind(&principal)
         .fetch_optional(&mut *tx)
@@ -172,6 +228,8 @@ async fn remove_member(
 ) -> ApiResult<StatusCode> {
     let project = project(&s.db, &caller, &p, "projects:admin").await?;
     let mut tx = s.db.begin().await?;
+    // A personal Credential works only while its owner is in the machine's project (ADR 5).
+    crate::egress::bump(&mut tx).await?;
     let who: String = sqlx::query("SELECT id FROM principals WHERE id = $1 OR name = $1")
         .bind(&principal)
         .fetch_optional(&mut *tx)

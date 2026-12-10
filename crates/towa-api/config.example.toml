@@ -10,3 +10,11 @@ database_url = "sqlite:///var/lib/towa-api/towa.db?mode=rwc"
 # `towa-api keygen /etc/towa-api/data.key`; put the printed public key in
 # each towa-node's data_public_keys.
 data_signing_key_file = "/etc/towa-api/data.key"
+
+# Egress (stage 1e): what kanata's validation needs to know of the nodes' kanata. Keep it the
+# same as the kanata settings on every node, or towa-api accepts what the nodes refuse.
+[egress]
+dns_mode = "fake-ip"        # kanata's dns.mode: off, fake-ip or resolve
+interception = true         # kanata's listen.interception is set (redirect or tproxy)
+env_refs = ["KANATA_SECRET_"]  # kanata's secrets.env_refs
+file_refs = []              # kanata's secrets.file_refs

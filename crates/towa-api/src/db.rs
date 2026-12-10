@@ -188,6 +188,46 @@ CREATE TABLE leases (
 );
 CREATE INDEX leases_machine ON leases (machine, expires_ms);
 "#,
+    // Stage 1e: egress (docs/design/egress.md).
+    r#"
+ALTER TABLE templates ADD COLUMN network TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE machines ADD COLUMN network TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE machines ADD COLUMN egress TEXT;
+ALTER TABLE projects ADD COLUMN default_profile TEXT;
+ALTER TABLE nodes ADD COLUMN denials_store TEXT NOT NULL DEFAULT '';
+ALTER TABLE nodes ADD COLUMN denials_after BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE nodes ADD COLUMN egress_status TEXT;
+CREATE TABLE egress_resources (
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_ms BIGINT NOT NULL,
+    updated_ms BIGINT NOT NULL,
+    PRIMARY KEY (kind, name)
+);
+CREATE TABLE credentials (
+    id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    project TEXT,
+    description TEXT NOT NULL,
+    source TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    revoked BIGINT NOT NULL,
+    created_ms BIGINT NOT NULL
+);
+CREATE TABLE grants (
+    id TEXT PRIMARY KEY,
+    machine TEXT NOT NULL,
+    project TEXT NOT NULL,
+    allow TEXT NOT NULL,
+    expires_ms BIGINT,
+    revoked BIGINT NOT NULL,
+    created_ms BIGINT NOT NULL
+);
+CREATE INDEX grants_machine ON grants (machine);
+INSERT INTO counters (id, n) VALUES ('egress', 0);
+"#,
 ];
 
 pub fn now_ms() -> i64 {

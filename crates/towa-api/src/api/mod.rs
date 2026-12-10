@@ -1,6 +1,7 @@
 //! The HTTP API (docs/design/api.md). Handlers write only the database;
 //! the control loop alone talks to nodes.
 
+mod egress;
 mod events;
 mod images;
 mod machines;
@@ -29,6 +30,8 @@ pub struct AppState {
     pub streams: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Signs data plane tokens; without it, no machine can be connected to.
     pub signing_key: Option<std::sync::Arc<ed25519_dalek::SigningKey>>,
+    /// What egress validation needs of the nodes' kanata.
+    pub egress: std::sync::Arc<crate::egress::Settings>,
 }
 
 impl AppState {
@@ -37,7 +40,13 @@ impl AppState {
             db,
             streams: Default::default(),
             signing_key: None,
+            egress: Default::default(),
         }
+    }
+
+    pub fn with_egress(mut self, settings: crate::egress::Settings) -> Self {
+        self.egress = std::sync::Arc::new(settings);
+        self
     }
 
     pub fn with_signing_key(mut self, key: ed25519_dalek::SigningKey) -> Self {
@@ -55,6 +64,7 @@ pub fn router(state: AppState) -> Router {
         .merge(machines::routes())
         .merge(events::routes())
         .merge(sessions::routes())
+        .merge(egress::routes())
         .fallback(|| async { ApiError::not_found("route") })
         .with_state(state)
 }

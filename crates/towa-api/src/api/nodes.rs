@@ -29,7 +29,22 @@ pub(crate) fn node_json(r: &sqlx::any::AnyRow) -> Value {
         "endpoint": r.get::<String, _>("endpoint"),
         "node_id": r.get::<Option<String>, _>("node_id"),
         "hello": r.get::<Option<String>, _>("hello").and_then(|h| serde_json::from_str::<Value>(&h).ok()),
+        // What the node last said of applying the egress configuration to kanata: the
+        // version it has, the one kanata took, and why not, if it did not.
+        "egress": r.get::<Option<String>, _>("egress_status").and_then(|h| serde_json::from_str::<Value>(&h).ok()),
+        "denials": {"store": r.get::<String, _>("denials_store"), "after": r.get::<i64, _>("denials_after")},
     })
+}
+
+/// A node with the egress version the database is at, to compare with the node's.
+async fn with_latest(s: &AppState, r: &sqlx::any::AnyRow) -> ApiResult<Value> {
+    let mut v = node_json(r);
+    let mut conn = s.db.pool.acquire().await?;
+    let latest = crate::egress::version(&mut conn).await?;
+    if let Some(e) = v["egress"].as_object_mut() {
+        e.insert("latest_version".into(), json!(latest));
+    }
+    Ok(v)
 }
 
 async fn create(
@@ -79,9 +94,11 @@ async fn list(State(s): State<AppState>, caller: Caller) -> ApiResult<axum::Json
     let rows = sqlx::query("SELECT * FROM nodes ORDER BY created_ms")
         .fetch_all(&s.db.pool)
         .await?;
-    Ok(axum::Json(
-        json!({"nodes": rows.iter().map(node_json).collect::<Vec<_>>()}),
-    ))
+    let mut nodes = vec![];
+    for r in &rows {
+        nodes.push(with_latest(&s, r).await?);
+    }
+    Ok(axum::Json(json!({ "nodes": nodes })))
 }
 
 async fn show(
@@ -95,7 +112,7 @@ async fn show(
         .fetch_optional(&s.db.pool)
         .await?
         .ok_or_else(|| ApiError::not_found("node"))?;
-    Ok(axum::Json(node_json(&r)))
+    Ok(axum::Json(with_latest(&s, &r).await?))
 }
 
 async fn registries(State(s): State<AppState>, caller: Caller) -> ApiResult<axum::Json<Value>> {

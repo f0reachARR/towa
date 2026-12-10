@@ -8,7 +8,8 @@ use axum::routing::{get, post};
 use serde_json::{Value, json};
 use sqlx::Row;
 
-use super::images::{claim_image, node_has_class, owned, resources};
+use super::egress::{check_fields, fields_from};
+use super::images::{claim_image, node_has_class, node_has_egress, owned, resources};
 use super::{AppState, Begun, Reply, check_name, field, idempotent, opt_field, project};
 use crate::auth::Caller;
 use crate::db::now_ms;
@@ -30,6 +31,10 @@ pub(crate) fn machine_json(r: &sqlx::any::AnyRow) -> Value {
         "template": r.get::<String, _>("template"),
         "image": r.get::<String, _>("image"),
         "runtime_class": r.get::<String, _>("runtime_class"),
+        "network": r.get::<String, _>("network"),
+        // profile, added rulesets and Credentials by slot (GET .../egress has what is in
+        // effect).
+        "egress": r.get::<Option<String>, _>("egress").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
         "resources": {
             "vcpus": r.get::<i64, _>("vcpus"),
             "memory_bytes": r.get::<i64, _>("memory_bytes"),
@@ -95,6 +100,8 @@ async fn create(
         .get("resources")
         .map(|r| resources(Some(r), "resources"))
         .transpose()?;
+    let egress_body = body.get("egress").filter(|v| !v.is_null()).cloned();
+    let settings = s.egress.clone();
     let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
@@ -109,6 +116,14 @@ async fn create(
             .ok_or_else(|| ApiError::invalid("template", "no such template in this project"))?;
         let image_id: String = t.get("image");
         let class: String = t.get("runtime_class");
+        let network: String = t.get("network");
+        let egress = network == "egress";
+        if !egress && egress_body.is_some() {
+            return Err(ApiError::invalid("egress", "the template's network is none"));
+        }
+        // The egress version before the node's row (crate::egress): the order every writer takes.
+        let version = if egress { Some(crate::egress::bump(tx).await?) } else { None };
+        let fields = if egress { Some(fields_from(tx, &project, egress_body.as_ref()).await?) } else { None };
         let (vcpus, memory, disk) = overrides.unwrap_or((t.get("vcpus"), t.get("memory_bytes"), t.get("disk_bytes")));
         let image = sqlx::query("SELECT state, node, size_bytes FROM images WHERE id = $1")
             .bind(&image_id)
@@ -136,6 +151,9 @@ async fn create(
         if !node_has_class(&hello, &class) {
             return Err(ApiError::new(StatusCode::CONFLICT, "UNSUPPORTED", format!("the node no longer offers {class}")));
         }
+        if egress && !node_has_egress(&hello, &class) {
+            return Err(ApiError::new(StatusCode::CONFLICT, "UNSUPPORTED", format!("the node no longer has egress for {class}")));
+        }
         // What the node holds for machines not yet forgotten, against what
         // it said it has.
         let used = sqlx::query(
@@ -155,11 +173,25 @@ async fn create(
         }
         let id = new_id("mch");
         let now = now_ms();
+        if let Some(fields) = &fields {
+            let old = crate::egress::World::load(tx).await?;
+            let mut new = old.clone();
+            let m = crate::egress::Machine {
+                node: node.clone(),
+                project: project.clone(),
+                // The egress principal (ADR 5).
+                principal: caller.authority.clone(),
+                fields: fields.clone(),
+            };
+            new.machines.insert(id.clone(), m);
+            check_fields(&new, &new.machines[&id])?;
+            crate::egress::validate(&old, &new, &settings, false)?;
+        }
         let r = sqlx::query(
             "INSERT INTO machines (id, project, name, template, image, runtime_class, vcpus, memory_bytes, disk_bytes, \
              node, desired, generation, egress_principal, phase, observed_generation, error, declaration_error, \
-             rejected_generation, forgotten, created_ms, updated_ms) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, 'pending', 0, NULL, NULL, 0, 0, $13, $13)",
+             rejected_generation, forgotten, created_ms, updated_ms, network, egress) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, 'pending', 0, NULL, NULL, 0, 0, $13, $13, $14, $15)",
         )
         .bind(&id)
         .bind(&project)
@@ -175,6 +207,8 @@ async fn create(
         // Recorded now, used from stage 1e (ADR 5).
         .bind(&caller.authority)
         .bind(now)
+        .bind(&network)
+        .bind(fields.as_ref().map(|f| serde_json::to_string(f).expect("JSON")))
         .execute(&mut **tx)
         .await;
         if let Err(e) = r {
@@ -183,7 +217,9 @@ async fn create(
             }
             return Err(e.into());
         }
-        emit(tx, Some(&project), "machine.created", &id, json!({"desired_state": want, "generation": 1}), &caller.actor()).await?;
+        emit(tx, Some(&project), "machine.created", &id,
+             json!({"desired_state": want, "generation": 1, "network": network, "egress": fields, "egress_version": version}),
+             &caller.actor()).await?;
         let m = sqlx::query("SELECT * FROM machines WHERE id = $1").bind(&id).fetch_one(&mut **tx).await?;
         Ok(Reply(StatusCode::CREATED, machine_json(&m)))
     }

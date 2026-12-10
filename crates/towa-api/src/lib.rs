@@ -4,6 +4,7 @@ pub mod api;
 pub mod auth;
 pub mod control;
 pub mod db;
+pub mod egress;
 pub mod error;
 pub mod events;
 pub mod ids;

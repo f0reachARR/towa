@@ -29,6 +29,11 @@ pub const SCOPES: &[&str] = &[
     "images:write",
     "projects:admin",
     "tokens:write",
+    // Revoking one's own Credentials (stage 1e). Registering them, and the egress resources,
+    // are an operator's (docs/design/egress.md).
+    "credentials:write",
+    // Grants: allow rules with an expiry, for a machine (a project admin's).
+    "egress:grant",
     "operator",
 ];
 
@@ -63,7 +68,7 @@ impl Role {
 pub fn role_for(scope: &str) -> Role {
     match scope {
         "machines:read" => Role::Viewer,
-        "projects:admin" => Role::Admin,
+        "projects:admin" | "egress:grant" => Role::Admin,
         _ => Role::Member,
     }
 }

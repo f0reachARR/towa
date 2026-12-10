@@ -25,6 +25,10 @@ struct Config {
     /// towa-node gets the public half). Without it, no machine can be
     /// connected to.
     data_signing_key_file: Option<std::path::PathBuf>,
+    /// What egress validation needs of the nodes' kanata (docs/design/egress.md, "検証"):
+    /// the same as their kanata settings say.
+    #[serde(default)]
+    egress: towa_api::egress::Settings,
 }
 
 fn default_resync() -> u64 {
@@ -146,7 +150,7 @@ async fn serve(cfg: Config) {
         .await
         .unwrap_or_else(|e| fail(format!("{}: {e}", cfg.listen)));
     tracing::info!(listen = %cfg.listen, backend = ?db.backend, "towa-api started");
-    let mut state = AppState::new(db);
+    let mut state = AppState::new(db).with_egress(cfg.egress.clone());
     match &cfg.data_signing_key_file {
         Some(p) => state = state.with_signing_key(signing_key(p)),
         None => tracing::warn!("no data_signing_key_file: machines cannot be connected to"),

@@ -13,11 +13,11 @@ use sqlx::Row;
 use tonic::transport::{Channel, Endpoint};
 use towa_node_proto::v1::node_client::NodeClient;
 use towa_node_proto::v1::{
-    DeleteImage, DesiredState, EgressMode, ErrorDetail, ErrorKind, ForgetMachineRequest,
-    GetStateRequest, HelloRequest, Image, ImageState, ImportImage, MachineSpec, MachineStatus,
-    NetworkSpec, NodeState, OciSource, Operation, OperationSpec, OperationState, Phase,
-    PutMachineRequest, Resources, StartOperationRequest, WatchRequest, event, import_image,
-    operation_spec,
+    DeleteImage, DesiredState, EgressConfig, EgressMode, EgressStatus, ErrorDetail, ErrorKind,
+    ForgetMachineRequest, GetStateRequest, HelloRequest, Image, ImageState, ImportImage,
+    MachineSpec, MachineStatus, NetworkSpec, NodeState, NodeStatus, OciSource, Operation,
+    OperationSpec, OperationState, Phase, PutEgressRequest, PutMachineRequest, ReadDenialsRequest,
+    Resources, StartOperationRequest, WatchRequest, event, import_image, operation_spec,
 };
 
 use crate::db::{Db, now_ms};
@@ -59,7 +59,14 @@ pub fn spawn(db: Db, cfg: Config) -> tokio::task::JoinHandle<()> {
                         let alive = loops.get(&id).is_some_and(|h| !h.is_finished());
                         if !alive {
                             let (db, cfg, node) = (db.clone(), cfg.clone(), id.clone());
-                            loops.insert(id, tokio::spawn(node_loop(db, cfg, node)));
+                            loops.insert(id.clone(), tokio::spawn(node_loop(db, cfg, node)));
+                        }
+                        // kanata's denials, read apart from the session (a long poll).
+                        let key = format!("{id}/denials");
+                        let alive = loops.get(&key).is_some_and(|h| !h.is_finished());
+                        if !alive {
+                            let (db, cfg) = (db.clone(), cfg.clone());
+                            loops.insert(key, tokio::spawn(denials_loop(db, cfg, id)));
                         }
                     }
                 }
@@ -101,6 +108,9 @@ async fn node_loop(db: Db, cfg: Config, node: String) {
 #[derive(Default)]
 struct View {
     revision: u64,
+    node: Option<NodeStatus>,
+    /// The egress version this session sent last.
+    egress_sent: i64,
     machines: HashMap<String, MachineStatus>,
     images: HashMap<String, Image>,
     operations: HashMap<String, Operation>,
@@ -110,6 +120,8 @@ impl View {
     fn from_state(s: NodeState) -> View {
         View {
             revision: s.revision,
+            node: s.node,
+            egress_sent: 0,
             machines: s.machines.into_iter().map(|m| (m.id.clone(), m)).collect(),
             images: s.images.into_iter().map(|i| (i.id.clone(), i)).collect(),
             operations: s
@@ -138,7 +150,8 @@ impl View {
             Some(event::Object::Operation(o)) => {
                 self.operations.insert(o.id.clone(), o);
             }
-            Some(event::Object::Node(_)) | None => {}
+            Some(event::Object::Node(n)) => self.node = Some(n),
+            None => {}
         }
     }
 }
@@ -226,7 +239,7 @@ async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
     let state = client.get_state(GetStateRequest {}).await?.into_inner();
     let mut view = View::from_state(state);
     report_unknown(db, node, &view).await?;
-    step(db, node, &mut client, &view).await?;
+    step(db, node, &mut client, &mut view).await?;
 
     let mut stream = client
         .watch(WatchRequest {
@@ -257,7 +270,7 @@ async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
         }
         woken.set(db.events.notified());
         woken.as_mut().enable();
-        step(db, node, &mut client, &view).await?;
+        step(db, node, &mut client, &mut view).await?;
     }
 }
 
@@ -326,15 +339,77 @@ fn permanent(kind: ErrorKind) -> bool {
     )
 }
 
-/// One step: everything the database wants of this node, against `view`.
+/// One step: everything the database wants of this node, against `view`. Egress first: a
+/// machine with egress waits on the node until its configuration names it.
 async fn step(
     db: &Db,
     node: &str,
     client: &mut NodeClient<Channel>,
-    view: &View,
+    view: &mut View,
 ) -> anyhow::Result<()> {
+    egress(db, node, client, view).await?;
     machines(db, node, client, view).await?;
     images(db, node, client, view).await
+}
+
+fn egress_status_json(e: &EgressStatus) -> Value {
+    json!({"version": e.version, "applied_version": e.applied_version,
+           "error": (!e.error.is_empty()).then_some(&e.error)})
+}
+
+/// Sends the node its egress configuration when it has an older version than the database,
+/// and keeps what it reports of applying it.
+async fn egress(
+    db: &Db,
+    node: &str,
+    client: &mut NodeClient<Channel>,
+    view: &mut View,
+) -> anyhow::Result<()> {
+    let row = sqlx::query("SELECT hello, egress_status FROM nodes WHERE id = $1")
+        .bind(node)
+        .fetch_one(&db.pool)
+        .await?;
+    let hello: Value = row
+        .get::<Option<String>, _>(0)
+        .and_then(|h| serde_json::from_str(&h).ok())
+        .unwrap_or(Value::Null);
+    let has_egress = hello["capabilities"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|c| c == "egress"));
+    if !has_egress {
+        return Ok(());
+    }
+    let status = view.node.as_ref().and_then(|n| n.egress.clone()).unwrap_or_default();
+    let status_json = egress_status_json(&status).to_string();
+    if row.get::<Option<String>, _>(1).as_deref() != Some(status_json.as_str()) {
+        sqlx::query("UPDATE nodes SET egress_status = $1 WHERE id = $2")
+            .bind(&status_json)
+            .bind(node)
+            .execute(&db.pool)
+            .await?;
+    }
+    // The version before the rows (crate::egress).
+    let mut conn = db.pool.acquire().await?;
+    let latest = crate::egress::version(&mut conn).await?;
+    if (status.version as i64) >= latest || view.egress_sent >= latest {
+        return Ok(());
+    }
+    let world = crate::egress::World::load(&mut conn)
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+    drop(conn);
+    let a = world.assemble(Some(node));
+    client
+        .put_egress(PutEgressRequest {
+            config: Some(EgressConfig {
+                version: latest as u64,
+                shared_json: Value::Object(a.shared).to_string(),
+                machines: a.machines.into_iter().collect(),
+            }),
+        })
+        .await?;
+    view.egress_sent = latest;
+    Ok(())
 }
 
 async fn machines(
@@ -407,6 +482,10 @@ async fn machines(
                 .forget_machine(ForgetMachineRequest { id: id.clone() })
                 .await?;
             let mut tx = db.begin().await?;
+            // Out of the nodes' egress configuration from now on (its Credentials with it).
+            if m.get::<String, _>("network") == "egress" {
+                crate::egress::bump(&mut tx).await?;
+            }
             let n = sqlx::query(
                 "UPDATE machines SET forgotten = 1, name = NULL, phase = 'deleted', updated_ms = $1 WHERE id = $2 AND forgotten = 0",
             )
@@ -465,7 +544,11 @@ async fn machines(
                 disk_bytes: m.get::<i64, _>("disk_bytes") as u64,
             }),
             network: Some(NetworkSpec {
-                mode: EgressMode::None as i32,
+                mode: if m.get::<String, _>("network") == "egress" {
+                    EgressMode::Managed
+                } else {
+                    EgressMode::None
+                } as i32,
             }),
         };
         let put = client
@@ -758,6 +841,196 @@ async fn image_failed(
             &Actor::default(),
         )
         .await?;
+    }
+    tx.commit().await?;
+    db.events.notify_waiters();
+    Ok(())
+}
+
+/// How long a read of denials waits for one: under the channel's 30 s timeout.
+const DENIALS_WAIT_SECS: u32 = 20;
+
+/// Reads kanata's denials from a node into events (docs/design/egress.md, "拒否のイベント"),
+/// apart from the session: a read waits for records.
+async fn denials_loop(db: Db, cfg: Config, node: String) {
+    let mut backoff = Duration::from_millis(500);
+    loop {
+        match denials_session(&db, &cfg, &node).await {
+            Ok(()) => backoff = Duration::from_millis(500),
+            Err(e) => {
+                tracing::debug!(node, error = %e, "reading denials");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(cfg.max_backoff);
+            }
+        }
+    }
+}
+
+fn node_has_egress(hello: Option<String>) -> bool {
+    hello
+        .and_then(|h| serde_json::from_str::<Value>(&h).ok())
+        .is_some_and(|h| {
+            h["capabilities"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|c| c == "egress"))
+        })
+}
+
+async fn denials_session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
+    let row = sqlx::query("SELECT endpoint, hello FROM nodes WHERE id = $1")
+        .bind(node)
+        .fetch_optional(&db.pool)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the node was removed"))?;
+    if !node_has_egress(row.get(1)) {
+        tokio::time::sleep(cfg.resync.max(Duration::from_secs(1))).await;
+        return Ok(());
+    }
+    let channel = Endpoint::from_shared(row.get::<String, _>(0))?
+        .connect_timeout(cfg.connect_timeout)
+        .timeout(Duration::from_secs(30))
+        .connect()
+        .await?;
+    let mut client = NodeClient::new(channel);
+    loop {
+        let cur = sqlx::query("SELECT denials_store, denials_after, hello FROM nodes WHERE id = $1")
+            .bind(node)
+            .fetch_one(&db.pool)
+            .await?;
+        if !node_has_egress(cur.get(2)) {
+            return Ok(());
+        }
+        let (store, after): (String, i64) = (cur.get(0), cur.get(1));
+        let page = client
+            .read_denials(ReadDenialsRequest {
+                store: store.clone(),
+                after: after as u64,
+                limit: 500,
+                wait_secs: DENIALS_WAIT_SECS,
+            })
+            .await?
+            .into_inner();
+        if page.store != store && after != 0 {
+            // kanata's store was made again: its numbers start over.
+            sqlx::query(
+                "UPDATE nodes SET denials_store = $1, denials_after = 0 \
+                 WHERE id = $2 AND denials_store = $3 AND denials_after = $4",
+            )
+            .bind(&page.store)
+            .bind(node)
+            .bind(&store)
+            .bind(after)
+            .execute(&db.pool)
+            .await?;
+            continue;
+        }
+        ingest_denials(db, node, &store, after, &page).await?;
+    }
+}
+
+/// What a denial event carries of kanata's record (ADR 2): a connection's has no method or
+/// path, and may have no host.
+fn denial_data(seq: u64, at_ms: i64, record: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    out.insert("seq".into(), json!(seq));
+    out.insert("at_ms".into(), json!(at_ms));
+    for k in ["event", "host", "port", "tls", "method", "path", "reason", "ruleset", "rule"] {
+        if let Some(v) = record.get(k).filter(|v| !v.is_null()) {
+            out.insert(k.into(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// One page: events for the records, `egress.denials_lost` for gaps (kanata's limits) and
+/// `dropped` records, and the cursor moved, in one transaction.
+async fn ingest_denials(
+    db: &Db,
+    node: &str,
+    store: &str,
+    after: i64,
+    page: &towa_node_proto::v1::ReadDenialsResponse,
+) -> anyhow::Result<()> {
+    if page.records.is_empty() {
+        if page.store != store {
+            // First read: the store is known now.
+            sqlx::query(
+                "UPDATE nodes SET denials_store = $1 WHERE id = $2 AND denials_store = $3 AND denials_after = $4",
+            )
+            .bind(&page.store)
+            .bind(node)
+            .bind(store)
+            .bind(after)
+            .execute(&db.pool)
+            .await?;
+        }
+        return Ok(());
+    }
+    let mut tx = db.begin().await?;
+    let mut prev = after as u64;
+    let mut lost = 0u64;
+    let mut events: Vec<(Option<String>, &str, String, Value)> = vec![];
+    for r in &page.records {
+        if r.seq <= prev {
+            continue;
+        }
+        lost += r.seq - prev - 1;
+        prev = r.seq;
+        let record: Value = serde_json::from_str(&r.record_json).unwrap_or(Value::Null);
+        if record["event"] == "dropped" {
+            lost += record["count"].as_u64().unwrap_or(0);
+            continue;
+        }
+        let data = denial_data(r.seq, r.at_unix_ms, &record);
+        let project: Option<String> = if r.client.is_empty() {
+            None
+        } else {
+            sqlx::query("SELECT project FROM machines WHERE id = $1 AND node = $2")
+                .bind(&r.client)
+                .bind(node)
+                .fetch_optional(&mut *tx)
+                .await?
+                .map(|p| p.get(0))
+        };
+        match project {
+            Some(p) => events.push((Some(p), "machine.egress_denied", r.client.clone(), data)),
+            // Not a machine's: the node's (traffic from no client, or a client towa forgot).
+            None => {
+                let mut data = data;
+                data["client"] = json!((!r.client.is_empty()).then_some(&r.client));
+                events.push((None, "node.egress_denied", node.to_owned(), data));
+            }
+        }
+    }
+    let n = sqlx::query(
+        "UPDATE nodes SET denials_store = $1, denials_after = $2 \
+         WHERE id = $3 AND denials_store = $4 AND denials_after = $5",
+    )
+    .bind(&page.store)
+    .bind(prev as i64)
+    .bind(node)
+    .bind(store)
+    .bind(after)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        // Another towa-api read them.
+        return Ok(());
+    }
+    if lost > 0 {
+        emit(
+            &mut tx,
+            None,
+            "egress.denials_lost",
+            node,
+            json!({"count": lost, "store": page.store}),
+            &Actor::default(),
+        )
+        .await?;
+    }
+    for (project, kind, subject, data) in events {
+        emit(&mut tx, project.as_deref(), kind, &subject, data, &Actor::default()).await?;
     }
     tx.commit().await?;
     db.events.notify_waiters();
