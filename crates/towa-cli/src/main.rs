@@ -121,8 +121,8 @@ enum PrincipalCmd {
 enum TokenCmd {
     /// A token narrowed from this one.
     Create {
-        #[arg(long = "scope", required = true)]
-        scopes: Vec<String>,
+        #[arg(long = "scope", required = true, value_enum)]
+        scopes: Vec<Scope>,
         #[arg(long = "project")]
         projects: Vec<String>,
         #[arg(long)]
@@ -148,11 +148,12 @@ enum ProjectCmd {
     Show {
         project: String,
     },
-    /// Gives a principal a role (viewer, member, admin).
+    /// Gives a principal a role.
     Member {
         project: String,
         principal: String,
-        role: String,
+        #[arg(value_enum)]
+        role: Role,
     },
     Members {
         project: String,
@@ -365,6 +366,41 @@ fn slot_credential(s: &str) -> Result<(String, String), String> {
     s.split_once('=')
         .map(|(a, b)| (a.to_owned(), b.to_owned()))
         .ok_or_else(|| "<ruleset>.<slot>=<credential ID>".into())
+}
+
+/// The API's scopes (towa-api's auth::Scope), spelled as there.
+#[derive(Clone, Copy, ValueEnum)]
+enum Scope {
+    #[value(name = "machines:read")]
+    MachinesRead,
+    #[value(name = "machines:write")]
+    MachinesWrite,
+    #[value(name = "machines:exec")]
+    MachinesExec,
+    #[value(name = "images:write")]
+    ImagesWrite,
+    #[value(name = "projects:admin")]
+    ProjectsAdmin,
+    #[value(name = "tokens:write")]
+    TokensWrite,
+    #[value(name = "credentials:write")]
+    CredentialsWrite,
+    #[value(name = "egress:grant")]
+    EgressGrant,
+    Operator,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Role {
+    Viewer,
+    Member,
+    Admin,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Desired {
+    Running,
+    Stopped,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -630,7 +666,7 @@ fn main() {
         Cmd::Token(TokenCmd::Create { scopes, projects, expires_in_secs, holder, description }) => c.post_unkeyed(
             "/v1/tokens",
             json!({
-                "scopes": scopes,
+                "scopes": scopes.into_iter().map(spelled).collect::<Vec<_>>(),
                 "projects": if projects.is_empty() { Value::Null } else { json!(projects) },
                 "expires_in_secs": expires_in_secs,
                 "holder": holder,
@@ -643,7 +679,7 @@ fn main() {
         Cmd::Project(ProjectCmd::List) => c.get("/v1/projects"),
         Cmd::Project(ProjectCmd::Show { project }) => c.get(&format!("/v1/projects/{project}")),
         Cmd::Project(ProjectCmd::Member { project, principal, role }) => {
-            c.put(&format!("/v1/projects/{project}/members/{principal}"), Some(json!({"role": role})))
+            c.put(&format!("/v1/projects/{project}/members/{principal}"), Some(json!({"role": spelled(role)})))
         }
         Cmd::Project(ProjectCmd::Members { project }) => c.get(&format!("/v1/projects/{project}/members")),
         Cmd::Project(ProjectCmd::DefaultProfile { project, profile }) => c.patch(
@@ -672,13 +708,13 @@ fn main() {
         Cmd::Template(TemplateCmd::Rm { id }) => c.delete(&format!("/v1/templates/{id}"), false),
         Cmd::Machine(MachineCmd::Create { project, template, name, stopped, egress }) => c.post(
             &format!("/v1/projects/{project}/machines"),
-            json!({"template": template, "name": name, "desired_state": if stopped { "stopped" } else { "running" },
+            json!({"template": template, "name": name, "desired_state": spelled(if stopped { Desired::Stopped } else { Desired::Running }),
                    "egress": egress.json()}),
         ),
         Cmd::Machine(MachineCmd::List { project }) => c.get(&format!("/v1/projects/{project}/machines")),
         Cmd::Machine(MachineCmd::Show { id }) => c.get(&format!("/v1/machines/{id}")),
-        Cmd::Machine(MachineCmd::Start { id }) => c.patch(&format!("/v1/machines/{id}"), json!({"desired_state": "running"})),
-        Cmd::Machine(MachineCmd::Stop { id }) => c.patch(&format!("/v1/machines/{id}"), json!({"desired_state": "stopped"})),
+        Cmd::Machine(MachineCmd::Start { id }) => c.patch(&format!("/v1/machines/{id}"), json!({"desired_state": spelled(Desired::Running)})),
+        Cmd::Machine(MachineCmd::Stop { id }) => c.patch(&format!("/v1/machines/{id}"), json!({"desired_state": spelled(Desired::Stopped)})),
         Cmd::Machine(MachineCmd::Rm { id }) => c.delete(&format!("/v1/machines/{id}"), false),
         Cmd::Machine(MachineCmd::Egress { id }) => c.get(&format!("/v1/machines/{id}/egress")),
         Cmd::Machine(MachineCmd::SetEgress { id, egress }) => {

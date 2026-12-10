@@ -9,6 +9,49 @@
 pub mod data_token;
 pub mod reference;
 
+/// The conditions towa-node reports of a machine (`MachineStatus.conditions`): their types and
+/// reasons. A reader should take names it does not know as they are.
+pub mod condition {
+    /// A condition's type.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Type {
+        /// Whether the node is still bringing the machine to its declaration.
+        Reconciling,
+    }
+
+    impl Type {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Type::Reconciling => "Reconciling",
+            }
+        }
+    }
+
+    /// Why a condition is as it is.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Reason {
+        Reconciled,
+        Failed,
+        Retrying,
+        /// A machine with egress waits for an egress configuration that names it.
+        EgressPending,
+        /// The machine's image is not ready on the node yet.
+        ImagePending,
+    }
+
+    impl Reason {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Reason::Reconciled => "Reconciled",
+                Reason::Failed => "Failed",
+                Reason::Retrying => "Retrying",
+                Reason::EgressPending => "EgressPending",
+                Reason::ImagePending => "ImagePending",
+            }
+        }
+    }
+}
+
 /// Capabilities a node and its runtime classes report in `Hello` (an open set: a peer may
 /// report names this version does not know).
 pub mod capability {

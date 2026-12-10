@@ -7,12 +7,12 @@ use std::time::{Duration, SystemTime};
 
 use prost_types::Timestamp;
 use tokio::sync::{Notify, watch};
-use towa_node_proto::capability;
 use towa_node_proto::v1::{
     Capacity, Condition, DesiredState, EgressMode, ErrorDetail, ErrorKind, Event, HelloResponse,
     Image, ImageState, MachineSpec, MachineStatus, NodeState, NodeStatus, Operation, OperationSpec,
     OperationState, Phase, Progress, StorageInfo, event, operation, operation_spec,
 };
+use towa_node_proto::{capability, condition};
 
 use crate::events::{EventLog, Subscription};
 use crate::runtime::{Failure, ImageBackend, Observed, Runtime};
@@ -20,7 +20,7 @@ use crate::store::{MachineRecord, Store, StoreError};
 
 pub const MIB: u64 = 1024 * 1024;
 
-pub const COND_RECONCILING: &str = "Reconciling";
+pub const COND_RECONCILING: condition::Type = condition::Type::Reconciling;
 
 /// The runtime class capability for `EgressMode::Managed` (stage 1e).
 pub use towa_node_proto::capability::CLASS_EGRESS_MANAGED as CAP_EGRESS_MANAGED;
@@ -746,7 +746,13 @@ impl Node {
                         if s.generation == generation {
                             s.error = None;
                         }
-                        set_condition(s, COND_RECONCILING, false, "Reconciled", "");
+                        set_condition(
+                            s,
+                            COND_RECONCILING,
+                            false,
+                            condition::Reason::Reconciled,
+                            "",
+                        );
                     });
                     self.inner.config.resync
                 }
@@ -761,14 +767,26 @@ impl Node {
                     self.update_status(id, |s| {
                         s.observed_generation = s.observed_generation.max(generation);
                         s.error = Some(f.detail.clone());
-                        set_condition(s, COND_RECONCILING, false, "Failed", &f.detail.message);
+                        set_condition(
+                            s,
+                            COND_RECONCILING,
+                            false,
+                            condition::Reason::Failed,
+                            &f.detail.message,
+                        );
                     });
                     self.inner.config.resync
                 }
                 Err(f) => {
                     self.update_status(id, |s| {
                         s.error = Some(f.detail.clone());
-                        set_condition(s, COND_RECONCILING, true, "Retrying", &f.detail.message);
+                        set_condition(
+                            s,
+                            COND_RECONCILING,
+                            true,
+                            condition::Reason::Retrying,
+                            &f.detail.message,
+                        );
                     });
                     let w = backoff;
                     backoff = (backoff * 2).min(self.inner.config.max_backoff);
@@ -836,7 +854,7 @@ impl Node {
                             Ok(Some(n)) => Some(n),
                             Ok(None) => {
                                 self.state().reserved.remove(id);
-                                return Ok(Step::Waiting("EgressPending"));
+                                return Ok(Step::Waiting(condition::Reason::EgressPending));
                             }
                             Err(f) => {
                                 self.state().reserved.remove(id);
@@ -1136,7 +1154,7 @@ impl Node {
                 ));
             }
             None if st.importing.contains(&spec.image_id) => {
-                return Ok(Some(Step::Waiting("ImagePending")));
+                return Ok(Some(Step::Waiting(condition::Reason::ImagePending)));
             }
             None => {
                 return Err(Failure::permanent(
@@ -1452,7 +1470,7 @@ enum ImageChange {
 
 enum Step {
     Done,
-    Waiting(&'static str),
+    Waiting(condition::Reason),
 }
 
 enum Action {
@@ -1515,7 +1533,14 @@ fn node_status(st: &State, config: &Config) -> NodeStatus {
     }
 }
 
-fn set_condition(s: &mut MachineStatus, kind: &str, status: bool, reason: &str, message: &str) {
+fn set_condition(
+    s: &mut MachineStatus,
+    kind: condition::Type,
+    status: bool,
+    reason: condition::Reason,
+    message: &str,
+) {
+    let (kind, reason) = (kind.as_str(), reason.as_str());
     match s.conditions.iter_mut().find(|c| c.r#type == kind) {
         Some(c) => {
             if c.status != status {
