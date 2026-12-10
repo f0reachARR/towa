@@ -152,6 +152,10 @@ towa-node は kanata の `GET /v1/denials` をそのまま中継し、カーソ�
 - ADR 5 の「egress の Principal の個人の Credential を持つマシンは、egress の Principal だけが操作できる」。今は Project の権限に従う。
 - Principal の無効化と Project からの脱退で割り当てが外れたときのイベント。割り当ては組み立てで外れるが、`machine.egress_changed` は出ない。
 - `GET /machines/{id}/egress` の kanata の `effective` と `reach`。今は、マシンの欄と、ノードに送る割り当て（`effective`）を返す。
+- 結びつけのときの `reach_growth` の確認（ADR 5 では Credential の持ち主が確認する）。今は、持ち主が自分で結びつけることを同意とみなし、確認を求めない。
+- 持ち主が Project を抜けた個人の Credential は、マシンの欄に残る。配られないが、持ち主が戻ると確認なしに再び配られる。
+- 段階 1e より前に作ったトークンは、`credentials:write` と `egress:grant` を持たない。必要なら作り直す。
+- イベントの保存期間。拒否のイベントは、主体ごとに一度に読んだ分のうち 20 件までを書き、残りは `egress.denials_suppressed` の件数にまとめるが、イベントの行は消さない。
 
 ## 決めたこと
 
