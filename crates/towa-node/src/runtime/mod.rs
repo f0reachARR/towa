@@ -26,6 +26,8 @@ pub enum Observed {
     /// The disk and the rest exist, nothing runs.
     Stopped,
     Running,
+    /// Nothing runs, and an image of the machine as it ran is kept to restore it (stage 1f).
+    Suspended,
 }
 
 /// A failure, with whether retrying can help.
@@ -114,6 +116,65 @@ pub trait Runtime: Send + Sync + 'static {
                     format!("hello: {}", s.message()),
                 )
             })
+    }
+
+    /// Suspends a running machine: an image of it (memory and devices) is kept on the node, and
+    /// nothing runs. A failure leaves it running. Only for a class with the `suspend` capability.
+    async fn suspend(&self, id: &str) -> Result<()> {
+        let _ = id;
+        Err(Failure::permanent(
+            ErrorKind::Unsupported,
+            "this runtime class cannot suspend",
+        ))
+    }
+
+    /// The fingerprint of the runtime that made a suspended machine's image; it restores only
+    /// where `class().fingerprint` is the same. None if the machine is not suspended.
+    async fn image_fingerprint(&self, id: &str) -> Result<Option<String>> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Restores a suspended machine as it was, with `net` (the same address it had). Returns
+    /// once the guest answers; the guest is told of it (NotifyRestored) by the caller.
+    async fn restore(&self, spec: &MachineSpec, net: Option<&Net>) -> Result<()> {
+        let _ = (spec, net);
+        Err(Failure::permanent(
+            ErrorKind::Unsupported,
+            "this runtime class cannot restore",
+        ))
+    }
+
+    /// Drops a suspended machine's image: the machine is then stopped. Idempotent.
+    async fn discard(&self, id: &str) -> Result<()> {
+        let _ = id;
+        Ok(())
+    }
+
+    /// Tells the guest it was restored: it sets its clock to the host's.
+    async fn notify_restored(&self, id: &str) -> Result<()> {
+        let ch = self.guest(id).await?;
+        let mut client = towa_guest_proto::v1::guest_client::GuestClient::new(ch);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
+        let req = towa_guest_proto::v1::NotifyRestoredRequest {
+            reason: towa_guest_proto::v1::RestoreReason::Resume as i32,
+            wall_clock_unix_nanos: now,
+        };
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.notify_restored(req),
+        )
+        .await
+        .map_err(|_| Failure::retry(ErrorKind::GuestUnreachable, "notify_restored timed out"))?;
+        reply.map(|_| ()).map_err(|s| {
+            Failure::retry(
+                ErrorKind::GuestUnreachable,
+                format!("notify_restored: {}", s.message()),
+            )
+        })
     }
 
     /// Stops a running machine. Exec streams to it must end with the

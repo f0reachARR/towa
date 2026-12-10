@@ -21,8 +21,9 @@ pub struct GuestService {
     execs: Execs,
     /// PID 1 duties are ours: Shutdown powers the machine off.
     init: Option<crate::init::Machine>,
-    /// Set by Shutdown: open exec streams end before processes are stopped.
-    closing: watch::Sender<bool>,
+    /// Bumped to end the open exec streams (the processes go on): by Shutdown, before the
+    /// processes are stopped, and before a checkpoint, which cannot keep connections to the host.
+    cut: watch::Sender<u64>,
 }
 
 impl GuestService {
@@ -30,8 +31,13 @@ impl GuestService {
         GuestService {
             execs,
             init: None,
-            closing: watch::Sender::new(false),
+            cut: watch::Sender::new(0),
         }
+    }
+
+    /// Ends the open exec streams; their processes and output stay, to be attached again.
+    pub fn cutter(&self) -> watch::Sender<u64> {
+        self.cut.clone()
     }
 
     /// For the agent that runs as the machine's init.
@@ -42,6 +48,12 @@ impl GuestService {
 
     pub fn into_server(self) -> GuestServer<Self> {
         GuestServer::new(self)
+    }
+
+    /// A server sharing this service, for an agent that serves more than once (around a
+    /// checkpoint).
+    pub fn shared_server(self: &std::sync::Arc<Self>) -> GuestServer<Self> {
+        GuestServer::from_arc(self.clone())
     }
 }
 
@@ -88,7 +100,7 @@ fn tty_size(t: &Tty) -> exec::TtySize {
 /// What this agent can do, for towa-node to check before asking.
 pub const CAPABILITIES: &[&str] = {
     use towa_guest_proto::capability::*;
-    &[EXEC, EXEC_TTY, FILES, CONFIGURE, EGRESS]
+    &[EXEC, EXEC_TTY, FILES, CONFIGURE, EGRESS, RESTORE]
 };
 
 #[tonic::async_trait]
@@ -164,13 +176,18 @@ impl guest_server::Guest for GuestService {
         Ok(Response::new(reply))
     }
 
+    /// After a restore: the clock is set to towa-node's (a VM's clock stood still while it was
+    /// suspended). A clock that cannot be set but is already right (gVisor's is the host's) is
+    /// fine.
     async fn notify_restored(
         &self,
-        _req: Request<NotifyRestoredRequest>,
+        req: Request<NotifyRestoredRequest>,
     ) -> Result<Response<NotifyRestoredResponse>, Status> {
-        Err(Status::unimplemented(
-            "notify_restored is not implemented yet",
-        ))
+        let want = req.into_inner().wall_clock_unix_nanos;
+        if want > 0 {
+            crate::init::set_clock(want).map_err(Status::failed_precondition)?;
+        }
+        Ok(Response::new(NotifyRestoredResponse {}))
     }
 
     type ExecStream = ExecStream;
@@ -263,7 +280,7 @@ impl guest_server::Guest for GuestService {
                 }
             }
         });
-        let mut closing = self.closing.subscribe();
+        let mut cut = self.cut.subscribe();
         tokio::spawn(async move {
             let _done = done_tx;
             let mut reader = reader;
@@ -273,10 +290,10 @@ impl guest_server::Guest for GuestService {
                 let ev = tokio::select! {
                     ev = reader.next() => ev,
                     _ = tx.closed() => return,
-                    _ = async { closing.wait_for(|c| *c).await.map(|_| ()) } => {
+                    _ = cut.changed() => {
                         // Not a guest error: towa-node reports it as the
                         // guest going away.
-                        tx.send(Err(Status::unavailable("the machine is shutting down"))).await.ok();
+                        tx.send(Err(Status::unavailable("the machine is shutting down or being suspended"))).await.ok();
                         return;
                     }
                 };
@@ -362,7 +379,7 @@ impl guest_server::Guest for GuestService {
                 "this agent is not the machine's init",
             ));
         };
-        self.closing.send_replace(true);
+        self.cut.send_modify(|n| *n += 1);
         // Answer first; the connection goes with the machine.
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;

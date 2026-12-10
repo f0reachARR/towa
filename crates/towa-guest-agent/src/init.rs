@@ -258,3 +258,35 @@ fn only_us_left() -> bool {
             && std::fs::read(e.path().join("cmdline")).is_ok_and(|c| !c.is_empty())
     })
 }
+
+/// How far the clock may be off and be left alone.
+const CLOCK_SLACK_NANOS: i128 = 50_000_000;
+
+/// Sets the wall clock to `unix_nanos`, unless it is already within 50 ms. A clock the agent may
+/// not set (gVisor keeps the host's) is an error only if it is more than 2 s off.
+pub fn set_clock(unix_nanos: i64) -> Result<(), String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0);
+    let off = unix_nanos as i128 - now;
+    if off.abs() <= CLOCK_SLACK_NANOS {
+        return Ok(());
+    }
+    let ts = libc::timespec {
+        tv_sec: (unix_nanos / 1_000_000_000) as libc::time_t,
+        tv_nsec: (unix_nanos % 1_000_000_000) as libc::c_long,
+    };
+    // SAFETY: a valid timespec on the stack; clock_settime keeps no pointer.
+    if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    if off.abs() <= 2_000_000_000 {
+        return Ok(());
+    }
+    Err(format!(
+        "setting the clock ({} ms off): {e}",
+        off / 1_000_000
+    ))
+}

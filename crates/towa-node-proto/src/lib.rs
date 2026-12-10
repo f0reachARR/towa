@@ -88,7 +88,8 @@ pub mod v1 {
                 | ErrorKind::Unsupported
                 | ErrorKind::MachineNotRunning
                 | ErrorKind::SpawnFailed
-                | ErrorKind::NotDeleted => Code::FailedPrecondition,
+                | ErrorKind::NotDeleted
+                | ErrorKind::RestoreIncompatible => Code::FailedPrecondition,
                 ErrorKind::InvalidSpec | ErrorKind::InvalidArgument => Code::InvalidArgument,
                 ErrorKind::Unauthenticated => Code::Unauthenticated,
                 ErrorKind::NoCapacity => Code::ResourceExhausted,

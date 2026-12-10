@@ -15,6 +15,9 @@ pub mod capability {
     pub const CONFIGURE: &str = "configure";
     /// Configures the guest's network, DNS, kanata's CA and placeholders (stage 1e).
     pub const EGRESS: &str = "egress";
+    /// NotifyRestored sets the clock, and in a gVisor sandbox the agent lets go of its host
+    /// socket around a checkpoint (`--save-restore`) (stage 1f).
+    pub const RESTORE: &str = "restore";
 }
 
 pub mod v1 {

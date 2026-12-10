@@ -6,9 +6,18 @@
 //!   (PID 1). It serves on the Unix socket, which towa-node reaches through a
 //!   bind mount.
 //! - `--vsock PORT` or `--unix PATH`: only the server, for tests and by hand.
+//! - `--save-restore`: run by runsc inside a sandbox just before a checkpoint and just after a
+//!   restore (`runsc checkpoint --save-restore-exec-argv`). gVisor cannot checkpoint a socket
+//!   bound on the host, so it tells the sandbox's agent, over a socket inside the sandbox, to let
+//!   go of its socket before and to serve again after (`GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE`).
 //!
 //! As PID 1 it also reaps orphans, and Shutdown ends the machine.
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::Server;
 use towa_guest_agent::exec::{Config, Execs};
@@ -17,6 +26,13 @@ use towa_guest_agent::say;
 use towa_guest_agent::service::GuestService;
 
 const VSOCK_PORT: u32 = 52;
+/// Where a sandbox's agent takes `save` and `restore`: inside the sandbox, on its own tmpfs.
+const CONTROL_SOCKET: &str = "/run/towa/control.sock";
+/// A sandbox's agent serves again by itself this long after `save` without `restore`: the
+/// checkpoint failed and the sandbox goes on.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the open connections get to end before a checkpoint.
+const DRAIN: Duration = Duration::from_secs(3);
 
 enum Listen {
     Vsock(u32),
@@ -61,7 +77,41 @@ fn role() -> Role {
     role
 }
 
+/// The `--save-restore` role: tells the sandbox's agent what runsc is about to do, or did.
+fn save_restore() -> ! {
+    let mode = std::env::var("GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE").unwrap_or_default();
+    if mode != "save" && mode != "restore" {
+        say!("towa-guest-agent: --save-restore: unknown mode {mode:?}");
+        std::process::exit(2);
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    let r: std::io::Result<String> = rt.block_on(async {
+        let ask = async {
+            let mut s = tokio::net::UnixStream::connect(CONTROL_SOCKET).await?;
+            s.write_all(format!("{mode}\n").as_bytes()).await?;
+            let mut line = String::new();
+            BufReader::new(s).read_line(&mut line).await?;
+            Ok(line)
+        };
+        tokio::time::timeout(Duration::from_secs(10), ask)
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::other("no answer")))
+    });
+    match r {
+        Ok(l) if l.trim() == "ok" => std::process::exit(0),
+        Ok(l) => say!("towa-guest-agent: --save-restore {mode}: {}", l.trim()),
+        Err(e) => say!("towa-guest-agent: --save-restore {mode}: {e}"),
+    }
+    std::process::exit(1);
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--save-restore") {
+        save_restore();
+    }
     let role = role();
     match role.init {
         Some(Machine::Vm) => {
@@ -94,6 +144,10 @@ async fn serve(role: Role) {
     if let Some(machine) = role.init {
         service = service.as_init(machine);
     }
+    if let (Some(Machine::Sandbox), Listen::Unix(path)) = (role.init, &role.listen) {
+        serve_sandbox(Arc::new(service), path.clone()).await;
+        return;
+    }
     let router = Server::builder().add_service(service.into_server());
     let result = match role.listen {
         Listen::Vsock(port) => {
@@ -114,5 +168,112 @@ async fn serve(role: Role) {
     if let Err(e) = result {
         tracing::error!(error = %e, "the server stopped");
         std::process::exit(1);
+    }
+}
+
+/// What the control socket asks of the server loop, with where to answer.
+enum Control {
+    Save(oneshot::Sender<()>),
+    Restore(oneshot::Sender<()>),
+}
+
+/// A sandbox's server: serves on `path` until told `save`, then lets go of the socket (and of
+/// every connection through it) until told `restore`, or for `SAVE_TIMEOUT`.
+async fn serve_sandbox(service: Arc<GuestService>, path: String) {
+    let (tx, mut rx) = mpsc::channel::<Control>(4);
+    tokio::spawn(control(tx));
+    loop {
+        let _ = std::fs::remove_file(&path);
+        let listener = match tokio::net::UnixListener::bind(&path) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::error!(error = %e, path, "binding the unix socket");
+                std::process::exit(1);
+            }
+        };
+        tracing::info!(path, "listening on a unix socket");
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let router = Server::builder().add_service(service.shared_server());
+        let mut server = tokio::spawn(router.serve_with_incoming_shutdown(
+            UnixListenerStream::new(listener),
+            async {
+                let _ = stop_rx.await;
+            },
+        ));
+        // Serving until `save`.
+        let done = loop {
+            tokio::select! {
+                r = &mut server => {
+                    tracing::error!(result = ?r, "the server stopped");
+                    std::process::exit(1);
+                }
+                c = rx.recv() => match c {
+                    Some(Control::Save(done)) => break done,
+                    Some(Control::Restore(done)) => { let _ = done.send(()); }
+                    None => std::process::exit(1),
+                },
+            }
+        };
+        service.cutter().send_modify(|n| *n += 1);
+        let _ = stop_tx.send(());
+        if tokio::time::timeout(DRAIN, &mut server).await.is_err() {
+            server.abort();
+            let _ = server.await;
+        }
+        let _ = std::fs::remove_file(&path);
+        tracing::info!("let go of the socket for a checkpoint");
+        let _ = done.send(());
+        // Until `restore` (or a checkpoint that failed).
+        let wait = async {
+            loop {
+                match rx.recv().await {
+                    Some(Control::Restore(done)) => return Some(done),
+                    Some(Control::Save(done)) => {
+                        let _ = done.send(());
+                    }
+                    None => std::process::exit(1),
+                }
+            }
+        };
+        if let Ok(Some(done)) = tokio::time::timeout(SAVE_TIMEOUT, wait).await {
+            let _ = done.send(());
+        }
+    }
+}
+
+/// Takes `save` and `restore` on the control socket, inside the sandbox.
+async fn control(tx: mpsc::Sender<Control>) {
+    let _ = std::fs::remove_file(CONTROL_SOCKET);
+    let listener = match tokio::net::UnixListener::bind(CONTROL_SOCKET) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!(error = %e, "no control socket: checkpoints will fail");
+            return;
+        }
+    };
+    loop {
+        let Ok((s, _)) = listener.accept().await else {
+            continue;
+        };
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let (r, mut w) = s.into_split();
+            let mut line = String::new();
+            if BufReader::new(r).read_line(&mut line).await.is_err() {
+                return;
+            }
+            let (done_tx, done_rx) = oneshot::channel();
+            let c = match line.trim() {
+                "save" => Control::Save(done_tx),
+                "restore" => Control::Restore(done_tx),
+                other => {
+                    let _ = w.write_all(format!("unknown {other:?}\n").as_bytes()).await;
+                    return;
+                }
+            };
+            if tx.send(c).await.is_ok() && done_rx.await.is_ok() {
+                let _ = w.write_all(b"ok\n").await;
+            }
+        });
     }
 }

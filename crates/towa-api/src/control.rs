@@ -545,6 +545,8 @@ async fn machines(
                     EgressMode::None
                 } as i32,
             }),
+            // Set from the machine's restore policy in stage 1f's migration.
+            restore_policy: 0,
         };
         let put = client
             .put_machine(PutMachineRequest { spec: Some(spec) })

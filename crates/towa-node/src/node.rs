@@ -10,7 +10,8 @@ use tokio::sync::{Notify, watch};
 use towa_node_proto::v1::{
     Capacity, Condition, DesiredState, EgressMode, ErrorDetail, ErrorKind, Event, HelloResponse,
     Image, ImageState, MachineSpec, MachineStatus, NodeState, NodeStatus, Operation, OperationSpec,
-    OperationState, Phase, Progress, StorageInfo, event, operation, operation_spec,
+    OperationState, Phase, Progress, Restore, RestorePolicy, StorageInfo, event, operation,
+    operation_spec,
 };
 use towa_node_proto::{capability, condition};
 
@@ -40,6 +41,12 @@ pub struct Config {
     /// Machines that go out through kanata (stage 1e); without it, `EgressMode::Managed` is
     /// refused.
     pub egress: Option<EgressSettings>,
+    /// At most this many machines are suspended at once: each writes its memory to the node's
+    /// disk, and suspends that share the disk slow each other down (PoC item 2).
+    pub max_suspends: usize,
+    /// At most this many machines are restored at once (PoC item 7). The node's memory is
+    /// checked as for a start too.
+    pub max_restores: usize,
 }
 
 /// The node's egress: kanata, and what a machine's start needs.
@@ -83,6 +90,8 @@ impl Default for Config {
             event_history: 4096,
             data_endpoint: String::new(),
             egress: None,
+            max_suspends: 2,
+            max_restores: 4,
         }
     }
 }
@@ -108,6 +117,8 @@ struct Inner {
     /// this process. One running without it (towa-node restarted between its start and the
     /// check) is configured and checked again.
     egress_checked: Mutex<HashSet<String>>,
+    suspends: tokio::sync::Semaphore,
+    restores: tokio::sync::Semaphore,
 }
 
 struct State {
@@ -146,6 +157,7 @@ fn phase_of(observed: Observed) -> Phase {
         Observed::Absent => Phase::Absent,
         Observed::Stopped => Phase::Stopped,
         Observed::Running => Phase::Running,
+        Observed::Suspended => Phase::Suspended,
     }
 }
 
@@ -185,6 +197,7 @@ impl Node {
                     phase: phase as i32,
                     conditions: vec![],
                     error: None,
+                    last_restore: None,
                 },
             );
         }
@@ -199,6 +212,7 @@ impl Node {
         // Statuses rebuilt at start are reported under a fresh revision.
         let revision = store.write(|tx| Ok(tx.bump()))?;
         let log = EventLog::new(revision, config.event_history);
+        let config_limits = (config.max_suspends, config.max_restores);
 
         let node = Node {
             inner: Arc::new(Inner {
@@ -217,6 +231,8 @@ impl Node {
                 machines_changed: Notify::new(),
                 shutdown: watch::channel(false).0,
                 egress_checked: Mutex::new(HashSet::new()),
+                suspends: tokio::sync::Semaphore::new(config_limits.0.max(1)),
+                restores: tokio::sync::Semaphore::new(config_limits.1.max(1)),
             }),
         };
         if let Some(e) = &node.inner.config.egress {
@@ -463,8 +479,10 @@ impl Node {
                         .get(&spec.id)
                         .map(|s| s.phase())
                         .unwrap_or(Phase::Absent);
-                    let stopped =
-                        r.spec.desired() == DesiredState::Stopped && phase != Phase::Running;
+                    // Not while suspended either: the image holds the old resources until the
+                    // declaration to stop it has discarded it.
+                    let stopped = r.spec.desired() == DesiredState::Stopped
+                        && matches!(phase, Phase::Stopped | Phase::Absent);
                     for (field, same) in [
                         ("resources", r.spec.resources == spec.resources),
                         ("network", r.spec.network == spec.network),
@@ -816,6 +834,10 @@ impl Node {
                     return self.egress_recheck(&rt, record).await.map(|()| Step::Done);
                 }
                 (DesiredState::Stopped, Observed::Stopped) => return Ok(Step::Done),
+                // Nothing runs to keep: a machine declared suspended that is stopped stays so.
+                (DesiredState::Suspended, Observed::Suspended | Observed::Stopped) => {
+                    return Ok(Step::Done);
+                }
                 // Deleted once kanata let go of it too: a detach that failed after the
                 // runtime's delete is tried again here, so its address is not leaked (and the
                 // machine cannot be forgotten before).
@@ -825,11 +847,19 @@ impl Node {
                     }
                     return Ok(Step::Done);
                 }
-                (DesiredState::Running | DesiredState::Stopped, Observed::Absent) => Action::Create,
+                (
+                    DesiredState::Running | DesiredState::Stopped | DesiredState::Suspended,
+                    Observed::Absent,
+                ) => Action::Create,
                 (DesiredState::Running, Observed::Stopped) => Action::Start,
+                (DesiredState::Running, Observed::Suspended) => Action::Restore,
+                (DesiredState::Suspended, Observed::Running) => Action::Suspend,
+                (DesiredState::Stopped | DesiredState::Deleted, Observed::Suspended) => {
+                    Action::Discard
+                }
                 (DesiredState::Stopped | DesiredState::Deleted, Observed::Running) => Action::Stop,
                 (DesiredState::Deleted, Observed::Stopped) => Action::Delete,
-                (DesiredState::Suspended | DesiredState::Unspecified, _) => {
+                (DesiredState::Unspecified, _) => {
                     return Err(Failure::permanent(
                         ErrorKind::Unsupported,
                         "unsupported desired state",
@@ -870,6 +900,13 @@ impl Node {
                         Err(f) => Err(f),
                     }
                 }
+                Action::Suspend => self.suspend(&rt, id).await,
+                Action::Restore => match self.restore(&rt, record).await {
+                    Ok(Some(waiting)) => return Ok(waiting),
+                    Ok(None) => Ok(()),
+                    Err(f) => Err(f),
+                },
+                Action::Discard => rt.discard(id).await,
                 Action::Stop => rt.stop(id).await,
                 Action::Delete => match rt.delete(id).await {
                     Ok(()) => match &self.inner.config.egress {
@@ -894,6 +931,117 @@ impl Node {
             ErrorKind::Internal,
             "the machine did not settle in the desired state",
         ))
+    }
+
+    /// Suspends a running machine, if its guest can be restored (an agent from before stage 1f
+    /// cannot set its clock, nor let go of a gVisor socket).
+    async fn suspend(&self, rt: &Arc<dyn Runtime>, id: &str) -> Result<(), Failure> {
+        let caps = rt.guest_capabilities(id).await?;
+        if !caps
+            .iter()
+            .any(|c| c == towa_guest_proto::capability::RESTORE)
+        {
+            return Err(Failure::permanent(
+                ErrorKind::Unsupported,
+                "the guest agent cannot be restored (too old): stop and start the machine to update it",
+            ));
+        }
+        let _turn = self
+            .inner
+            .suspends
+            .acquire()
+            .await
+            .map_err(|_| Failure::retry(ErrorKind::Internal, "the node is shutting down"))?;
+        rt.suspend(id).await
+    }
+
+    /// Restores a suspended machine, or by its restore policy boots it from its disk when its
+    /// image cannot be restored here. Some step while it waits (for its egress configuration).
+    async fn restore(
+        &self,
+        rt: &Arc<dyn Runtime>,
+        record: &MachineRecord,
+    ) -> Result<Option<Step>, Failure> {
+        let id = record.id();
+        let spec = &record.spec;
+        let made_by = rt.image_fingerprint(id).await?;
+        let here = rt.class().fingerprint;
+        if made_by.as_deref() != Some(here.as_str()) {
+            let reason = format!(
+                "the image was made by runtime {:?}, this node runs {here:?}",
+                made_by.unwrap_or_default()
+            );
+            if spec.restore_policy() != RestorePolicy::ColdBoot {
+                return Err(Failure::permanent(ErrorKind::RestoreIncompatible, reason));
+            }
+            rt.discard(id).await?;
+            self.update_status(id, |s| {
+                s.last_restore = Some(Restore {
+                    generation: record.generation(),
+                    cold_boot: true,
+                    reason,
+                    at: Some(now()),
+                });
+            });
+            // Observed stopped next: started from its disk.
+            return Ok(None);
+        }
+        let _turn = self
+            .inner
+            .restores
+            .acquire()
+            .await
+            .map_err(|_| Failure::retry(ErrorKind::Internal, "the node is shutting down"))?;
+        self.reserve_start(spec)?;
+        let net = match self.egress_of(spec) {
+            None => None,
+            Some(e) => match self.egress_attach(e, id).await {
+                Ok(Some(n)) => Some(n),
+                Ok(None) => {
+                    self.state().reserved.remove(id);
+                    return Ok(Some(Step::Waiting(condition::Reason::EgressPending)));
+                }
+                Err(f) => {
+                    self.state().reserved.remove(id);
+                    return Err(f);
+                }
+            },
+        };
+        rt.restore(spec, net.as_ref()).await?;
+        // The clock first: it stood still while the machine was suspended.
+        let mut told = rt.notify_restored(id).await;
+        for _ in 0..2 {
+            if told.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            told = rt.notify_restored(id).await;
+        }
+        if let Err(f) = told {
+            tracing::warn!(machine = %id, error = %f.detail.message, "the restored guest's clock may be off");
+        }
+        if let (Some(n), Some(e)) = (&net, self.egress_of(spec)) {
+            // Not running until it holds; but suspended again rather than stopped, so its
+            // processes are not lost to a check that may pass later.
+            if let Err(f) = self.egress_check(rt, e, id, n.addr).await {
+                if let Err(s) = rt.suspend(id).await {
+                    tracing::warn!(machine = %id, error = %s.detail.message, "suspending again after a failed egress check; stopping it");
+                    if let Err(s) = rt.stop(id).await {
+                        tracing::warn!(machine = %id, error = %s.detail.message, "stopping after a failed egress check");
+                    }
+                }
+                return Err(f);
+            }
+        }
+        self.update_status(id, |s| {
+            s.last_restore = Some(Restore {
+                generation: record.generation(),
+                cold_boot: false,
+                reason: String::new(),
+                at: Some(now()),
+            });
+        });
+        Ok(None)
     }
 
     /// The node's egress, if the machine goes out through it.
@@ -965,6 +1113,23 @@ impl Node {
         id: &str,
         addr: crate::egress::Address,
     ) -> Result<(), Failure> {
+        let r = self.egress_check(rt, e, id, addr).await;
+        if r.is_err()
+            && let Err(s) = rt.stop(id).await
+        {
+            tracing::warn!(machine = %id, error = %s.detail.message, "stopping after a failed egress check");
+        }
+        r
+    }
+
+    /// `egress_configure` without the stop.
+    async fn egress_check(
+        &self,
+        rt: &Arc<dyn Runtime>,
+        e: &EgressSettings,
+        id: &str,
+        addr: crate::egress::Address,
+    ) -> Result<(), Failure> {
         use towa_guest_proto::v1 as guest;
         let check = async {
             let caps = rt.guest_capabilities(id).await?;
@@ -1011,22 +1176,13 @@ impl Node {
             }
             Ok(())
         };
-        match check.await {
-            Ok(()) => {
-                self.inner
-                    .egress_checked
-                    .lock()
-                    .unwrap()
-                    .insert(id.to_owned());
-                Ok(())
-            }
-            Err(f) => {
-                if let Err(s) = rt.stop(id).await {
-                    tracing::warn!(machine = %id, error = %s.detail.message, "stopping after a failed egress check");
-                }
-                Err(f)
-            }
-        }
+        check.await?;
+        self.inner
+            .egress_checked
+            .lock()
+            .unwrap()
+            .insert(id.to_owned());
+        Ok(())
     }
 
     // ---- egress ----
@@ -1478,6 +1634,9 @@ enum Action {
     Start,
     Stop,
     Delete,
+    Suspend,
+    Restore,
+    Discard,
 }
 
 fn check_image(st: &State, spec: &MachineSpec) -> Result<(), ErrorDetail> {

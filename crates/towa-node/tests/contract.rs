@@ -95,6 +95,8 @@ async fn put_machine_rejects_what_the_records_decide() {
     s.image_id = "nope".into();
     assert_eq!(h.put(s).await.unwrap_err().kind(), ErrorKind::ImageNotFound);
 
+    // Only on a class that reports suspend.
+    h.runtime.disable_suspend();
     let s = spec("m1", 1, DesiredState::Suspended);
     assert_eq!(h.put(s).await.unwrap_err().kind(), ErrorKind::Unsupported);
 

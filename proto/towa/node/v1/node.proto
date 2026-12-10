@@ -114,6 +114,16 @@ message MachineSpec {
   NetworkSpec network = 7;
 
   reserved 8;                        // Volume（段階 3）
+  // いつでも変えられる。suspended のマシンを戻せないとき（指紋が違うなど）にどうするか。
+  RestorePolicy restore_policy = 9;
+}
+
+enum RestorePolicy {
+  RESTORE_POLICY_UNSPECIFIED = 0;    // REQUIRE と同じ。
+  // 戻せなければ寄せに失敗し（RESTORE_INCOMPATIBLE）、suspend のイメージを残す。
+  RESTORE_POLICY_REQUIRE = 1;
+  // 戻せなければ、イメージを捨ててディスクから起動し直す。MachineStatus.last_restore に残る。
+  RESTORE_POLICY_COLD_BOOT = 2;
 }
 
 enum DesiredState {
@@ -153,6 +163,15 @@ message MachineStatus {
   // 寄せられなかったあいだも phase は実体のまま（例：起動に失敗したら STOPPED のまま error を持つ）。
   ErrorDetail error = 6;
   reserved 7;                        // 使用量は状態の変化の流れに載せない。別の呼び出しにする（段階 1c 以降）。
+  // suspended から running に寄せた最後の結果。towa-node を再起動すると消える。
+  Restore last_restore = 8;
+}
+
+message Restore {
+  uint64 generation = 1;             // この宣言の世代で戻した。
+  bool cold_boot = 2;                // イメージから戻さず、ディスクから起動し直した。
+  string reason = 3;                 // cold_boot のときの理由（人向け）。
+  google.protobuf.Timestamp at = 4;
 }
 
 enum Phase {
@@ -368,4 +387,6 @@ enum ErrorKind {
   ERROR_KIND_NOT_DELETED = 18;       // 消し終えていないマシンを ForgetMachine しようとした。
   ERROR_KIND_INVALID_ARGUMENT = 19;  // Data の要求が不正（最初のメッセージが start でも attach でもないなど）。
   ERROR_KIND_UNAUTHENTICATED = 20;   // Data のトークンがない、または違う。
+  // suspend のイメージを、この runtime class では戻せない（指紋が違う）。restore_policy が REQUIRE のとき。
+  ERROR_KIND_RESTORE_INCOMPATIBLE = 21;
 }

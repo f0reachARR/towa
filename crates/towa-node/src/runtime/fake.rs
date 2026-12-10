@@ -39,6 +39,19 @@ pub struct FakeRuntime {
     configured: Mutex<HashMap<String, towa_guest_proto::v1::ConfigureRequest>>,
     /// Who kanata says a machine is, if not itself (to test the check).
     egress_client: Mutex<HashMap<String, String>>,
+    /// Suspended machines: their guest's exec table, kept as it was, and the fingerprint of
+    /// the runtime that suspended them.
+    suspended: Mutex<HashMap<String, (Execs, String)>>,
+    /// The runtime's fingerprint, if not the default (to play an upgrade).
+    fingerprint: Mutex<Option<String>>,
+    /// Machines whose guest agent predates stage 1f (no `restore` capability).
+    old_guests: Mutex<std::collections::HashSet<String>>,
+    /// Machines told they were restored, in order.
+    notified: Mutex<Vec<String>>,
+    /// Fail the next `suspend` calls with this.
+    fail_suspend: Mutex<Vec<Failure>>,
+    /// The class does not report `suspend`.
+    no_suspend: std::sync::atomic::AtomicBool,
 }
 
 /// The guest side of a running fake machine.
@@ -73,6 +86,43 @@ impl FakeRuntime {
             .lock()
             .unwrap()
             .insert(id.into(), client.into());
+    }
+
+    /// Plays an upgrade of the runtime: images made before do not restore.
+    pub fn set_fingerprint(&self, fingerprint: &str) {
+        *self.fingerprint.lock().unwrap() = Some(fingerprint.into());
+    }
+
+    /// The machine's guest agent is from before stage 1f.
+    pub fn set_old_guest(&self, id: &str) {
+        self.old_guests.lock().unwrap().insert(id.into());
+    }
+
+    /// Machines told they were restored, in order.
+    pub fn notified(&self) -> Vec<String> {
+        self.notified.lock().unwrap().clone()
+    }
+
+    /// The class stops reporting `suspend`.
+    pub fn disable_suspend(&self) {
+        self.no_suspend
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn fail_next_suspend(&self, failure: Failure) {
+        self.fail_suspend.lock().unwrap().push(failure);
+    }
+
+    /// The exec table of a running or suspended machine's guest.
+    pub fn execs_of(&self, id: &str) -> Option<Execs> {
+        if let Some(g) = self.guests.lock().unwrap().get(id) {
+            return Some(g.execs.clone());
+        }
+        self.suspended
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|(e, _)| e.clone())
     }
 
     pub fn new(name: &str) -> Self {
@@ -168,9 +218,118 @@ impl Runtime for FakeRuntime {
     fn class(&self) -> RuntimeClass {
         RuntimeClass {
             name: self.name.clone(),
-            capabilities: vec![crate::node::CAP_EGRESS_MANAGED.into()],
-            fingerprint: format!("fake-{}", self.name),
+            capabilities: [
+                crate::node::CAP_EGRESS_MANAGED,
+                towa_node_proto::capability::CLASS_SUSPEND,
+            ]
+            .into_iter()
+            .filter(|c| {
+                *c != towa_node_proto::capability::CLASS_SUSPEND
+                    || !self.no_suspend.load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .map(str::to_owned)
+            .collect(),
+            fingerprint: self
+                .fingerprint
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| format!("fake-{}", self.name)),
         }
+    }
+
+    async fn guest_capabilities(&self, id: &str) -> Result<Vec<String>> {
+        if !self.guests.lock().unwrap().contains_key(id) {
+            return Err(Failure::retry(ErrorKind::GuestUnreachable, "not running"));
+        }
+        let old = self.old_guests.lock().unwrap().contains(id);
+        Ok(towa_guest_agent::service::CAPABILITIES
+            .iter()
+            .filter(|c| !(old && **c == towa_guest_proto::capability::RESTORE))
+            .map(|c| c.to_string())
+            .collect())
+    }
+
+    async fn suspend(&self, id: &str) -> Result<()> {
+        if let Some(f) = self.fail_suspend.lock().unwrap().pop() {
+            return Err(f);
+        }
+        let mut m = self.machines.lock().unwrap();
+        if m.get(id) != Some(&Observed::Running) {
+            return Err(Failure::retry(
+                ErrorKind::Internal,
+                "suspend while not running",
+            ));
+        }
+        let Some(g) = self.guests.lock().unwrap().remove(id) else {
+            return Err(Failure::retry(ErrorKind::Internal, "no guest"));
+        };
+        // The connections go, as a VM's vsock connections do; the processes stay.
+        for c in g.connections {
+            c.abort();
+        }
+        let fingerprint = self.class().fingerprint;
+        self.suspended
+            .lock()
+            .unwrap()
+            .insert(id.into(), (g.execs, fingerprint));
+        m.insert(id.into(), Observed::Suspended);
+        Ok(())
+    }
+
+    async fn image_fingerprint(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .suspended
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|(_, f)| f.clone()))
+    }
+
+    async fn restore(&self, spec: &MachineSpec, net: Option<&super::Net>) -> Result<()> {
+        if let Some(n) = net {
+            self.nets.lock().unwrap().insert(spec.id.clone(), n.addr);
+        }
+        if let Some(f) = self.fail_start.lock().unwrap().pop() {
+            return Err(f);
+        }
+        let Some((execs, _)) = self.suspended.lock().unwrap().remove(&spec.id) else {
+            return Err(Failure::retry(
+                ErrorKind::Internal,
+                "restore while not suspended",
+            ));
+        };
+        self.guests.lock().unwrap().insert(
+            spec.id.clone(),
+            FakeGuest {
+                execs,
+                connections: vec![],
+            },
+        );
+        self.machines
+            .lock()
+            .unwrap()
+            .insert(spec.id.clone(), Observed::Running);
+        Ok(())
+    }
+
+    async fn discard(&self, id: &str) -> Result<()> {
+        if let Some((execs, _)) = self.suspended.lock().unwrap().remove(id) {
+            execs.kill_all();
+        }
+        let mut m = self.machines.lock().unwrap();
+        if m.get(id) == Some(&Observed::Suspended) {
+            m.insert(id.into(), Observed::Stopped);
+        }
+        Ok(())
+    }
+
+    async fn notify_restored(&self, id: &str) -> Result<()> {
+        if !self.guests.lock().unwrap().contains_key(id) {
+            return Err(Failure::retry(ErrorKind::GuestUnreachable, "not running"));
+        }
+        self.notified.lock().unwrap().push(id.into());
+        Ok(())
     }
 
     async fn observe(&self, id: &str) -> Result<Observed> {
@@ -231,8 +390,11 @@ impl Runtime for FakeRuntime {
 
     async fn delete(&self, id: &str) -> Result<()> {
         let mut m = self.machines.lock().unwrap();
-        if m.get(id) == Some(&Observed::Running) {
-            return Err(Failure::retry(ErrorKind::Internal, "delete while running"));
+        if matches!(m.get(id), Some(Observed::Running | Observed::Suspended)) {
+            return Err(Failure::retry(
+                ErrorKind::Internal,
+                "delete while running or suspended",
+            ));
         }
         m.remove(id);
         Ok(())

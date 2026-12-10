@@ -267,6 +267,7 @@ pub fn spec(id: &str, generation: u64, desired: DesiredState) -> MachineSpec {
         network: Some(NetworkSpec {
             mode: EgressMode::None as i32,
         }),
+        restore_policy: 0,
     }
 }
 
