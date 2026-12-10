@@ -122,10 +122,11 @@ towa-guest-agent は capability `egress` を申告し、新しい RPC で egress
 towa-api の制御ループが、ノードごとに towa-node の新しい RPC で拒否を読む。
 towa-node は kanata の `GET /v1/denials` をそのまま中継し、カーソルは持たない。
 
-- カーソル（kanata の `store` と番号）は、towa-api が nodes の行に持ち、拒否のイベントを書くのと同じトランザクションで進める。重複も取りこぼしも生じない。
+- カーソル（kanata の `store` と番号）は、towa-api が nodes の行に持ち、拒否のイベントを書くのと同じトランザクションで進める。読んだ記録は、イベントか件数のどちらかに必ず入り、二度は入らない。
 - イベントは `machine.egress_denied`（Machine の Project に属する）。データは、kanata の記録のうち、宛先、ポート、method、path、理由、決めた規則である。接続の記録には method と path がなく、host もない場合がある（ADR 2）。
 - kanata の `store` が変わったら、番号を 0 から読み直す。kanata の番号は付けた順に連続しているので、カーソルと最初の記録のあいだや、記録どうしのあいだの飛びは、kanata の上限で消えた件数である。それを `egress.denials_lost` のイベントにする。`dropped` の記録（kanata が書けなかった件数）も同じイベントにする。
 - 名前がマシンの ID でない記録（クライアントでない通信）は、ノードのイベントにする。
+- 一度に読んだ分のうち、同じ主体（マシンかノード）の拒否は 20 件までをイベントにし、残りは件数だけを `egress.denials_suppressed` にまとめる。拒否され続けるゲストが、kanata が拒否するのと同じ速さでイベントの表を大きくしないためである。どの記録が件数にまとめられるかは読む間合いで変わるので、すべての拒否を一件ずつ見たいときは、kanata の記録を見る。
 
 ## API の資源
 
