@@ -151,6 +151,24 @@ Principal とトークンの作成は、冪等キーの対象にしない。
 - Image の削除は、タグが指しているあいだ、タグに従わない Template が参照しているあいだ、消し終えていないマシンが使っているあいだは断る。タグに従う Template は、作ったときの Image を引き止めない。
 - イベント：`image.committing`、`image.tagged`、`image.untagged`。commit の完了は取り込みと同じ `image.ready` か `image.failed` である。
 
+### マシンが作るマシン（段階 2c）
+
+[ADR 6](../adr/0006-machine-authority-and-broker.md) のとおり、マシンは自分のトークンで、方針の範囲のマシンを作れる。
+
+- **方針**：マシンの作成の本文の `spawn` に、`classes`（必須）、`templates`（ID か名前。省くと Project のどれでも）、`max_children`（1 から 64）、`depth`（1 から 4。既定 1 で、子はマシンを作れない）、`max_vcpus`、`max_memory_bytes`、`max_disk_bytes` を書く。方針を書くには、`machines:exec` も要る。方針はマシンの `spawn` に残り、後から変えられない。
+- **トークン**：方針を持つマシンには、towa-api がトークンを作る。権限の元と持ち主はマシンの egress の Principal で、トークンの行の `machine` にマシンを記録する（監査では、イベントのトークンの ID からマシンを引く）。スコープは `machines:read`、`machines:write`、`machines:exec`、Project はマシンの Project だけで、期限も親もない。マシンの削除を求めた時点で取り消す。egress の Principal が運用者でも、マシンのトークンは運用者として振る舞わない（Project の役割の判定だけは運用者として数える）。
+- **届け方**：トークンは towa-broker の値（`credentials.machine` にマシンを記録した Credential）にし、towa-api の設定の `[broker]` の `machine_token_slot`（`towa.token` など）の slot に結びつける。その slot の ruleset がマシンの profile か追加の ruleset になければ、作成を断る。この Credential は、ほかのマシンには結びつけられず、towa-broker もほかのマシンには答えない。方針を持つマシンは `network = egress` でなければならない。
+- **届く範囲**：マシンのトークンで呼べる経路を、Template と Image を読むこと、マシンの一覧と作成、マシンを読む、変える、消す、入る（`connect`）、egress を読むことに限る。ほかの経路は `403` で断る。マシンを引く経路では、自分が作ったマシンとその子孫に限り（自分自身は読むだけ）、ほかのマシンは無いものとして `404` で答える。一覧も、自分の子孫だけを返す。
+- **子の検査**：子の Project と egress の Principal は親と同じになる。Template のランタイムクラスと Template が方針の中にあり、生きている子の数が `max_children` 未満で、大きさが方針の上限以下であることを確かめる。egress は、profile が親と同じ（省くと親のものを入れる）、追加の ruleset が親の持つものの中から、Credential が親に結びついているものの中から（親のトークンは除く）でなければならない。親が `network = none` なら、子も `none` に限る。子に方針を書くときは、親の方針の中に収まり（`depth` は親より小さい）なければならない。
+- **寿命**：子は `parent` に親を記録する。親の削除を求めると、子とその子孫の削除も求める（親を消した呼び出し元の権限で。一つずつ求めるので、commit の途中のような消せない子は残り、ログに出す）。親の停止と suspend は子に影響しない。
+- **試験**：`crates/towa-api/tests/spawn.rs` と、sagit の `scripts/e2e/2c.sh`（`TOWA_E2E=2c`）。e2e では、gVisor の親の中から curl で towa-mcp を呼び（kanata がトークンを入れる）、別の Template から Firecracker の子を作って exec し、親を suspend しているあいだも子の exec が続き、親を消すと子も消えることを確かめる。
+
+#### 段階 2c で作っていないもの
+
+- マシンのトークンでの Lease の作成と、イベントの購読。今は `403` で断る（子孫のイベントだけを読めるようにするには、イベントの絞り込みが要る）。
+- 子のマシンの中から、ノードのデータプレーンに直接つなぐこと。データプレーンの宛先はホストの中の名前なので、ゲストからは届かない。今は、親の中のエージェントは towa-mcp の exec を使う。ポートの転送には、ゲストから届く宛先（kanata を通す名前）が要る。
+- 子の削除が一部だけ失敗したときに、後から消し直すこと。
+
 ## Operation
 
 段階 1c の操作は、Image の取り込みと削除である。段階 1g で commit（`commit_image`）を足した。

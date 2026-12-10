@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+# Stage 2c's completion, on a KVM host as root, through the API only: the real towa-api,
+# towa-node, kanata, towa-broker and towa-mcp, with machines of both classes.
+#
+# - An agent's machine (gVisor) calls towa-mcp through kanata with a placeholder; kanata puts
+#   in the machine's own token, which never enters the guest.
+# - With it, the agent makes a Firecracker machine from another template and runs commands in
+#   it; what its policy or its own egress does not give is refused.
+# - The child's work goes on while the parent is suspended, and is read once it is back.
+# - Deleting the parent deletes the child.
+#
+# Env: BIN (towa-api, towa-node, towa, towa-broker, towa-guest-agent, initramfs.cpio.gz, kanata),
+#      FC_BIN (firecracker, jailer, runsc), KERNEL, REF (an image in a local registry; its
+#      net:test sibling has curl), DB (optional database URL; default SQLite).
+set -euo pipefail
+P=twe$(( $$ % 100000 )); D=/var/tmp/towa-e2e-$P
+PA=$(( 20000 + $$ % 10000 )); PN=$(( PA + 10000 )); PD=$(( PA + 20000 ))
+# kanata's listeners and the upstream, apart for each run.
+KB=$(( 1700 + $$ % 100 )); PU=$(( 50000 + $$ % 10000 ))
+api_pid=; node_pid=; kanata_pid=; up_pid=; broker_pid=; mcp_pid=; PM=$(( PU + 1 ))
+log() { echo "[$(date +%T)] $*"; }
+
+cleanup() {
+  set +e
+  for p in $api_pid $node_pid $kanata_pid $up_pid $broker_pid $mcp_pid; do kill -9 $p 2>/dev/null; done
+  pkill -9 -f -- "[-]-id $P-m"
+  for c in /sys/fs/cgroup/$P/$P-g*/; do echo 1 > $c/cgroup.kill; done 2>/dev/null
+  sleep 1
+  awk '{print $2}' /proc/mounts | grep "^$D/" | sort -r | xargs -r -n1 umount
+  for d in $(dmsetup ls | awk '{print $1}' | grep "^$P-t"); do dmsetup remove --retry $d; done
+  dmsetup remove --retry $P-pool 2>/dev/null
+  for f in $D/meta.img $D/data.img; do for l in $(losetup -j $f | cut -d: -f1); do losetup -d $l; done; done 2>/dev/null
+  for n in $(ip netns list | awk '{print $1}' | grep "^$P-"); do ip netns del $n; done
+  for l in $(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1 | grep "^$P"); do ip link del $l; done 2>/dev/null
+  nft delete table inet $P-egress 2>/dev/null; nft delete table inet kanata 2>/dev/null
+  for c in /sys/fs/cgroup/$P/*/; do rmdir $c; done 2>/dev/null; rmdir /sys/fs/cgroup/$P 2>/dev/null
+  rm -rf $D
+}
+trap cleanup EXIT
+
+mkdir -p $D/log $D/kanata
+truncate -s 64M $D/meta.img; truncate -s 16G $D/data.img
+meta=$(losetup -f --show $D/meta.img); data=$(losetup -f --show --direct-io=on $D/data.img)
+dmsetup create $P-pool --table "0 $((16*1024*1024*2)) thin-pool $meta $data 128 0"
+
+# An upstream on the loopback that answers with the request's head as it arrived.
+cat > $D/echo.py <<'PY'
+import socketserver, sys
+class H(socketserver.StreamRequestHandler):
+    def handle(self):
+        head = b""
+        while b"\r\n\r\n" not in head:
+            b = self.request.recv(4096)
+            if not b:
+                return
+            head += b
+        self.request.sendall(b"HTTP/1.1 200 OK\r\ncontent-length: %d\r\nconnection: close\r\n\r\n" % len(head) + head)
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+socketserver.ThreadingTCPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+setsid python3 $D/echo.py $PU >$D/echo.log 2>&1 < /dev/null & up_pid=$!
+
+# kanata, as the operator runs it: a service of its own, in managed mode.
+cat > $D/kanata/kanata.toml <<TOML
+state_dir = "$D/kanata/state"
+mode = "managed"
+internal_host = "proxy.internal"
+[listen]
+http = ["0.0.0.0:${KB}0"]
+https = ["0.0.0.0:${KB}1"]
+transparent = ["0.0.0.0:${KB}2"]
+interception = "redirect"
+[admin]
+socket = "$D/kanata/admin.sock"
+[dns]
+mode = "fake-ip"
+listen = ["0.0.0.0:${KB}3"]
+[private]
+allow = ["127.0.0.0/8"]
+own = ["10.77.0.0/16"]
+[upstream]
+connect_to = ["echo.test:80=127.0.0.1:$PU", "towa-mcp.test:80=127.0.0.1:$PM"]
+[log]
+file = "$D/kanata/requests.jsonl"
+TOML
+setsid $BIN/kanata run -s $D/kanata/kanata.toml >$D/kanata.log 2>&1 < /dev/null & kanata_pid=$!
+for _ in $(seq 100); do [ -S $D/kanata/admin.sock ] && [ -f $D/kanata/state/ca.pem ] && break; sleep 0.1; done
+[ -S $D/kanata/admin.sock ] || { echo "FAIL: kanata did not start"; cat $D/kanata.log; exit 1; }
+
+DATA_PUB=$($BIN/towa-api keygen $D/data.key)
+cat > $D/towa-node.toml <<TOML
+state_dir = "$D/node"
+listen = "127.0.0.1:$PN"
+data_listen = "127.0.0.1:$PD"
+data_public_keys = ["$DATA_PUB"]
+prefix = "$P"
+[capacity]
+vcpus = 8
+memory_mib = 8192
+disk_gib = 16
+machines = 8
+[thin]
+pool = "$P-pool"
+[firecracker]
+firecracker = "$FC_BIN/firecracker"
+jailer = "$FC_BIN/jailer"
+kernel = "$KERNEL"
+initramfs = "$BIN/initramfs.cpio.gz"
+chroot_base = "$D/jail"
+log_dir = "$D/log"
+uid_base = 41000
+[gvisor]
+runsc = "$FC_BIN/runsc"
+agent = "$BIN/towa-guest-agent"
+base_dir = "$D/gvisor"
+log_dir = "$D/log"
+[egress]
+kanata_socket = "$D/kanata/admin.sock"
+kanata_ca = "$D/kanata/state/ca.pem"
+kanata = "$BIN/kanata"
+kanata_settings = "$D/kanata/kanata.toml"
+kanata_ports = [${KB}0, ${KB}1, ${KB}2, ${KB}3]
+internal_host = "proxy.internal"
+link_prefix = "$P"
+TOML
+cat > $D/towa-api.toml <<TOML
+listen = "127.0.0.1:$PA"
+database_url = "${DB:-sqlite://$D/api.db?mode=rwc}"
+resync_secs = 2
+data_signing_key_file = "$D/data.key"
+[egress]
+dns_mode = "fake-ip"
+interception = true
+[broker]
+source = "towa"
+key_files = ["$D/credential.key"]
+machine_token_slot = "towa.token"
+TOML
+$BIN/towa-api credential-keygen $D/credential.key
+cat > $D/towa-broker.toml <<TOML
+listen = "unix:$D/broker.sock"
+database_url = "${DB:-sqlite://$D/api.db?mode=rwc}"
+ttl_secs = 5
+[broker]
+source = "towa"
+key_files = ["$D/credential.key"]
+TOML
+
+start_node() { setsid $BIN/towa-node $D/towa-node.toml >>$D/node.log 2>&1 < /dev/null & node_pid=$!; }
+start_api() { setsid $BIN/towa-api serve $D/towa-api.toml >>$D/api.log 2>&1 < /dev/null & api_pid=$!; }
+TOK=$($BIN/towa-api bootstrap $D/towa-api.toml admin 2>/dev/null)
+start_node; start_api
+towa() { $BIN/towa --url http://127.0.0.1:$PA --token "$TOK" "$@"; }
+await() { local what=$1 filter=$2 secs=$3; shift 3
+  for _ in $(seq $(( secs * 5 ))); do
+    if towa "$@" 2>/dev/null | jq -e "$filter" >/dev/null 2>&1; then return 0; fi
+    sleep 0.2
+  done
+  echo "FAIL: timed out waiting for $what"; towa "$@" || true
+  echo "--- api"; tail -20 $D/api.log; echo "--- node"; tail -20 $D/node.log
+  echo "--- kanata"; tail -20 $D/kanata.log; exit 1; }
+fail() { echo "FAIL: $*"; echo "--- node"; tail -20 $D/node.log; echo "--- kanata"; tail -20 $D/kanata.log; echo "--- broker"; tail -20 $D/broker.log; echo "--- mcp"; tail -20 $D/mcp.log; exit 1; }
+for _ in $(seq 50); do curl -s http://127.0.0.1:$PA/ >/dev/null && break; sleep 0.2; done
+setsid $BIN/towa-broker $D/towa-broker.toml >$D/broker.log 2>&1 < /dev/null & broker_pid=$!
+for _ in $(seq 50); do [ -S $D/broker.sock ] && break; sleep 0.1; done
+[ -S $D/broker.sock ] || { echo "FAIL: towa-broker did not start"; cat $D/broker.log; exit 1; }
+cat > $D/towa-mcp.toml <<TOML
+listen = "127.0.0.1:$PM"
+api_url = "http://127.0.0.1:$PA"
+allowed_hosts = ["towa-mcp.test", "127.0.0.1"]
+TOML
+setsid $BIN/towa-mcp $D/towa-mcp.toml >$D/mcp.log 2>&1 < /dev/null & mcp_pid=$!
+
+towa node add n1 http://127.0.0.1:$PN >/dev/null
+await "the node's hello with egress" '.hello.capabilities | index("egress") != null' 30 node show n1
+NET=${REF/\/caps:/\/net:}
+towa registry allow "${NET%%/*}"
+towa project create e2e >/dev/null
+towa image import e2e "$NET" --name net >/dev/null
+await "the image" '.images[0].state == "ready"' 600 image list e2e
+
+log "egress for agents: towa-mcp through kanata, with the machine's token"
+echo "{\"type\": \"grpc\", \"endpoint\": \"unix:$D/broker.sock\"}" > $D/towa.json
+cat > $D/towa.toml <<'TOML'
+[slots.token]
+placeholder = "towa_m_{id}"
+hints = { env = ["TOWA_TOKEN"] }
+[[allow]]
+hosts = ["towa-mcp.test"]
+allow_private = true
+[[inject]]
+slot = "token"
+hosts = ["towa-mcp.test"]
+ports = [80]
+plaintext = true
+header = "authorization"
+TOML
+echo '{"rulesets": ["towa"]}' > $D/profile.json
+towa egress put secret-sources towa $D/towa.json >/dev/null
+towa egress put rulesets towa $D/towa.toml >/dev/null
+towa egress put profiles agent $D/profile.json >/dev/null
+towa project default-profile e2e agent >/dev/null
+towa image import e2e "$REF" --name caps >/dev/null
+await "the second image" '[.images[] | select(.state == "ready")] | length == 2' 600 image list e2e
+towa template create e2e light --image net --class gvisor --memory-mib 512 --disk-gib 4 --network egress >/dev/null
+towa template create e2e harness --image caps --class firecracker --memory-mib 512 --disk-gib 4 >/dev/null
+
+log "alice's agent machine, which may make one Firecracker machine from harness"
+created=$(towa principal create alice)
+ATOK=$(echo "$created" | jq -r .token.token); alice_id=$(echo "$created" | jq -r .principal.id)
+towa project member e2e $alice_id member >/dev/null
+alice() { $BIN/towa --url http://127.0.0.1:$PA --token "$ATOK" "$@"; }
+cat > $D/parent.json <<'JSON'
+{"name": "light", "template": "light",
+ "spawn": {"classes": ["firecracker"], "templates": ["harness"], "max_children": 1}}
+JSON
+parent=$(curl -sS -H "authorization: Bearer $ATOK" -H 'content-type: application/json' -H "idempotency-key: p-$$" \
+  --data @$D/parent.json http://127.0.0.1:$PA/v1/projects/e2e/machines | jq -r .id)
+sibling=$(alice machine create e2e --template light --name sibling | jq -r .id)
+running() { await "$1 running" '.observed.phase == "running"' 180 machine show $1; }
+running $parent; running $sibling
+latest() { await "the node at the latest egress version" \
+  '.egress.applied_version == .egress.latest_version and .egress.error == null' 60 node show n1; }
+latest
+
+in_machine() { local m=$1; shift; towa exec $m -- sh -c "$*; true" 2>/dev/null; }
+placeholder=$(in_machine $parent 'printenv TOWA_TOKEN')
+case "$placeholder" in towa_m_*) ;; *) fail "TOWA_TOKEN=$placeholder";; esac
+# A tool call from inside the parent: curl to towa-mcp through kanata, with the placeholder.
+rpc=0
+from_parent() {
+  rpc=$((rpc + 1))
+  jq -cn --arg n "$1" --argjson a "$2" --argjson id $rpc \
+    '{jsonrpc: "2.0", id: $id, method: "tools/call", params: {name: $n, arguments: $a}}' > $D/req.json
+  towa file put $parent /tmp/req.json < $D/req.json >/dev/null
+  in_machine $parent 'curl -sS -m 120 -H "authorization: Bearer $TOWA_TOKEN" -H "content-type: application/json" -H "accept: application/json, text/event-stream" -H "mcp-protocol-version: 2025-06-18" --data @/tmp/req.json http://towa-mcp.test/mcp'
+}
+ok() { local r; r=$(from_parent "$1" "$2")
+  echo "$r" | jq -e '.result != null and .result.isError != true' >/dev/null || fail "from the parent: $1 $2: $r"
+  echo "$r" | jq -r '.result.content[0].text'; }
+refused() { local r; r=$(from_parent "$1" "$2")
+  echo "$r" | jq -e '.result.isError == true' >/dev/null || fail "from the parent, not refused: $1 $2: $r"; }
+
+log "the parent makes a Firecracker machine from another template"
+child=$(ok create_machine '{"project": "e2e", "template": "harness", "name": "heavy"}' | jq -r .id)
+running $child
+[ "$(towa machine show $child | jq -r .parent)" = $parent ] || fail "the child's parent: $(towa machine show $child)"
+[ "$(towa machine show $child | jq -r .runtime_class)" = firecracker ] || fail "the child's class"
+r=$(ok exec "{\"machine\": \"$child\", \"command\": \"echo hello-from-child; cat /proc/1/comm\"}")
+echo "$r" | jq -e '.exit_code == 0 and (.stdout.text | startswith("hello-from-child"))' >/dev/null || fail "exec in the child: $r"
+
+log "what the parent's policy and reach do not give"
+refused create_machine '{"project": "e2e", "template": "light"}'
+refused create_machine '{"project": "e2e", "template": "harness"}'
+refused get_machine "{\"machine\": \"$sibling\"}"
+refused exec "{\"machine\": \"$sibling\", \"command\": \"true\"}"
+refused set_machine_state "{\"machine\": \"$parent\", \"state\": \"stopped\"}"
+
+log "the token is not in the guest"
+in_machine $parent 'cat /proc/*/environ 2>/dev/null | tr "\0" "\n"; cat /tmp/req.json' | grep -q 'towa_tok' \
+  && fail "a token is in the parent"
+grep -q "resolved.*machine=$parent" $D/broker.log || fail "towa-broker did not answer for the parent"
+
+log "the child works while the parent is suspended"
+r=$(ok exec "{\"machine\": \"$child\", \"command\": \"sleep 20; echo finished\", \"wait_secs\": 1}")
+echo "$r" | jq -e '.running == true' >/dev/null || fail "the long exec: $r"
+exec_id=$(echo "$r" | jq -r .exec_id)
+towa machine suspend $parent >/dev/null
+await "parent suspended" '.observed.phase == "suspended"' 120 machine show $parent
+sleep 25
+towa machine show $child | jq -e '.observed.phase == "running"' >/dev/null || fail "the child stopped with its parent"
+towa machine start $parent >/dev/null
+running $parent
+r=$(ok exec_output "{\"machine\": \"$child\", \"exec_id\": \"$exec_id\", \"stdout_offset\": 0, \"stderr_offset\": 0, \"wait_secs\": 10}")
+echo "$r" | jq -e '.running == false and .exit_code == 0 and .stdout.text == "finished\n"' >/dev/null || fail "after the suspend: $r"
+
+log "deleting the parent deletes the child"
+alice machine rm $parent >/dev/null
+await "child forgotten" '.forgotten == true' 180 machine show $child
+await "parent forgotten" '.forgotten == true' 180 machine show $parent
+towa machine show $sibling | jq -e '.desired_state == "running"' >/dev/null || fail "the sibling went too"
+alice machine rm $sibling >/dev/null
+await "sibling forgotten" '.forgotten == true' 120 machine show $sibling
+log "PASS"
