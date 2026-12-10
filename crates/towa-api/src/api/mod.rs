@@ -112,8 +112,8 @@ impl FromRequestParts<AppState> for Caller {
     }
 }
 
-/// What a machine's token may call (ADR 6): reading the project's templates and images, and
-/// making, reading, changing and entering machines. Which machines is checked where each
+/// What a machine's token may call (ADR 6): reading the project's templates and images,
+/// making, reading, changing and entering machines, and reading their events. Which machines is checked where each
 /// machine is looked up (`images::owned`): its own descendants, and itself to read.
 const MACHINE_ROUTES: &[(Method, &str)] = &[
     (Method::GET, "/v1/whoami"),
@@ -130,6 +130,8 @@ const MACHINE_ROUTES: &[(Method, &str)] = &[
     (Method::DELETE, "/v1/machines/{id}"),
     (Method::POST, "/v1/machines/{id}/connect"),
     (Method::GET, "/v1/machines/{id}/egress"),
+    (Method::GET, "/v1/events"),
+    (Method::GET, "/v1/events/stream"),
 ];
 
 /// JSON with a status.

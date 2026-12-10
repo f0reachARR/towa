@@ -446,9 +446,9 @@ pub const MACHINE_SCOPES: &[Scope] = &[
 ];
 
 /// A token for `machine` (ADR 6): its egress principal's authority, held by a principal of
-/// its own (kind `machine`), in its project only. It is made from the token that made the
-/// machine, so it ends with that one (revoked or expired) as well as with the machine (whose
-/// principal is disabled then); and it never has a scope that token lacks.
+/// its own (kind `machine`), in its project only. It lives as long as the machine: no expiry,
+/// no parent (the token that made the machine may end before it); it ends when the machine
+/// is deleted or its Credential revoked. It never has a scope the creating token lacks.
 pub async fn issue_machine_token(
     tx: &mut Tx<'_>,
     creator: &Caller,
@@ -478,10 +478,10 @@ pub async fn issue_machine_token(
         tx,
         authority,
         &holder,
-        Some(&creator.token),
+        None,
         &scopes,
         Some(&projects),
-        creator.expires_ms,
+        None,
         &format!("the token of machine {machine}"),
     )
     .await?;

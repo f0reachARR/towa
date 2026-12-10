@@ -336,8 +336,31 @@ async fn a_machine_makes_machines_within_its_own_reach() {
             ids.contains(&cid.as_str()) && !ids.contains(&sibling.as_str()),
             "{name}"
         );
+        // Events: its own and its children's only.
+        let (st, ev) = call(Method::GET, "/v1/events".to_owned(), None).await;
+        assert_eq!(st, 200, "{name}: {ev}");
+        let subjects: Vec<&str> = ev["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["subject"].as_str().unwrap())
+            .collect();
+        assert!(
+            subjects.contains(&cid.as_str()) && subjects.contains(&pid.as_str()),
+            "{name}: {ev}"
+        );
+        assert!(
+            !subjects.contains(&sibling.as_str()),
+            "{name}: a sibling's events: {subjects:?}"
+        );
+        for s in &subjects {
+            let (st, _) = call(Method::GET, format!("/v1/machines/{s}"), None).await;
+            assert_eq!(
+                st, 200,
+                "{name}: the events of {s}, which it does not reach"
+            );
+        }
         for (m, path, body) in [
-            (Method::GET, "/v1/events".to_owned(), None),
             (
                 Method::POST,
                 "/v1/tokens".to_owned(),
@@ -501,6 +524,26 @@ async fn a_machine_makes_machines_within_its_own_reach() {
             )
             .await;
         assert_eq!(st, 200, "{name}: a grandchild is the top's too");
+        let (st, ev) = api
+            .call(&top_token, Method::GET, "/v1/events", None, None)
+            .await;
+        assert_eq!(st, 200, "{name}");
+        let subjects: Vec<&str> = ev["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["subject"].as_str().unwrap())
+            .collect();
+        assert!(
+            subjects.contains(&leaf_id.as_str()),
+            "{name}: the top reads its grandchild's events: {subjects:?}"
+        );
+        assert!(
+            subjects
+                .iter()
+                .all(|s| [top_id.as_str(), mid_id.as_str(), leaf_id.as_str()].contains(s)),
+            "{name}: {subjects:?}"
+        );
         let (st, _) = api
             .call(
                 &api.token,
@@ -531,7 +574,7 @@ async fn a_machine_makes_machines_within_its_own_reach() {
             assert_eq!(st, 401, "{name}: a token outlived its machine");
         }
 
-        // A machine's token ends with the token that made the machine.
+        // A machine's token lives as long as the machine, not as the token that made it.
         let (_, narrowed) = api.call(&api.token, Method::POST, "/v1/tokens", None,
             Some(json!({"scopes": ["machines:read", "machines:write", "machines:exec", "tokens:write", "operator"], "expires_in_secs": 3600}))).await;
         let narrowed_token = narrowed["token"]
@@ -560,9 +603,13 @@ async fn a_machine_makes_machines_within_its_own_reach() {
         assert!(st == 200 || st == 204, "{name}: {st}");
         let (st, _) = api.call(&m_token, Method::GET, &machines, None, None).await;
         assert_eq!(
-            st, 401,
-            "{name}: the machine's token outlived the token that made it"
+            st, 200,
+            "{name}: the machine's token ended with the token that made it"
         );
+        let (st, w) = api
+            .call(&m_token, Method::GET, "/v1/whoami", None, None)
+            .await;
+        assert!(st == 200 && w["expires_ms"].is_null(), "{name}: {w}");
     }
 }
 

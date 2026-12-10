@@ -18,6 +18,7 @@ use crate::auth::{Caller, Scope, still_valid};
 use crate::db::Db;
 use crate::error::{ApiError, ApiResult};
 use crate::events::{Event, EventKind, from_row};
+use sqlx::Row;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -39,6 +40,9 @@ struct Filter {
     all: bool,
     projects: BTreeSet<String>,
     global: bool,
+    /// A machine's token (ADR 6): only the events of that machine and its descendants,
+    /// those made later included (each is added at its `machine.created`).
+    lineage: Option<BTreeSet<String>>,
 }
 
 async fn filter(db: &Db, caller: &Caller, only: Option<&str>) -> ApiResult<Filter> {
@@ -52,19 +56,51 @@ async fn filter(db: &Db, caller: &Caller, only: Option<&str>) -> ApiResult<Filte
         global = false;
         all = false;
     }
+    let lineage = match &caller.machine {
+        None => None,
+        Some(m) => {
+            global = false;
+            all = false;
+            let rows = sqlx::query(
+                "WITH RECURSIVE d(id) AS (SELECT id FROM machines WHERE parent = $1 \
+                 UNION SELECT m.id FROM machines m JOIN d ON m.parent = d.id) SELECT id FROM d",
+            )
+            .bind(m)
+            .fetch_all(&db.pool)
+            .await?;
+            let mut set: BTreeSet<String> = rows.iter().map(|r| r.get(0)).collect();
+            set.insert(m.clone());
+            Some(set)
+        }
+    };
     Ok(Filter {
         all,
         projects,
         global,
+        lineage,
     })
 }
 
 impl Filter {
-    fn allows(&self, e: &Event) -> bool {
-        match &e.project {
+    fn allows(&mut self, e: &Event) -> bool {
+        let reachable = match &e.project {
             Some(p) => self.all || self.projects.contains(p),
             None => self.global,
+        };
+        let Some(lineage) = &mut self.lineage else {
+            return reachable;
+        };
+        if !reachable {
+            return false;
         }
+        if e.kind == EventKind::MachineCreated.as_str()
+            && e.data["parent"]
+                .as_str()
+                .is_some_and(|p| lineage.contains(p))
+        {
+            lineage.insert(e.subject.clone());
+        }
+        lineage.contains(&e.subject)
     }
 }
 
@@ -74,7 +110,7 @@ impl Filter {
 /// follows are judged with it.
 async fn page(
     db: &Db,
-    f: &Filter,
+    f: &mut Filter,
     after: i64,
     limit: usize,
     member: Option<(&str, i64)>,
@@ -117,9 +153,9 @@ async fn list(
     caller: Caller,
     Query(q): Query<Params>,
 ) -> ApiResult<axum::Json<Value>> {
-    let f = filter(&s.db, &caller, q.project.as_deref()).await?;
+    let mut f = filter(&s.db, &caller, q.project.as_deref()).await?;
     let limit = q.limit.unwrap_or(100).clamp(1, 1000) as usize;
-    let (events, cursor, _) = page(&s.db, &f, q.after.unwrap_or(0), limit, None).await?;
+    let (events, cursor, _) = page(&s.db, &mut f, q.after.unwrap_or(0), limit, None).await?;
     Ok(axum::Json(json!({"events": events, "cursor": cursor})))
 }
 
@@ -160,8 +196,14 @@ async fn stream(
         loop {
             // Registered before reading, so a commit in between is not lost.
             let woken = db.events.notified();
-            let Ok((events, next, member_changed)) =
-                page(&db, &f, cursor, 500, Some((&caller.authority, refreshed))).await
+            let Ok((events, next, member_changed)) = page(
+                &db,
+                &mut f,
+                cursor,
+                500,
+                Some((&caller.authority, refreshed)),
+            )
+            .await
             else {
                 return;
             };
@@ -217,4 +259,56 @@ where
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     tokio::spawn(f(tx));
     futures_util::StreamExt::map(tokio_stream::wrappers::ReceiverStream::new(rx), Ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(kind: EventKind, subject: &str, data: Value) -> Event {
+        Event {
+            seq: 1,
+            time_ms: 0,
+            project: Some("p".into()),
+            kind: kind.as_str().into(),
+            subject: subject.into(),
+            data,
+            authority: None,
+            holder: None,
+            token: None,
+        }
+    }
+
+    /// A stream for a machine's token follows children made after it opened, and their own.
+    #[test]
+    fn a_machines_lineage_grows_as_it_makes_machines() {
+        let mut f = Filter {
+            all: false,
+            projects: ["p".to_owned()].into(),
+            global: false,
+            lineage: Some(["me".to_owned()].into()),
+        };
+        assert!(f.allows(&ev(EventKind::MachineObserved, "me", json!({}))));
+        assert!(!f.allows(&ev(
+            EventKind::MachineCreated,
+            "other",
+            json!({"parent": null})
+        )));
+        assert!(!f.allows(&ev(EventKind::MachineObserved, "other", json!({}))));
+        assert!(f.allows(&ev(
+            EventKind::MachineCreated,
+            "kid",
+            json!({"parent": "me"})
+        )));
+        assert!(f.allows(&ev(
+            EventKind::MachineCreated,
+            "grandkid",
+            json!({"parent": "kid"})
+        )));
+        assert!(f.allows(&ev(EventKind::MachineObserved, "grandkid", json!({}))));
+        assert!(!f.allows(&ev(EventKind::CredentialCreated, "crd_x", json!({}))));
+        let mut elsewhere = ev(EventKind::MachineObserved, "kid", json!({}));
+        elsewhere.project = Some("q".into());
+        assert!(!f.allows(&elsewhere));
+    }
 }
