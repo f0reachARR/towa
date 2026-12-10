@@ -277,6 +277,8 @@ async fn create_credential(
     };
     let tx = &mut p.tx;
     let result: ApiResult<Reply> = async move {
+        // Not in any assembly yet, but queued with the writers that delete what it names.
+        bump(tx).await?;
         let owner: String = sqlx::query("SELECT id FROM principals WHERE id = $1 OR name = $1")
             .bind(&owner_ref)
             .fetch_optional(&mut **tx)
@@ -624,7 +626,23 @@ async fn put_machine_egress(
     let Some(m) = new.machines.get_mut(&id) else {
         return Err(ApiError::precondition("the machine is deleted"));
     };
-    m.fields = fields.clone();
+    let before = std::mem::replace(&mut m.fields, fields.clone());
+    // A personal Credential is bound by its owner only (ADR 5): another member who may change
+    // the machine may not add the egress principal's Credentials for them. Bindings already
+    // there may stay.
+    for (slot, cid) in &fields.credentials {
+        let kept = before.credentials.get(slot) == Some(cid);
+        let personal_of_another = new
+            .credentials
+            .get(cid)
+            .is_some_and(|c| c.project.is_none() && c.owner != caller.authority);
+        if !kept && personal_of_another {
+            return Err(ApiError::invalid(
+                "egress.credentials",
+                format!("{cid}: a personal Credential is bound by its owner only"),
+            ));
+        }
+    }
     check_fields(&new, &new.machines[&id])?;
     validate(&old, &new, &s.egress, false)?;
     sqlx::query("UPDATE machines SET egress = $1, updated_ms = $2 WHERE id = $3")

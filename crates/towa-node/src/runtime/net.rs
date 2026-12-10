@@ -109,9 +109,16 @@ async fn uplink(ns: &str, prefix: &str, addr: Address) -> Result<()> {
     let src = addr.source().to_string();
     let rules = format!(
         // Replaced whole: a netns kept across a stop and start has the table already.
+        // Forwarded: the guest's address out of the uplink, and the replies. A guest that sends
+        // with another source (another machine's, say) is dropped here, before kanata would
+        // take it for that machine (kanata's "trusting source addresses").
         "table ip towa\n\
          delete table ip towa\n\
          table ip towa {{\n\
+         \x20 chain guest {{ type filter hook forward priority filter; policy drop;\n\
+         \x20   iifname \"{UPLINK}\" ct state established,related accept\n\
+         \x20   oifname \"{UPLINK}\" ip saddr {GUEST_NET} accept\n\
+         \x20 }}\n\
          \x20 chain post {{ type nat hook postrouting priority srcnat; policy accept;\n\
          \x20   ip saddr {GUEST_NET} oifname \"{UPLINK}\" snat to {src}\n\
          \x20 }}\n\

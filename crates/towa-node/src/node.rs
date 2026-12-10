@@ -797,8 +797,16 @@ impl Node {
                 (DesiredState::Running, Observed::Running) => {
                     return self.egress_recheck(&rt, record).await.map(|()| Step::Done);
                 }
-                (DesiredState::Stopped, Observed::Stopped)
-                | (DesiredState::Deleted, Observed::Absent) => return Ok(Step::Done),
+                (DesiredState::Stopped, Observed::Stopped) => return Ok(Step::Done),
+                // Deleted once kanata let go of it too: a detach that failed after the
+                // runtime's delete is tried again here, so its address is not leaked (and the
+                // machine cannot be forgotten before).
+                (DesiredState::Deleted, Observed::Absent) => {
+                    if let Some(e) = &self.inner.config.egress {
+                        e.egress.detach(id).await?;
+                    }
+                    return Ok(Step::Done);
+                }
                 (DesiredState::Running | DesiredState::Stopped, Observed::Absent) => Action::Create,
                 (DesiredState::Running, Observed::Stopped) => Action::Start,
                 (DesiredState::Stopped | DesiredState::Deleted, Observed::Running) => Action::Stop,

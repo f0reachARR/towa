@@ -17,6 +17,7 @@ crate::str_enum! {
         CredentialCreated = "credential.created",
         CredentialRevoked = "credential.revoked",
         EgressDenialsLost = "egress.denials_lost",
+        EgressDenialsSuppressed = "egress.denials_suppressed",
         EgressResourceChanged = "egress.resource_changed",
         EgressResourceDeleted = "egress.resource_deleted",
         ImageDeleteFailed = "image.delete_failed",

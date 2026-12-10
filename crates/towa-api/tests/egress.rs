@@ -62,7 +62,7 @@ async fn events_until(api: &TestApi, kind: &str, n: usize) -> Vec<Value> {
 #[tokio::test]
 async fn egress_from_the_api_to_kanata_and_back() {
     for (name, db, _d) in common::dbs().await {
-        let node = TestNode::with_egress().await;
+        let mut node = TestNode::with_egress().await;
         let kanata = node.kanata.clone().unwrap();
         let api = TestApi::start(db).await;
         let s = api.setup(&node).await;
@@ -268,6 +268,73 @@ async fn egress_from_the_api_to_kanata_and_back() {
             )
             .await;
         assert_eq!(st, 400, "{name}: a grant with more than allow rules: {v}");
+
+        // Another member may not bind the egress principal's personal Credentials.
+        let bob = api
+            .call(
+                &api.token,
+                Method::POST,
+                "/v1/principals",
+                None,
+                Some(json!({"name": "bob"})),
+            )
+            .await
+            .1;
+        let bob_token = bob["token"]["token"].as_str().unwrap().to_owned();
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::PUT,
+                &format!(
+                    "/v1/projects/{}/members/{}",
+                    s.project,
+                    bob["principal"]["id"].as_str().unwrap()
+                ),
+                None,
+                Some(json!({"role": "member"})),
+            )
+            .await;
+        assert_eq!(st, 200, "{name}");
+        let other = api
+            .post("/v1/credentials", "cred-2",
+                  json!({"owner": me["authority"], "source": "env", "ref": "KANATA_SECRET_OTHER", "slot": "web.token"}))
+            .await;
+        let (st, v) = api
+            .call(
+                &bob_token,
+                Method::PUT,
+                &format!("{path}/egress"),
+                None,
+                Some(json!({"profile": "web", "credentials": {"web.token": other["id"]}})),
+            )
+            .await;
+        assert_eq!(st, 400, "{name}: bob bound the admin's Credential: {v}");
+        let (st, v) = api
+            .call(
+                &bob_token,
+                Method::PUT,
+                &format!("{path}/egress"),
+                None,
+                Some(json!({"profile": "web", "credentials": {"web.token": cred_id}})),
+            )
+            .await;
+        assert_eq!(st, 200, "{name}: a binding already there may stay: {v}");
+
+        // A flood of refusals: some events, the rest counted.
+        node.down().await;
+        for i in 0..25 {
+            kanata.deny(&id, json!({"event": "request", "decision": "blocked", "reason": "not-allowed",
+                                    "host": format!("flood{i}.test"), "port": 443, "method": "GET", "path": "/"}));
+        }
+        node.up().await;
+        let suppressed = events_until(&api, "egress.denials_suppressed", 1).await;
+        assert_eq!(suppressed[0]["data"]["count"], 5, "{name}: {suppressed:?}");
+        assert_eq!(suppressed[0]["subject"], id.as_str(), "{name}");
+        assert_eq!(
+            events(&api, "machine.egress_denied").await.len(),
+            2 + 20,
+            "{name}"
+        );
 
         // Revoked: the Credential leaves the client at the next version.
         let (st, _) = api

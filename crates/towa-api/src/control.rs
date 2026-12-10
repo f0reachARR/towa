@@ -848,6 +848,11 @@ async fn image_failed(
     Ok(())
 }
 
+/// Denials of one subject (a machine, or the node) written as events from one page; the rest
+/// of the page is counted in one `egress.denials_suppressed`, so a guest that keeps being
+/// refused does not grow the event log as fast as kanata refuses it.
+const DENIAL_EVENTS_PER_PAGE: usize = 20;
+
 /// How long a read of denials waits for one: under the channel's 30 s timeout.
 const DENIALS_WAIT_SECS: u32 = 20;
 
@@ -1038,13 +1043,33 @@ async fn ingest_denials(
         )
         .await?;
     }
+    let mut written: HashMap<String, usize> = HashMap::new();
+    let mut suppressed: std::collections::BTreeMap<(Option<String>, String), u64> =
+        Default::default();
     for (project, kind, subject, data) in events {
+        let n = written.entry(subject.clone()).or_default();
+        if *n >= DENIAL_EVENTS_PER_PAGE {
+            *suppressed.entry((project, subject)).or_default() += 1;
+            continue;
+        }
+        *n += 1;
         emit(
             &mut tx,
             project.as_deref(),
             kind,
             &subject,
             data,
+            &Actor::default(),
+        )
+        .await?;
+    }
+    for ((project, subject), count) in suppressed {
+        emit(
+            &mut tx,
+            project.as_deref(),
+            EventKind::EgressDenialsSuppressed,
+            &subject,
+            json!({"count": count, "store": page.store}),
             &Actor::default(),
         )
         .await?;

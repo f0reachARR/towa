@@ -339,11 +339,9 @@ impl World {
                 rulesets.extend(names.iter().filter_map(|n| n.as_str().map(str::to_owned)));
             }
         }
-        let mut sources = BTreeSet::new();
         let mut secret_map = Map::new();
         for cid in &secrets {
             let c = &self.credentials[cid];
-            sources.insert(c.source.clone());
             secret_map.insert(cid.clone(), json!({"source": c.source, "ref": c.reference}));
         }
         let pick = |k: ResourceKind, names: &BTreeSet<String>| -> Map<String, Value> {
@@ -355,7 +353,13 @@ impl World {
         };
         let mut ruleset_map = pick(ResourceKind::Rulesets, &rulesets);
         ruleset_map.extend(grant_rulesets);
-        let sources = pick(ResourceKind::SecretSources, &sources);
+        // Every secret source: they say where values are, not what they are, and rulesets
+        // refer to them too (a broker rule's source), not only Credentials.
+        let sources: Map<String, Value> = self
+            .of(ResourceKind::SecretSources)
+            .iter()
+            .map(|(n, b)| (n.clone(), b.clone()))
+            .collect();
         let profiles = pick(ResourceKind::Profiles, &profiles);
         out.shared.insert(
             ResourceKind::SecretSources.section().into(),
@@ -407,8 +411,14 @@ impl Assembly {
 /// (docs/design/egress-config.md, "順序が効く場面を作らない").
 const REFUSED_WARNINGS: &[&str] = &["inject-overlap", "rewrite-overlap", "rewrite-shadowed"];
 
-fn compile(w: &World, settings: &Settings) -> ApiResult<kanata_policy::Snapshot> {
-    let text = w.assemble(None).kanata_json().to_string();
+/// Compiles the configuration for every node at once (`None`), or for one node: what its
+/// kanata gets, which a node must take as surely as the whole.
+fn compile(
+    w: &World,
+    node: Option<&str>,
+    settings: &Settings,
+) -> ApiResult<kanata_policy::Snapshot> {
+    let text = w.assemble(node).kanata_json().to_string();
     let config = kanata_policy::Config::from_json(text.as_bytes()).map_err(|e| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -445,9 +455,13 @@ fn compile(w: &World, settings: &Settings) -> ApiResult<kanata_policy::Snapshot>
 /// `reach`, so does a Credential's value reaching more destinations than in `old`, unless
 /// confirmed.
 pub fn validate(old: &World, new: &World, settings: &Settings, reach: bool) -> ApiResult<()> {
-    let snapshot = compile(new, settings)?;
+    let snapshot = compile(new, None, settings)?;
+    let nodes: BTreeSet<&str> = new.machines.values().map(|m| m.node.as_str()).collect();
+    for node in nodes {
+        compile(new, Some(node), settings).map_err(|e| e.with("node", node))?;
+    }
     if reach {
-        let before = compile(old, settings).ok();
+        let before = compile(old, None, settings).ok();
         let growth = kanata_policy::reach::reach_growth(before.as_ref(), &snapshot);
         if !growth.is_empty() {
             return Err(ApiError::new(
