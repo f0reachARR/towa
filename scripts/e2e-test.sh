@@ -2,7 +2,7 @@
 # Builds towa-api, towa-node and the CLI here and runs an end-to-end test on a KVM host
 # (sagit) as root: stages 1c and 1d (scripts/e2e/1c.sh, which sources 1d.sh), or with
 # TOWA_E2E=1e stage 1e (scripts/e2e/1e.sh, with kanata built from TOWA_KANATA_DIR, default
-# ../kanata).
+# ../kanata), or TOWA_E2E=1f stage 1f (scripts/e2e/1f.sh, with kanata too).
 # Usage: scripts/e2e-test.sh [postgres]   (postgres: towa-api on PostgreSQL
 #        in a container on the host instead of SQLite)
 set -euo pipefail
@@ -13,10 +13,10 @@ cargo build -q --release -p towa-node -p towa-api -p towa-cli --manifest-path "$
 ssh "$HOST" mkdir -p towa-test
 rsync -a "$root/target/release/towa-node" "$root/target/release/towa-api" "$root/target/release/towa" \
   "$root/target/initramfs.cpio.gz" "$root/target/x86_64-unknown-linux-musl/release/towa-guest-agent" \
-  "$root/scripts/e2e/1c.sh" "$root/scripts/e2e/1d.sh" "$root/scripts/e2e/1e.sh" \
+  "$root/scripts/e2e/1c.sh" "$root/scripts/e2e/1d.sh" "$root/scripts/e2e/1e.sh" "$root/scripts/e2e/1f.sh" \
   "$root/scripts/fc-test/registry.sh" "$root/scripts/pg.sh" "$HOST:towa-test/"
 stage=${TOWA_E2E:-1c}
-if [ "$stage" = 1e ]; then
+if [ "$stage" = 1e ] || [ "$stage" = 1f ]; then
   kanata_dir=${TOWA_KANATA_DIR:-$root/../kanata}
   cargo build -q --release -p kanata --manifest-path "$kanata_dir/Cargo.toml"
   rsync -a "$kanata_dir/target/release/kanata" "$HOST:towa-test/kanata"
