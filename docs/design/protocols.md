@@ -44,6 +44,8 @@ service Node {
 - `PutMachine` は、同じ `id` と `generation` で何度送っても同じ結果になる。古い `generation` の宣言は、種類つきの誤り（`STALE_GENERATION`）で断る。
 - `runtime_class`、`image_id`、`resources.disk_bytes` は作るときに決まり、変えた宣言は `INVALID_SPEC` で断る。ディスクを作ったあとで広げると、テナントが書いたファイルシステムをホストの道具で触ることになるためである。`resources` の残りと `network` は、受け付け済みの宣言が `STOPPED` で、マシンが動いていないあいだだけ変えられ、変えた値は次の起動で効く。動いているあいだも受け付けると、マシンが古い資源のまま新しい世代を寄せ終えたと報告することになり、towa-api から区別できないためである。
 - 宣言を受け付けたことと、寄せ終えたことは別である。`PutMachine` はすぐに返り、寄せ終えたかは `MachineStatus` の `observed_generation` で分かる。
+- `SUSPENDED` の宣言は、runtime class が capability `suspend` を申告していなければ `UNSUPPORTED` で断る（段階 1f から、Firecracker と gVisor は申告する）。suspend したマシンの phase は `SUSPENDED` で、イメージはノードの上に残る。`RUNNING` に戻すと、イメージを作った runtime の指紋（`RuntimeClass.fingerprint`）が今と同じときだけ戻し、違えば `restore_policy` に従う（`REQUIRE` なら `RESTORE_INCOMPATIBLE` でイメージを残し、`COLD_BOOT` ならイメージを捨てて起動し直す）。結果は `MachineStatus.last_restore` に出す。`STOPPED` か `DELETED` にするとイメージを捨てる。`STOPPED` のマシンを `SUSPENDED` にしても、動いていないので何もしない。suspend のイメージがあるあいだは、`resources` と `network` を変えられない。
+- ゲストのエージェントが capability `restore` を申告していなければ（段階 1f より前の版）、suspend を `UNSUPPORTED` で断り、マシンは動いたままにする。止めて起動し直すと、新しいエージェントになる。
 - `network.mode` が `MANAGED` の宣言は、runtime class が capability `egress.managed` を申告していなければ `UNSUPPORTED` で断る（段階 1e から、Firecracker と gVisor は申告する）。egress の設定は `PutEgress` で別に受け取り、kanata に適用した結果は `NodeStatus.egress`（受け取った版、適用できた版、適用できなかった理由）に出す。適用の結果が変わるたびに、`Watch` に `Node` のイベントが出る。拒否は `ReadDenials` で、kanata のカーソルのまま読む（[egress](egress.md)）。
 - `PutMachine` がその場で断るのは、宣言とノードの記録だけで決まる誤りである：`STALE_GENERATION`、`ALREADY_EXISTS`、`INVALID_SPEC`、`UNSUPPORTED`、`IMAGE_NOT_FOUND`（記録にない Image、`DELETING` の Image）。取り込み中の Image を指す宣言は受け付け、取り込みが終わるまで寄せを待つ。ノードの実体に依る誤り（`NO_CAPACITY`、`GUEST_UNREACHABLE`、`NODE_UNHEALTHY` など）は、受け付けてから `MachineStatus.error` で報告する。
 - 寄せの状態は次の三つで読む。
@@ -142,6 +144,8 @@ exec のメッセージはノードの `Data.Exec` と同じ形にするが、�
 共有すると、上位層に見せる契約とゲストとの契約が一緒にしか変えられなくなるためである。
 
 - 接続はいつ切れてもよいものとして扱う。Firecracker は restore のときに vsock の接続をすべて閉じ、ゲストの待ち受けだけが残る（Firecracker の文書の「Vsock device reset」）。towa-node は restore のたびにつなぎ直し、`Hello` からやり直す。
+- `NotifyRestored`（段階 1f）は、復元の直後に、`Configure` より前に呼ぶ。towa-guest-agent は時計をホストの時刻に合わせる（50 ms 以内ならそのまま）。gVisor のように時計を変えられないゲストでは、2 秒以内のずれなら成功にする。
+- gVisor は、ホストに bind したソケット（towa-guest-agent の待ち受け）を持つサンドボックスを checkpoint できない。そこで towa-node は runsc の `--save-restore-exec-argv` で、checkpoint の直前と restore の直後に、サンドボックスの中で `towa-guest-agent --save-restore` を動かす。これはサンドボックスの中のソケットで PID 1 のエージェントに伝え、エージェントは checkpoint の前にホストへのソケットとその接続をすべて閉じ（exec のプロセスと出力は残る）、restore のあとで開き直す。checkpoint に失敗したときは、towa-node が同じ合図を送り、届かなくてもエージェントは 60 秒で開き直す。
 - exec のプロセスは、接続が切れても動き続ける。towa-guest-agent は exec ごとに ID と出力のバッファを持ち、`attach` で出力の位置を指定して続きを読めるようにする。求めた位置がもうバッファにないときは、残っている最も古い位置から送り、受け手は位置のずれで欠けを知る。PTY セッション（段階 1d）も同じ形にする。
 - towa-guest-agent が報告する版や状態は、セキュリティの判断に使わない（計画のとおり）。capability は、使える機能を決めるためだけに使う。
 - `Hello` の応答には、towa-node が渡したマシンの ID と、ゲストのディスクに記録された前回のマシンの ID の両方を含める。違えば、towa-guest-agent は「このマシンの最初の起動」として machine-id などを作り直す（[ADR 4](../adr/0004-images.md)）。

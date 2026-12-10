@@ -124,7 +124,7 @@ Principal とトークンの作成は、冪等キーの対象にしない。
 
 ## Machine の望む状態
 
-[ADR 3](../adr/0003-state-and-operations.md) のとおり、Machine は `desired_state`（`running`、`stopped`、`deleted`。`suspended` は段階 1f）と `generation` を持つ。
+[ADR 3](../adr/0003-state-and-operations.md) のとおり、Machine は `desired_state`（`running`、`stopped`、`suspended`、`deleted`）と `generation` を持つ。
 
 - 変更は `generation` を一つ上げる。
 - 要求は、呼び出し元が見た `generation` を条件にできる（`If-Match`）。
@@ -132,6 +132,14 @@ Principal とトークンの作成は、冪等キーの対象にしない。
 - 宣言の誤り（`declaration_error`）は、観測した誤りとは別の欄に置く。宣言がノードに届かない一時的な誤り（送り直す）と、ノードが断った永続の誤り（送り直さない）がここに入り、次に宣言が受け付けられたら消す。同じ欄にすると、ノードの報告と宣言の誤りが交互に書き換わり、そのたびにイベントが出てしまう。
 
 `deleted` にしたマシンは、ノードで消え終えたら制御ループが `ForgetMachine` を送り、API の上でも消し終えた印を付ける。
+
+### suspend（段階 1f）
+
+- `suspended` は、ノードの runtime class が capability `suspend` を申告しているときだけ受け付ける（ほかは `409`、`UNSUPPORTED`）。作るときの `desired_state` には使えない。
+- `running` に戻すと、ノードが suspend のイメージから戻す。suspended のマシンへの `connect` は `409` で断る。つなぐことで戻すのではなく、望む状態を変えて戻す（計画の「明示の遷移」）。
+- `restore_policy`（`require` か `cold_boot`。既定は `require`）は、イメージを戻せないとき（runtime の版が変わったなど）の扱いである。ノードの宣言の一部なので、変えると `generation` が上がる。`require` では復元に失敗して（`RESTORE_INCOMPATIBLE`）イメージを残し、`cold_boot` ではイメージを捨ててディスクから起動し直し、`machine.cold_booted` を出す。黙ってコールドブートすると、保つと約束したプロセスを失うためである（計画の「指紋と復元の方針」）。
+- ノードが報告する最後の復元の結果は `last_restore` に置き、変わるたびに `machine.restored` か `machine.cold_booted` を出す。
+- `idle_suspend_secs`（60 秒から 30 日。`null` で切る）を持つマシンは、動いていて、Lease がなく、最後に動き始めたとき、`connect` したとき、Lease を外したとき、最後の Lease が切れたときのうち遅いものから、その時間が経つと suspend される（`machine.auto_suspended`）。既定では切ってある。towa-api だけが持つ値なので、変えても `generation` は上がらない。制御ループは、選んだときと同じ条件を付けた一つの UPDATE で望む状態を変えるので、その間に Lease が作られたり、望む状態が変わったりすれば、そちらが勝つ。
 
 ## Operation
 
