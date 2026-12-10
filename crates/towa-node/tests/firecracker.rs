@@ -2498,6 +2498,13 @@ async fn machines_from_a_commit_are_machines_of_their_own() {
         });
         s
     };
+    // Children have a bigger disk than the source's: the filesystem grows to it.
+    let child_spec =
+        |class: &str, id: &str, image: &str, generation: u64, desired: DesiredState| {
+            let mut s = spec_of(class, id, image, generation, desired);
+            s.resources.as_mut().unwrap().disk_bytes = 6144 * MIB;
+            s
+        };
     let commit = |image: &str, machine: &str, generation: u64| StartOperationRequest {
         id: format!("commit-{image}"),
         spec: Some(OperationSpec {
@@ -2593,10 +2600,8 @@ async fn machines_from_a_commit_are_machines_of_their_own() {
     }
     for (class, child, src) in &children {
         let image = format!("img-{}", classes[*src]);
-        // A bigger disk than the source's: the filesystem grows to it.
-        let mut s = spec_of(class, child, &image, 1, DesiredState::Running);
-        s.resources.as_mut().unwrap().disk_bytes = 6144 * MIB;
-        h.put(s).await;
+        h.put(child_spec(class, child, &image, 1, DesiredState::Running))
+            .await;
         h.wait_machine(child, "running", |m| reconciled(m, 1, Phase::Running))
             .await;
         eprintln!("--- {child} from {image}");
@@ -2686,11 +2691,11 @@ async fn machines_from_a_commit_are_machines_of_their_own() {
             "{child}: the root filesystem is {kb} KiB"
         );
         // Its identity stays across its own stop and start.
-        h.put(spec_of(class, child, &image, 2, DesiredState::Stopped))
+        h.put(child_spec(class, child, &image, 2, DesiredState::Stopped))
             .await;
         h.wait_machine(child, "stopped", |m| reconciled(m, 2, Phase::Stopped))
             .await;
-        h.put(spec_of(class, child, &image, 3, DesiredState::Running))
+        h.put(child_spec(class, child, &image, 3, DesiredState::Running))
             .await;
         h.wait_machine(child, "running again", |m| reconciled(m, 3, Phase::Running))
             .await;
@@ -2723,7 +2728,7 @@ async fn machines_from_a_commit_are_machines_of_their_own() {
     for (class, child, src) in &children {
         generation += 1;
         let image = format!("img-{}", classes[*src]);
-        h.put(spec_of(
+        h.put(child_spec(
             class,
             child,
             &image,
