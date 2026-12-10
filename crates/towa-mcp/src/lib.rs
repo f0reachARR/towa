@@ -235,7 +235,7 @@ pub struct WriteFile {
     pub encoding: Option<Encoding>,
     /// Permission bits, 0644 when omitted (as a number, 420 for 0644).
     pub mode: Option<u32>,
-    /// The file's owner; root when omitted.
+    /// The file's owner; the image's default user (as for exec) when omitted.
     pub user: Option<String>,
 }
 
@@ -545,7 +545,7 @@ impl Towa {
     }
 
     #[tool(
-        description = "Writes a file in a running machine, replacing it whole. It belongs to root (mode 0644) unless user and mode are given; exec runs as the image's default user, so give user to write a file that user will change."
+        description = "Writes a file in a running machine, replacing it whole. It belongs to the image's default user (the one exec runs as) unless user is given, with mode 0644 unless mode is given."
     )]
     async fn write_file(
         &self,

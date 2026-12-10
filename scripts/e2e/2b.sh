@@ -162,6 +162,9 @@ for m in $f $g; do
   tool write_file "{\"machine\": \"$m\", \"path\": \"/tmp/note\", \"content\": \"note-$m\"}" | jq -e '.size > 0' >/dev/null
   r=$(tool exec "{\"machine\": \"$m\", \"argv\": [\"cat\", \"/tmp/note\"]}")
   echo "$r" | jq -e ".stdout.text == \"note-$m\"" >/dev/null || fail "$m: the written file: $r"
+  # It is the image's user's, as exec is: that user changes it.
+  r=$(tool exec "$(jq -cn --arg m $m '{machine: $m, command: "echo more >> /tmp/note && test \"$(stat -c %u /tmp/note)\" = \"$(id -u)\""}')")
+  echo "$r" | jq -e '.exit_code == 0' >/dev/null || fail "$m: the written file is not the exec user's: $r"
   r=$(tool read_file "{\"machine\": \"$m\", \"path\": \"/etc/hostname\"}")
   echo "$r" | jq -e '.encoding == "utf8" and (.content | length) > 0' >/dev/null || fail "$m: read_file: $r"
   r=$(tool exec "{\"machine\": \"$m\", \"command\": \"echo one; sleep 3; echo two\", \"wait_secs\": 1}")

@@ -412,14 +412,20 @@ impl data_server::Data for DataService {
         };
         self.authorize(&metadata, &h.machine_id, data_token::Op::Files)?;
         let _opened = self.open(&h.machine_id)?;
-        let (mut client, _) = self.guest(&h.machine_id, Some("files")).await?;
+        let (mut client, default_user) = self.guest(&h.machine_id, Some("files")).await?;
         let (tx, rx) = mpsc::channel(4);
         tx.send(guest::WriteFileRequest {
             msg: Some(guest::write_file_request::Msg::Header(
                 guest::WriteFileHeader {
                     path: h.path,
                     mode: h.mode,
-                    user: h.user,
+                    // As for an exec: the image's user unless one is named (then root, if the
+                    // image names none).
+                    user: if h.user.is_empty() {
+                        default_user
+                    } else {
+                        h.user
+                    },
                     size: h.size,
                 },
             )),

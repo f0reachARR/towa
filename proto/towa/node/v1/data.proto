@@ -117,7 +117,7 @@ message WriteFileHeader {
   string machine_id = 1;
   string path = 2;                   // 絶対パス。ディレクトリはあること。
   uint32 mode = 3;                   // 0 なら 0644。
-  string user = 4;                   // 持ち主。空なら root。
+  string user = 4;                   // 持ち主。空なら Image の既定のユーザー（Image.user）。それも空なら root。
   // 中身の大きさ。届いた大きさがこれと違えば（途中で切れたなど）、ファイルを置き換えない。
   uint64 size = 5;
 }
