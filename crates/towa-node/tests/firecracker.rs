@@ -2448,3 +2448,304 @@ async fn machines_come_back_from_suspend_as_they_ran() {
     assert!(left.is_empty(), "images left: {left:?}");
     drop(kanata);
 }
+
+/// Stage 1g's completion on a real host: an image committed from a stopped machine of each
+/// class gives machines that have the disk, but their own machine-id, SSH host keys and egress
+/// identity (kanata takes them as themselves, with placeholders of their own; the original's
+/// placeholder, written on the disk, is not replaced for them). Their identity stays across
+/// their own stop and start; a Firecracker child grows its filesystem to its bigger disk; an
+/// image a Firecracker guest wrote is refused by gVisor, and one from gVisor runs on both.
+#[tokio::test]
+async fn machines_from_a_commit_are_machines_of_their_own() {
+    if !enabled() || std::env::var("TOWA_KANATA_BIN").is_err() {
+        eprintln!("skipped: TOWA_KANATA_BIN is not set");
+        return;
+    }
+    let Ok(caps) = std::env::var("TOWA_FC_REGISTRY_IMAGE") else {
+        eprintln!("skipped: TOWA_FC_REGISTRY_IMAGE is not set");
+        return;
+    };
+    let net_image = caps.replace("/caps:", "/net:");
+    let host = Host::new();
+    let upstream = echo_upstream().await;
+    let kanata = KanataService::start(&host, upstream);
+    let db = host.dir.join("state.db");
+    let config = kanata.config(&db).await;
+    let mut h = Fc::with_config(host, config).await;
+    import(&mut h, "net", &net_image).await;
+
+    let mut classes = vec![FC_CLASS];
+    if gvisor_enabled() {
+        classes.push(GV_CLASS);
+    }
+    // Sources, their children of the same class, and (with gVisor) a Firecracker child of the
+    // gVisor image.
+    let mut all: Vec<String> = vec![];
+    for c in &classes {
+        all.push(format!("src-{c}"));
+        all.push(format!("child-{c}"));
+    }
+    if gvisor_enabled() {
+        all.push("cross-fc".into());
+    }
+    let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+    put_egress(&mut h, egress_config(1, &refs, true)).await;
+    let spec_of = |class: &str, id: &str, image: &str, generation: u64, desired: DesiredState| {
+        let mut s = class_spec(class, id, generation, desired);
+        s.image_id = image.into();
+        s.network = Some(NetworkSpec {
+            mode: EgressMode::Managed as i32,
+        });
+        s
+    };
+    let commit = |image: &str, machine: &str, generation: u64| StartOperationRequest {
+        id: format!("commit-{image}"),
+        spec: Some(OperationSpec {
+            kind: Some(operation_spec::Kind::CommitImage(
+                towa_node_proto::v1::CommitImage {
+                    image_id: image.into(),
+                    machine_id: machine.into(),
+                    generation,
+                },
+            )),
+        }),
+    };
+
+    struct Source {
+        machine_id: String,
+        token: String,
+    }
+    let mut sources = vec![];
+    for c in &classes {
+        let src = format!("src-{c}");
+        h.put(spec_of(c, &src, "net", 1, DesiredState::Running))
+            .await;
+        h.wait_machine(&src, "running", |m| reconciled(m, 1, Phase::Running))
+            .await;
+        // What the machine leaves on its disk: a machine-id, a host key, its placeholder in a
+        // file of the tenant's own, and a file to find again.
+        sh_on(
+            &mut h,
+            &src,
+            "[ -s /etc/machine-id ] || echo 0123456789abcdef0123456789abcdef > /etc/machine-id; \
+             mkdir -p /etc/ssh && echo old-key > /etc/ssh/ssh_host_test_key; \
+             printenv TOKEN > /root/token; echo kept > /root/made-in-src; sync",
+        )
+        .await;
+        let machine_id = sh_on(&mut h, &src, "cat /etc/machine-id")
+            .await
+            .trim()
+            .to_owned();
+        let token = sh_on(&mut h, &src, "printenv TOKEN")
+            .await
+            .trim()
+            .to_owned();
+        assert!(token.starts_with("tok_"), "{src}: TOKEN={token}");
+        // The disk ran as this machine: a towa-node restart and a stop and start change none
+        // of it (only another machine's first boot does).
+        h.put(spec_of(c, &src, "net", 2, DesiredState::Stopped))
+            .await;
+        h.wait_machine(&src, "stopped", |m| reconciled(m, 2, Phase::Stopped))
+            .await;
+        h.put(spec_of(c, &src, "net", 3, DesiredState::Running))
+            .await;
+        h.wait_machine(&src, "running again", |m| reconciled(m, 3, Phase::Running))
+            .await;
+        assert_eq!(
+            sh_on(&mut h, &src, "cat /etc/machine-id").await.trim(),
+            machine_id,
+            "{src}: its own machine-id changed"
+        );
+        h.put(spec_of(c, &src, "net", 4, DesiredState::Stopped))
+            .await;
+        h.wait_machine(&src, "stopped", |m| reconciled(m, 4, Phase::Stopped))
+            .await;
+
+        let image = format!("img-{c}");
+        h.client
+            .start_operation(commit(&image, &src, 4))
+            .await
+            .unwrap();
+        let s = h
+            .wait_for("the commit", 120, |s| {
+                s.images
+                    .iter()
+                    .any(|i| i.id == image && i.state() == ImageState::Ready)
+                    || op(s, &format!("commit-{image}")).is_some_and(|o| o.error.is_some())
+            })
+            .await;
+        if let Some(e) = op(&s, &format!("commit-{image}")).and_then(|o| o.error.clone()) {
+            panic!("committing {src}: {e:?}");
+        }
+        let img = s.images.iter().find(|i| i.id == image).unwrap();
+        assert_eq!(img.guest_written, *c == FC_CLASS, "{image}: {img:?}");
+        sources.push(Source { machine_id, token });
+    }
+
+    let check_child = |class: &'static str, child: String, src: usize| (class, child, src);
+    let mut children = vec![];
+    for (i, c) in classes.iter().enumerate() {
+        children.push(check_child(c, format!("child-{c}"), i));
+    }
+    if gvisor_enabled() {
+        // gVisor's image on Firecracker.
+        children.push(check_child(FC_CLASS, "cross-fc".into(), 1));
+    }
+    for (class, child, src) in &children {
+        let image = format!("img-{}", classes[*src]);
+        // A bigger disk than the source's: the filesystem grows to it.
+        let mut s = spec_of(class, child, &image, 1, DesiredState::Running);
+        s.resources.as_mut().unwrap().disk_bytes = 6144 * MIB;
+        h.put(s).await;
+        h.wait_machine(child, "running", |m| reconciled(m, 1, Phase::Running))
+            .await;
+        eprintln!("--- {child} from {image}");
+        let source = &sources[*src];
+        assert_eq!(
+            sh_on(&mut h, child, "cat /root/made-in-src").await.trim(),
+            "kept"
+        );
+        let machine_id = sh_on(&mut h, child, "cat /etc/machine-id")
+            .await
+            .trim()
+            .to_owned();
+        assert_eq!(machine_id.len(), 32, "{child}: machine-id {machine_id}");
+        assert_ne!(
+            machine_id, source.machine_id,
+            "{child}: the source's machine-id"
+        );
+        let keys = sh_on(
+            &mut h,
+            child,
+            "cat /etc/ssh/ssh_host_test_key 2>&1; ls /etc/ssh",
+        )
+        .await;
+        assert!(
+            !keys.contains("old-key"),
+            "{child}: the source's host key: {keys}"
+        );
+        assert!(
+            keys.contains("ssh_host_ed25519_key"),
+            "{child}: no new host keys: {keys}"
+        );
+        let record = sh_on(&mut h, child, "cat /var/lib/towa/machine-id").await;
+        assert_eq!(record.trim(), child.as_str());
+        // kanata takes it as itself, with a placeholder of its own.
+        let who = sh_on(
+            &mut h,
+            child,
+            "curl -sS -m 10 https://proxy.internal/v1/whoami 2>&1",
+        )
+        .await;
+        assert!(who.contains(child.as_str()), "{child}: whoami: {who}");
+        let token = sh_on(&mut h, child, "printenv TOKEN")
+            .await
+            .trim()
+            .to_owned();
+        assert!(token.starts_with("tok_"), "{child}: TOKEN={token}");
+        assert_ne!(token, source.token, "{child}: the source's placeholder");
+        let in_run = sh_on(
+            &mut h,
+            child,
+            &format!("grep -rl '{}' /run 2>/dev/null", source.token),
+        )
+        .await;
+        assert!(
+            in_run.trim().is_empty(),
+            "{child}: the source's placeholder under /run: {in_run}"
+        );
+        let seen = sh_on(
+            &mut h,
+            child,
+            "curl -sS -m 10 -H \"authorization: Bearer $TOKEN\" http://echo.test/ 2>&1",
+        )
+        .await;
+        assert!(
+            seen.contains(&format!("Bearer {}", KanataService::SECRET)),
+            "{child}: {seen}"
+        );
+        // The source's placeholder, from the file it left: not replaced for this machine.
+        let seen = sh_on(
+            &mut h,
+            child,
+            "curl -sS -m 10 -H \"authorization: Bearer $(cat /root/token)\" http://echo.test/ 2>&1",
+        )
+        .await;
+        assert!(
+            !seen.contains(KanataService::SECRET),
+            "{child}: the source's placeholder was replaced: {seen}"
+        );
+        // The filesystem fills the disk (more than the source's 4 GiB).
+        let kb: u64 = sh_on(&mut h, child, "df -k --output=size / | tail -1")
+            .await
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            kb > 5 * 1024 * 1024,
+            "{child}: the root filesystem is {kb} KiB"
+        );
+        // Its identity stays across its own stop and start.
+        h.put(spec_of(class, child, &image, 2, DesiredState::Stopped))
+            .await;
+        h.wait_machine(child, "stopped", |m| reconciled(m, 2, Phase::Stopped))
+            .await;
+        h.put(spec_of(class, child, &image, 3, DesiredState::Running))
+            .await;
+        h.wait_machine(child, "running again", |m| reconciled(m, 3, Phase::Running))
+            .await;
+        assert_eq!(
+            sh_on(&mut h, child, "cat /etc/machine-id").await.trim(),
+            machine_id,
+            "{child}: its machine-id changed at its own boot"
+        );
+    }
+
+    if gvisor_enabled() {
+        // The image a Firecracker guest wrote, on gVisor: refused.
+        let r = h
+            .client
+            .put_machine(PutMachineRequest {
+                spec: Some(spec_of(
+                    GV_CLASS,
+                    "cross-gv",
+                    "img-firecracker",
+                    1,
+                    DesiredState::Running,
+                )),
+            })
+            .await;
+        let e = ErrorDetail::from_status(&r.unwrap_err()).unwrap();
+        assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    }
+
+    let mut generation = 10;
+    for (class, child, src) in &children {
+        generation += 1;
+        let image = format!("img-{}", classes[*src]);
+        h.put(spec_of(
+            class,
+            child,
+            &image,
+            generation,
+            DesiredState::Deleted,
+        ))
+        .await;
+    }
+    for c in &classes {
+        generation += 1;
+        h.put(spec_of(
+            c,
+            &format!("src-{c}"),
+            "net",
+            generation,
+            DesiredState::Deleted,
+        ))
+        .await;
+    }
+    for id in &all {
+        h.wait_machine(id, "deleted", |m| m.phase() == Phase::Deleted)
+            .await;
+    }
+    drop(kanata);
+}
