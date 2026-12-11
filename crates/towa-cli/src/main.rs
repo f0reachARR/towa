@@ -438,7 +438,10 @@ fn login(
             Some(LOGIN_COMPLETED) => return l,
             _ => {
                 println!("{}", serde_json::to_string_pretty(&l).unwrap());
-                fail(format!("the login ended {}", l["state"]));
+                fail(format!(
+                    "the login ended {}",
+                    l["state"].as_str().unwrap_or("?")
+                ));
             }
         }
     }

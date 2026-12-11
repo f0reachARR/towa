@@ -167,7 +167,8 @@ async fn serve(cfg: Config) {
     control.abort();
     expiry.abort();
     hooks.abort();
-    logins.abort();
+    // The refreshes under way end: one cut after the server's answer loses its login.
+    logins.stop().await;
 }
 
 /// Idempotency keys are kept a day (docs/design/api.md).

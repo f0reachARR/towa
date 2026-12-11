@@ -120,35 +120,64 @@ pub fn refresh_token_aad(credential: &str) -> String {
     format!("{credential}/refresh_token")
 }
 
+/// The least time between two refreshes of a login (a token that expires within it is
+/// refreshed at its expiry).
+const MIN_REFRESH_GAP_MS: i64 = 2_000;
+
 /// When to refresh an access token that expires `expires_in` seconds from `now`:
-/// `refresh_before_secs` before, but never in its first half (a short-lived token is not
-/// refreshed on every tick).
+/// `refresh_before_secs` before, but never in its first half, nor sooner than
+/// `MIN_REFRESH_GAP_MS` (a short-lived token is not refreshed on every tick).
 pub fn refresh_at(settings: &Settings, now: i64, expires_in: i64) -> i64 {
-    let life = expires_in.max(0) * 1000;
+    let life = expires_in
+        .clamp(0, oauth::MAX_EXPIRES_IN_SECS)
+        .saturating_mul(1000);
     let before = (settings.refresh_before_secs as i64 * 1000).min(life / 2);
-    now + life - before
+    now + (life - before).max(MIN_REFRESH_GAP_MS.min(life))
+}
+
+/// At most this many runs at once (each holds a pool connection at its start and its end):
+/// the rest wait for a later tick, their leases untaken.
+const MAX_RUNNING: usize = 8;
+
+/// The background task: `stop` lets the runs under way end (a refresh cut between the
+/// server's answer and its write loses the login), `abort` does not.
+pub struct Task {
+    handle: tokio::task::JoinHandle<()>,
+    stop: tokio::sync::watch::Sender<bool>,
+}
+
+impl Task {
+    pub fn abort(&self) {
+        self.handle.abort();
+    }
+
+    /// Takes nothing more and waits for the runs under way (each bounded by its request's
+    /// time), then ends.
+    pub async fn stop(self) {
+        let _ = self.stop.send(true);
+        let _ = self.handle.await;
+    }
 }
 
 /// Polls the pending logins and refreshes the access tokens due, in the background, until
 /// aborted. Without towa-broker's keys there are no logins, and it ends at once.
-pub fn spawn(
-    db: Db,
-    settings: Settings,
-    broker: Option<Arc<Broker>>,
-) -> tokio::task::JoinHandle<()> {
+pub fn spawn(db: Db, settings: Settings, broker: Option<Arc<Broker>>) -> Task {
     let settings = Arc::new(settings.bounded());
-    tokio::spawn(async move {
+    let (stop, mut stopped) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(async move {
         let Some(broker) = broker else { return };
         let http = oauth::client(&settings);
         let mut running = tokio::task::JoinSet::new();
         loop {
             let woken = db.events.notified();
             let owner = crate::ids::new_id("lease");
-            for (kind, ids) in [
-                (Due::Login, take(&db, Due::Login, &owner).await),
-                (Due::Refresh, take(&db, Due::Refresh, &owner).await),
-            ] {
-                let ids = match ids {
+            while running.try_join_next().is_some() {}
+            for kind in [Due::Login, Due::Refresh] {
+                let room = MAX_RUNNING.saturating_sub(running.len());
+                if room == 0 {
+                    break;
+                }
+                let ids = match take(&db, kind, &owner, room).await {
                     Ok(ids) => ids,
                     Err(e) => {
                         tracing::warn!(error = %e, "logins due");
@@ -175,13 +204,22 @@ pub fn spawn(
                     });
                 }
             }
-            while running.try_join_next().is_some() {}
             tokio::select! {
                 _ = woken => {}
                 _ = tokio::time::sleep(TICK) => {}
+                // Only `stop`: a Task dropped (its sender gone) keeps running, as a
+                // JoinHandle dropped does.
+                Ok(()) = stopped.changed() => break,
             }
         }
-    })
+        // Stopping: the runs under way end within their request's time and a write.
+        let grace = Duration::from_secs(settings.timeout_secs + 10);
+        let _ = tokio::time::timeout(grace, async {
+            while running.join_next().await.is_some() {}
+        })
+        .await;
+    });
+    Task { handle, stop }
 }
 
 /// What one run needs.
@@ -194,8 +232,54 @@ pub struct Run {
     pub owner: String,
 }
 
+impl Run {
+    /// The lease renewed just before a request, if this run still holds it: a run that waited
+    /// (for a pool connection, say) past its lease does not ask with what another run may have
+    /// asked with already (a refresh token used twice expires the login).
+    pub(crate) async fn renew(&self, due: Due, id: &str) -> anyhow::Result<bool> {
+        let (table, key, _) = due.query();
+        let now = now_ms();
+        Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET lease_until_ms = $1 \
+             WHERE {key} = $2 AND lease_owner = $3 AND lease_until_ms > $4"
+        )))
+        .bind(now + LEASE_MS)
+        .bind(id)
+        .bind(&self.owner)
+        .bind(now)
+        .execute(&self.db.pool)
+        .await?
+        .rows_affected()
+            > 0)
+    }
+
+    /// Writes what an endpoint answered, tried again a few times while the tokens are still
+    /// here: a refresh token or device code the server has used does not work twice.
+    pub(crate) async fn write<F, Fut>(&self, mut f: F) -> anyhow::Result<()>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        let mut wait = Duration::from_millis(200);
+        for _ in 0..WRITE_TRIES - 1 {
+            match f().await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    tracing::warn!(error = %e, "writing a login's answer: tried again");
+                    tokio::time::sleep(wait).await;
+                    wait *= 2;
+                }
+            }
+        }
+        f().await
+    }
+}
+
+/// How often `Run::write` tries (about 6 seconds in all, well within the lease).
+const WRITE_TRIES: u32 = 5;
+
 #[derive(Clone, Copy)]
-enum Due {
+pub(crate) enum Due {
     /// A pending login to poll (`logins`).
     Login,
     /// An access token to refresh (`credential_logins`).
@@ -223,12 +307,13 @@ impl Due {
     }
 }
 
-/// The rows due now, each held for one run.
-async fn take(db: &Db, due: Due, owner: &str) -> anyhow::Result<Vec<String>> {
+/// At most `room` rows due now, each held for one run. The lease is taken only if the row is
+/// still due: another towa-api may have run it (and set its next time) since it was read.
+async fn take(db: &Db, due: Due, owner: &str, room: usize) -> anyhow::Result<Vec<String>> {
     let (table, key, cond) = due.query();
     let now = now_ms();
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT {key} FROM {table} WHERE {cond} AND lease_until_ms <= $1"
+        "SELECT {key} FROM {table} WHERE {cond} AND lease_until_ms <= $1 ORDER BY {key} LIMIT {room}"
     )))
     .bind(now)
     .bind(due.state())
@@ -238,14 +323,14 @@ async fn take(db: &Db, due: Due, owner: &str) -> anyhow::Result<Vec<String>> {
     for r in rows {
         let id: String = r.get(0);
         let n = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE {table} SET lease_until_ms = $1, lease_owner = $2 \
-             WHERE {key} = $3 AND state = $4 AND lease_until_ms <= $5"
+            "UPDATE {table} SET lease_until_ms = $3, lease_owner = $4 \
+             WHERE {key} = $5 AND {cond} AND lease_until_ms <= $1"
         )))
+        .bind(now)
+        .bind(due.state())
         .bind(now + LEASE_MS)
         .bind(owner)
         .bind(&id)
-        .bind(due.state())
-        .bind(now)
         .execute(&db.pool)
         .await?
         .rows_affected();
@@ -279,6 +364,13 @@ mod tests {
         assert_eq!(refresh_at(&s, 0, 8 * 3600), (8 * 3600 - 600) * 1000);
         // A token of a minute: at half its life.
         assert_eq!(refresh_at(&s, 1000, 60), 1000 + 30_000);
+        // A token of a second: at its expiry, not every half second.
+        assert_eq!(refresh_at(&s, 1000, 1), 1000 + 1000);
+        assert_eq!(refresh_at(&s, 1000, 3), 1000 + 2000);
+        assert_eq!(
+            refresh_at(&s, 0, i64::MAX),
+            refresh_at(&s, 0, oauth::MAX_EXPIRES_IN_SECS)
+        );
         let b = Settings {
             timeout_secs: 999,
             slow_down_secs: 0,

@@ -11,7 +11,7 @@ use sqlx::Row;
 
 use super::device::Kept;
 use super::oauth::{self, Answer, App, OAuthError, Tokens};
-use super::{Run, TokenState, refresh_token_aad};
+use super::{Due, Run, TokenState, refresh_token_aad};
 use crate::db::now_ms;
 use crate::events::{Actor, EventKind, emit};
 
@@ -61,8 +61,12 @@ pub async fn run(run: &Run, credential: &str) -> anyhow::Result<()> {
         // The key may come back (towa-broker's keys replaced): tried again.
         return failed(run, &l, "the refresh token does not open").await;
     };
+    if !run.renew(Due::Refresh, &l.credential).await? {
+        return Ok(());
+    }
     match oauth::refresh(&run.http, &app, &refresh_token).await {
-        Answer::Ok(t) => refreshed(run, &l, &app, &t).await,
+        // The old refresh token is used up: the write is tried again while the new one is here.
+        Answer::Ok(t) => run.write(|| refreshed(run, &l, &app, &t)).await,
         Answer::Refused(code)
             if matches!(
                 OAuthError::parse(&code),

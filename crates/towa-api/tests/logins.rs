@@ -669,7 +669,7 @@ async fn a_login_completes_and_machines_use_the_token_without_holding_it() {
         w.gh.set(|g| g.slow_down_first = true);
         // A second towa-api's loop on the same database: the leases keep it from refreshing
         // the same token twice (which, with GitHub's rotating refresh tokens, expires the login).
-        let _second =
+        let second =
             towa_api::logins::spawn(api.db.clone(), test_logins(), Some(Arc::new(test_broker())));
 
         // シナリオ: コードを入れるとログインが終わる
@@ -777,8 +777,9 @@ async fn a_login_completes_and_machines_use_the_token_without_holding_it() {
             observed(m, "running", 1)
         })
         .await;
-        let (token, expires) = value_for(api, &cred, &a1).await.unwrap();
-        assert_eq!(token, "gho_test_2", "{name}");
+        // The first token, or one refreshed already if the machine was slow to start.
+        let (first, expires) = value_for(api, &cred, &a1).await.unwrap();
+        assert!(first.starts_with("gho_test_"), "{name}: {first}");
         let left = expires.unwrap() - towa_api::db::now_ms();
         assert!(left > 0 && left <= 6000, "{name}: expires in {left} ms");
         // The guest is given placeholders only: the node's configuration has none of the tokens.
@@ -796,7 +797,7 @@ async fn a_login_completes_and_machines_use_the_token_without_holding_it() {
 
         // シナリオ: 期限の前に更新され、使い続けられる
         let (token, expires2) = until_value(api, &cred, &a1, "refreshed", |v| {
-            v.as_ref().is_ok_and(|(t, _)| t != "gho_test_2")
+            v.as_ref().is_ok_and(|(t, _)| *t != first)
         })
         .await
         .unwrap();
@@ -888,6 +889,7 @@ async fn a_login_completes_and_machines_use_the_token_without_holding_it() {
             .start_login(&w.alice, "l2", json!({"app": "github", "credential": cred}))
             .await;
         assert_eq!(st, 409, "{name}: {v}");
+        second.abort();
     }
 }
 
@@ -905,9 +907,12 @@ async fn a_refused_refresh_expires_the_login_and_a_login_again_brings_it_back() 
             .unwrap()
             .to_owned();
         let (a1, _) = w.machine(&w.alice, "m1", &cred).await;
-        assert_eq!(
-            value_for(api, &cred, &a1).await.unwrap().0,
-            "gho_test_2",
+        assert!(
+            value_for(api, &cred, &a1)
+                .await
+                .unwrap()
+                .0
+                .starts_with("gho_test_"),
             "{name}"
         );
 
@@ -919,6 +924,13 @@ async fn a_refused_refresh_expires_the_login_and_a_login_again_brings_it_back() 
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        // Refused at half the token's life: the token is still given until it expires.
+        let before = value_for(api, &cred, &a1).await;
+        assert!(
+            before.is_ok(),
+            "{name}: no value before the access token expired: {before:?}"
+        );
+        let before = before.unwrap().0;
         let expired = w.events("credential.login_expired").await;
         assert_eq!(expired.len(), 1, "{name}");
         assert_eq!(expired[0].0, None, "{name}: personal");
@@ -998,7 +1010,7 @@ async fn a_refused_refresh_expires_the_login_and_a_login_again_brings_it_back() 
         // The value replaced; "a-1"'s binding as it was.
         let (token, expires) = value_for(api, &cred, &a1).await.unwrap();
         assert!(
-            token.starts_with("gho_test_") && token != "gho_test_2",
+            token.starts_with("gho_test_") && token != before,
             "{name}: {token}"
         );
         assert!(expires.is_some(), "{name}");
@@ -1020,7 +1032,14 @@ async fn a_refused_refresh_expires_the_login_and_a_login_again_brings_it_back() 
             )
             .await;
         assert_eq!(c["login"]["state"], "active", "{name}: {c}");
-        // And it refreshes again (an RFC 6749 refusal, with 400, expires it too).
+        // And it refreshes again.
+        let renewed = token.clone();
+        until_value(api, &cred, &a1, "refreshed after the login again", |v| {
+            v.as_ref().is_ok_and(|(t, _)| *t != renewed)
+        })
+        .await
+        .unwrap();
+        // An RFC 6749 refusal, with 400, expires it too.
         w.gh.set(|g| g.mode = RefreshMode::Refuse400);
         for _ in 0..200 {
             if w.events("credential.login_expired").await.len() == 2 {

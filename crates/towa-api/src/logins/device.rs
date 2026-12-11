@@ -7,7 +7,7 @@ use serde_json::json;
 use sqlx::Row;
 
 use super::oauth::{self, Answer, App, OAuthError, Tokens};
-use super::{LoginState, Run, TokenState, device_code_aad, refresh_at, refresh_token_aad};
+use super::{Due, LoginState, Run, TokenState, device_code_aad, refresh_at, refresh_token_aad};
 use crate::db::{Tx, now_ms};
 use crate::events::{Actor, EventKind, emit};
 
@@ -82,8 +82,12 @@ pub async fn poll(run: &Run, id: &str) -> anyhow::Result<()> {
         )
         .await;
     };
+    if !run.renew(Due::Login, &l.id).await? {
+        return Ok(());
+    }
     match oauth::poll(&run.http, &app, &device_code).await {
-        Answer::Ok(tokens) => complete(run, &l, &app, &tokens).await,
+        // The device code works once: the write is tried again while the tokens are here.
+        Answer::Ok(tokens) => run.write(|| complete(run, &l, &tokens)).await,
         Answer::Refused(code) => match OAuthError::parse(&code) {
             Some(OAuthError::AuthorizationPending) => again(run, &l, l.interval_ms, None).await,
             Some(OAuthError::SlowDown) => {
@@ -102,13 +106,15 @@ pub async fn poll(run: &Run, id: &str) -> anyhow::Result<()> {
     }
 }
 
-/// The next poll, after `interval_ms` (which a `slow_down` lengthened).
+/// The next poll, after `interval_ms` (which a `slow_down` lengthened), and no later than the
+/// code's expiry (to say it expired).
 async fn again(run: &Run, l: &Login, interval_ms: i64, error: Option<&str>) -> anyhow::Result<()> {
+    let interval_ms = interval_ms.min(oauth::MAX_INTERVAL_SECS * 1000);
     sqlx::query(
         "UPDATE logins SET next_ms = $1, interval_ms = $2, error = $3 \
          WHERE id = $4 AND state = $5 AND lease_owner = $6",
     )
-    .bind(now_ms() + interval_ms)
+    .bind((now_ms() + interval_ms).min(l.expires_ms))
     .bind(interval_ms)
     .bind(error)
     .bind(&l.id)
@@ -201,8 +207,23 @@ impl Kept {
 
 /// Approved: the Credential made, or its value and tokens replaced (bindings untouched), with
 /// the login's end, in one transaction.
-async fn complete(run: &Run, l: &Login, app: &App, tokens: &Tokens) -> anyhow::Result<()> {
+async fn complete(run: &Run, l: &Login, tokens: &Tokens) -> anyhow::Result<()> {
     let mut tx = run.db.begin().await?;
+    // The app's row first: a change of its slot or field (or its deletion) checks whether a
+    // login uses it holding this row, so it sees this login's Credential, or this sees the
+    // change. The slot and field are read here, not before the request.
+    let Some(app) =
+        sqlx::query("UPDATE oauth_apps SET updated_ms = updated_ms WHERE name = $1 RETURNING *")
+            .bind(&l.app)
+            .fetch_optional(&mut *tx)
+            .await?
+            .as_ref()
+            .map(App::from_row)
+    else {
+        drop(tx);
+        return finish(run, l, LoginState::Failed, Some("the OAuth App is gone")).await;
+    };
+    let app = &app;
     // A new Credential queues behind the writers that delete what it names, as one made with
     // its value does (api::egress::credentials).
     if l.credential.is_none() {
@@ -222,7 +243,7 @@ async fn complete(run: &Run, l: &Login, app: &App, tokens: &Tokens) -> anyhow::R
         drop(tx);
         let why = match &l.credential {
             Some(_) => "the Credential was revoked or is another slot's",
-            None => "the OAuth App's slot is not in the egress rulesets",
+            None => "the OAuth App's slot or field is not in the egress rulesets",
         };
         return finish(run, l, LoginState::Failed, Some(why)).await;
     };
@@ -346,9 +367,10 @@ async fn insert_value(tx: &mut Tx<'_>, credential: &str, k: &Kept) -> Result<(),
     Ok(())
 }
 
-/// Whether `<ruleset>.<slot>` is in the egress rulesets now.
-async fn slot_exists(tx: &mut Tx<'_>, slot: &str) -> Result<bool, sqlx::Error> {
-    let Some((ruleset, name)) = slot.split_once('.') else {
+/// Whether the app's `<ruleset>.<slot>` is in the egress rulesets now, its field still one of
+/// the slot's `fields` (and none for a slot without), as when the app was registered.
+async fn slot_exists(tx: &mut Tx<'_>, app: &App) -> Result<bool, sqlx::Error> {
+    let Some((ruleset, name)) = app.slot.split_once('.') else {
         return Ok(false);
     };
     let body = sqlx::query("SELECT body FROM egress_resources WHERE kind = $1 AND name = $2")
@@ -356,9 +378,19 @@ async fn slot_exists(tx: &mut Tx<'_>, slot: &str) -> Result<bool, sqlx::Error> {
         .bind(ruleset)
         .fetch_optional(&mut **tx)
         .await?;
-    Ok(body
+    let Some(slot) = body
         .and_then(|b| serde_json::from_str::<serde_json::Value>(&b.get::<String, _>(0)).ok())
-        .is_some_and(|b| b["slots"].get(name).is_some()))
+        .and_then(|b| b["slots"].get(name).cloned())
+    else {
+        return Ok(false);
+    };
+    Ok(
+        match (slot.get("fields").and_then(|f| f.as_object()), &app.field) {
+            (None, None) => true,
+            (Some(f), Some(field)) => f.contains_key(field),
+            _ => false,
+        },
+    )
 }
 
 /// The new Credential: the login's starter's, personal or shared with the login's project, its
@@ -370,7 +402,7 @@ async fn create(
     app: &App,
     tokens: &Tokens,
 ) -> anyhow::Result<Option<String>> {
-    if !slot_exists(tx, &app.slot).await? {
+    if !slot_exists(tx, app).await? {
         return Ok(None);
     }
     let id = crate::ids::new_id("crd");

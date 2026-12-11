@@ -41,7 +41,7 @@ towa-api が行えば、`device_code` はマシンに入らない。
 - **ログインし直し**：`credential` に既存の Credential を渡すと、完了したときに、その値とトークンを差し替える。マシンへの結びつけはそのまま残る。差し替えられるのは、その Credential を取り消せる人（持ち主か、運用者）だけで、取り消した Credential には使えない。Credential の OAuth App は変えられない。
 - **マシンのトークン**：ログインを始められない（`403`）。マシンの中のエージェントは、人の代わりにログインできない。
 - **CLI**：`towa credential login APP [--project P] [--credential ID]` は、コードと URL を表示し、完了まで `GET /v1/logins/{id}` を読んで待つ。
-- **イベント**：`credential.login_started`、`credential.login_completed`（Credential の ID）、`credential.login_failed`（理由）。個人のログインのイベントは、Project を持たない。
+- **イベント**：`credential.login_started`、`credential.login_completed`（Credential の ID）、`credential.login_failed`（理由）。新しい Credential を作る完了は、`credential.created` も出す。更新できなくなると `credential.login_expired` を出す。個人のログインのイベントは、Project を持たない。
 
 ## 保管
 
@@ -87,7 +87,12 @@ towa-api に `[broker]` がなければ、ログインは始められず（`400`
 
 仕様が決めていなかったことを、次のように決めた。
 
-- **更新の時刻**：期限の `refresh_before_secs` 前とするが、アクセストークンの寿命の半分より前にはしない。寿命の短いトークン（試験の数秒のもの）で、常駐の処理が更新し続けないためである。
+- **更新の時刻**：期限の `refresh_before_secs` 前とするが、アクセストークンの寿命の半分より前にはしない。また、前の更新から 2 秒より前にはしない（寿命が 2 秒より短いトークンは期限の時刻に更新する）。寿命の短いトークン（試験の数秒のもの）で、常駐の処理が更新し続けないためである。
+- **サーバーが返す時間の上限**：アクセストークンの `expires_in` は 1 年、device code の `expires_in` は 1 時間、`interval` は 300 秒で切る。次の問い合わせは、device code の期限より後にしない（期限が来たことを、その時刻に知らせる）。
+- **書き込みの試し直し**：トークンを得た後の書き込みが DB の一時的な失敗で止まると、数回（合わせて 6 秒ほど）試し直す。使った refresh token と device code は、二度は通らないためである。
+- **同時に動かす数**：一つの towa-api が同時に行う問い合わせは 8 まで。残りは次の周期に回し、借用も取らない。
+- **借用の確かめ**：問い合わせの直前に、借用をまだ持っているかを確かめて延ばす。持っていなければ問い合わせない。借用を取るときは、行がまだ問い合わせの時刻に来ていることも条件にする（別の towa-api が終えた直後の行を、すぐに問い合わせない）。
+- **止めるとき**：towa-api が止まるときは、新しく借用を取らず、問い合わせ中のものが書き終わるのを待つ（問い合わせの時間と 10 秒まで）。
 - **refresh token のないトークン**：期限はあるが refresh token がないときは、期限の時刻にログインを `expired` にし、`credential.login_expired` を出す。
 - **定まった断り**：更新の応答の OAuth の誤り（`error`）は、`temporarily_unavailable` と `slow_down` を除いて、すべて refresh token が使えないことを表すとみなす。応答がない、`429`、`5xx`、OAuth の応答として読めない本文は、一時的な失敗とする。GitHub は誤りを `200` で返すので、状態コードでは分けない。
 - **device flow の問い合わせの失敗**：応答がない、`5xx` は、間隔を空けて問い合わせ直し、コードの期限まで続ける。`authorization_pending`、`slow_down`、`access_denied`、`expired_token`、`temporarily_unavailable` のほかの誤りは、ログインを `failed` にする。
@@ -95,7 +100,7 @@ towa-api に `[broker]` がなければ、ログインは始められず（`400`
 - **共有のログインを断る形**：Project を読める人（member など）で admin でない人には `403`、Project を読めない人には `404` で答える。
 - **ログインし直しの条件**：Credential は、towa-broker のもので、同じ OAuth App のログインで作ったもの（`credential_logins` の行がある）に限る。API で値を送って作った Credential は、ログインでは差し替えない（`400`）。`project` と一緒には渡せない（Credential の Project が残る）。
 - **OAuth App の変更**：ログインが使っている（途中のログインか、Credential のログインがある）OAuth App は、消せず、slot と field も変えられない（`409`）。Credential は作ったときの slot を持つためである。client ID とエンドポイントは変えられる。登録と削除は、イベント `oauth_app.changed`、`oauth_app.deleted`（Project を持たない）にする。
-- **完了の時点の確かめ**：新しい Credential を作るときに、OAuth App の slot が egress の ruleset に残っているかを確かめ直す。なければ、ログインを `failed` にする。ログインし直しでは、Credential が取り消されていないこと、slot が同じことを確かめ直す。
+- **完了の時点の確かめ**：完了のトランザクションは、OAuth App の行を最初に押さえ、その slot と field を使う（OAuth App の変更と削除は、同じ行を押さえてから使われているかを確かめるので、行き違わない）。新しい Credential を作るときに、OAuth App の slot が egress の ruleset に残っていて、field がその slot の `fields` にある（`fields` のない slot なら field がない）かを確かめ直す。なければ、ログインを `failed` にする。ログインし直しでは、Credential が取り消されていないこと、slot が同じことを確かめ直す。
 - **user_code の置き場所**：`user_code` と `verification_uri` は、ログインの行に置き、`pending` のあいだだけ `GET /v1/logins/{id}` に載せる。冪等キーの記録にも、最初の応答として残る。イベントには載せない。
 - **Credential の応答**：`GET /v1/credentials`（と一件）は、ログインで作った Credential に `login`（OAuth App、`active` か `expired`、アクセストークンの期限、最後の誤り）を載せる。
 
@@ -116,6 +121,7 @@ kanata は、値を towa-broker の答えの `ttl` のあいだキャッシュ�
 同じ DB に二つ目の常駐の処理を動かし、同じ refresh token で二度更新しないこと（二度更新すると、ログインが `expired` になる）も確かめる。
 `crates/towa-broker/tests/transport.rs` は、`expires_at` と、期限で縮めた `ttl` が kanata への答えに載ることを確かめる。
 sagit の `scripts/e2e/2c.sh` は、偽の GitHub に向けた OAuth App で `towa credential login` を行い、マシンの中から本物のトークンを持たずに上流に送り、更新の後に新しいトークンが届くことを確かめる。
+ただし、トークンの寿命（30 秒）は kanata の期限の余裕（60 秒）より短いので、kanata は値をキャッシュしない。期限で縮めた `ttl` は、`crates/towa-broker/tests/transport.rs` だけが確かめる。
 
 ## 作らないもの
 

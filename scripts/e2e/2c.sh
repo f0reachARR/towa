@@ -12,7 +12,9 @@
 #   for, the grant in effect, the retry passing, and the grant's expiry.
 # - Stage 2g's login outside the machine, against a fake GitHub: `towa credential login` prints
 #   the code, the fake approves it, the token reaches the upstream from inside a machine bound to
-#   the Credential (and is nowhere in the guest), and after a refresh the new token does.
+#   the Credential (and is not in the guest's environment), and after a refresh the new token does.
+#   The tokens live 30 s, under kanata's 60 s margin, so kanata does not cache them here: the
+#   ttl cut to the expiry is tested in crates/towa-broker/tests/transport.rs only.
 #
 # Env: BIN (towa-api, towa-node, towa, towa-broker, towa-guest-agent, initramfs.cpio.gz, kanata),
 #      FC_BIN (firecracker, jailer, runsc), KERNEL, REF (an image in a local registry; its
@@ -419,7 +421,10 @@ for _ in $(seq 50); do
 done
 [ -n "$code" ] || fail "no code from towa credential login: $(cat $D/login.err)"
 grep -q "open http://127.0.0.1:$PG/login/device " $D/login.err || fail "no URL to open: $(cat $D/login.err)"
-curl -sS -X POST --data "user_code=$code" http://127.0.0.1:$PG/approve >/dev/null
+curl -fsS -X POST --data "user_code=$code" http://127.0.0.1:$PG/approve >/dev/null \
+  || fail "the fake GitHub did not approve $code"
+for _ in $(seq 150); do kill -0 $login_pid 2>/dev/null || break; sleep 0.2; done
+kill -0 $login_pid 2>/dev/null && { kill $login_pid; fail "towa credential login did not end: $(cat $D/login.err)"; }
 wait $login_pid || fail "the login: $(cat $D/login.json $D/login.err)"
 gh_cred=$(jq -r .credential $D/login.json)
 case "$gh_cred" in crd_*) ;; *) fail "the login's Credential: $(cat $D/login.json)";; esac
@@ -432,7 +437,7 @@ ghm=$(alice machine create e2e --template light --name gh --egress-ruleset githu
 running $ghm; latest
 case "$(in_machine $ghm 'printenv GH_TOKEN')" in gho_ph_*) ;; *) fail "no GH_TOKEN placeholder in the guest";; esac
 gh_seen() { in_machine $ghm 'curl -sS -m 10 -H "authorization: Bearer $GH_TOKEN" http://echo.test/ 2>&1' \
-  | grep -oE 'Bearer gho_e2e_[0-9]+' | head -1 | cut -d' ' -f2; }
+  | { grep -oE 'Bearer gho_e2e_[0-9]+' || true; } | head -1 | cut -d' ' -f2; }
 # The token the fake gave last (a refresh may have come while the machine booted).
 got=$(gh_seen)
 [ -n "$got" ] && issued '.issued' | jq -e --arg t "$got" 'index($t) != null' >/dev/null \

@@ -22,6 +22,12 @@ pub const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 pub const REFRESH_GRANT: &str = "refresh_token";
 /// The polling interval when the server gives none (RFC 8628).
 pub const DEFAULT_INTERVAL_SECS: i64 = 5;
+/// The longest polling interval taken from a server (a larger one is cut to it).
+pub const MAX_INTERVAL_SECS: i64 = 300;
+/// The longest a device code is taken to last.
+pub const MAX_DEVICE_EXPIRES_IN_SECS: i64 = 3600;
+/// The longest an access token is taken to last (a year): times stay far from overflow.
+pub const MAX_EXPIRES_IN_SECS: i64 = 366 * 24 * 3600;
 
 crate::str_enum! {
     /// The OAuth error codes towa-api acts on; any other is a refusal.
@@ -216,7 +222,9 @@ fn tokens(v: &Value) -> Answer<Tokens> {
     };
     Answer::Ok(Tokens {
         access_token,
-        expires_in: number(&v["expires_in"]).filter(|s| *s > 0),
+        expires_in: number(&v["expires_in"])
+            .filter(|s| *s > 0)
+            .map(|s| s.min(MAX_EXPIRES_IN_SECS)),
         refresh_token: text(&v["refresh_token"]),
     })
 }
@@ -246,10 +254,11 @@ pub async fn device_code(http: &reqwest::Client, app: &App) -> Answer<DeviceCode
         device_code,
         user_code,
         verification_uri,
-        expires_in,
+        expires_in: expires_in.min(MAX_DEVICE_EXPIRES_IN_SECS),
         interval: number(&v["interval"])
             .filter(|s| *s > 0)
-            .unwrap_or(DEFAULT_INTERVAL_SECS),
+            .unwrap_or(DEFAULT_INTERVAL_SECS)
+            .min(MAX_INTERVAL_SECS),
     })
 }
 
@@ -353,6 +362,12 @@ mod tests {
             tokens(&serde_json::json!({"expires_in": "5"})),
             Answer::Transient(_)
         ));
+        let Answer::Ok(t) =
+            tokens(&serde_json::json!({"access_token": "a", "expires_in": i64::MAX}))
+        else {
+            unreachable!()
+        };
+        assert_eq!(t.expires_in, Some(MAX_EXPIRES_IN_SECS));
     }
 
     #[test]
