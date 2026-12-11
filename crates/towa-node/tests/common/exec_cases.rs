@@ -381,7 +381,8 @@ pub async fn execs_are_listed_newest_first(data: &mut Data, m: &str) {
     assert_eq!(ri.argv, ["sh", "-c", "echo ready; exec cat"]);
     assert_eq!(ri.cwd, "/");
     assert_eq!((ri.stdout_end, ri.stderr_end), (6, 0));
-    assert!(ri.started_ms >= di.started_ms && di.started_ms > 0);
+    // Not compared: the machine's clock may be set back between them.
+    assert!(ri.started_ms > 0 && di.started_ms > 0);
     assert_eq!(di.state(), ExecState::Exited);
     assert_eq!(
         di.exit.as_ref().unwrap().status,

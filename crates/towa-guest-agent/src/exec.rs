@@ -28,8 +28,10 @@ const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/s
 /// The most bytes in one output chunk.
 pub const CHUNK: usize = 64 * 1024;
 
-/// The most bytes of an exec's argv kept for the listing: 256 kept execs with long `sh -c`
-/// lines would otherwise make one answer larger than a gRPC message may be.
+/// The most bytes of an exec's argv kept for the listing, so that the finished execs kept
+/// (256 by default) with long `sh -c` lines stay well within a gRPC message. Running execs are
+/// not counted: a machine with a thousand long-lined ones running at once would not be listed
+/// (RESOURCE_EXHAUSTED, not a hang).
 pub const LISTED_ARGV_BYTES: usize = 4096;
 
 #[derive(Clone, Debug)]
@@ -869,7 +871,7 @@ mod tests {
         assert_eq!((ai.stdout_end, ai.stderr_end), (5, 2));
         assert_eq!(ai.argv[2], "printf 12345; printf ab >&2; exit 4");
         assert!(!ai.tty && !ai.argv_truncated);
-        assert!(ai.started_ms > 0 && ai.started_ms <= ci.started_ms);
+        assert!(ai.started_ms > 0 && ci.started_ms > 0);
         // The end is where reading on from would start: nothing there yet.
         let mut r = a.reader(ai.stdout_end, ai.stderr_end).unwrap();
         assert_eq!(r.next().await, Some(Event::Exit(Exit::Code(4))));

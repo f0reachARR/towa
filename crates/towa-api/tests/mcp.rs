@@ -143,7 +143,7 @@ async fn an_mcp_client_makes_and_uses_a_machine_with_its_own_token() {
     let (_, r) = call(
         &c,
         "exec",
-        json!({"machine": id, "command": "echo one; sleep 2; echo two", "wait_secs": 1}),
+        json!({"machine": id, "command": "echo one; sleep 4; echo two", "wait_secs": 1}),
     )
     .await;
     assert_eq!(r["running"], true, "{r}");
@@ -154,7 +154,7 @@ async fn an_mcp_client_makes_and_uses_a_machine_with_its_own_token() {
     let first = &l["execs"][0];
     assert_eq!(first["exec_id"], r["exec_id"], "{l}");
     assert_eq!(first["state"], "running", "{l}");
-    assert_eq!(first["argv"][2], "echo one; sleep 2; echo two", "{l}");
+    assert_eq!(first["argv"][2], "echo one; sleep 4; echo two", "{l}");
     assert_eq!(first["stdout_end"], r["stdout"]["offset"], "{l}");
     assert_eq!(
         l["execs"].as_array().unwrap().len(),
