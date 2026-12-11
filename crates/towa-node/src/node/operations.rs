@@ -1,11 +1,11 @@
 //! Operations: images imported, committed and deleted.
 
 use towa_node_proto::v1::{
-    DesiredState, ErrorDetail, ErrorKind, Image, ImageState, Operation, OperationSpec,
-    OperationState, Phase, Progress, event, operation, operation_spec,
+    CommitImage, DeleteImage, DesiredState, ErrorDetail, ErrorKind, Image, ImageState, ImportImage,
+    Operation, OperationSpec, OperationState, Phase, Progress, event, operation, operation_spec,
 };
 
-use super::{Node, err, internal, now};
+use super::{Node, State, err, internal, now};
 
 impl Node {
     // ---- operations ----
@@ -44,65 +44,9 @@ impl Node {
         let mut deleting = None;
         let mut committing = None;
         match kind {
-            operation_spec::Kind::ImportImage(imp) => {
-                if imp.image_id.is_empty() {
-                    return Err(err(ErrorKind::InvalidSpec, "the image id is missing"));
-                }
-                let reference = match &imp.source {
-                    Some(towa_node_proto::v1::import_image::Source::Oci(oci)) => &oci.reference,
-                    None => return Err(err(ErrorKind::InvalidSpec, "the source is missing")),
-                };
-                if reference.is_empty() {
-                    return Err(err(
-                        ErrorKind::InvalidSpec,
-                        "the image reference is missing",
-                    ));
-                }
-                if st.store.image(&imp.image_id).map_err(internal)?.is_some()
-                    || st.importing.contains(&imp.image_id)
-                {
-                    return Err(err(
-                        ErrorKind::AlreadyExists,
-                        "the node already has this image id",
-                    ));
-                }
-            }
+            operation_spec::Kind::ImportImage(imp) => check_import(&st, imp)?,
             operation_spec::Kind::CommitImage(c) => {
-                if c.image_id.is_empty() || c.machine_id.is_empty() {
-                    return Err(err(
-                        ErrorKind::InvalidSpec,
-                        "the image id and the machine id are needed",
-                    ));
-                }
-                if st.store.image(&c.image_id).map_err(internal)?.is_some()
-                    || st.importing.contains(&c.image_id)
-                {
-                    return Err(err(
-                        ErrorKind::AlreadyExists,
-                        "the node already has this image id",
-                    ));
-                }
-                let record = st
-                    .store
-                    .machine(&c.machine_id)
-                    .map_err(internal)?
-                    .filter(|r| !r.deleted)
-                    .ok_or_else(|| {
-                        err(ErrorKind::MachineNotFound, "the node has no such machine")
-                    })?;
-                let status = st.statuses.get(&c.machine_id);
-                let stopped = record.generation() == c.generation
-                    && record.spec.desired() == DesiredState::Stopped
-                    && status.is_some_and(|s| {
-                        s.phase() == Phase::Stopped && s.observed_generation == c.generation
-                    });
-                if !stopped {
-                    return Err(err(
-                        ErrorKind::MachineNotStopped,
-                        "the machine is not stopped at this generation",
-                    )
-                    .with("accepted_generation", record.generation().to_string()));
-                }
+                check_commit(&st, c)?;
                 committing = Some((c.image_id.clone(), c.machine_id.clone()));
             }
             operation_spec::Kind::DeleteImage(del) => {
@@ -192,133 +136,141 @@ impl Node {
         op.state = OperationState::Running as i32;
         self.save_operation(&op, None);
         match kind {
-            operation_spec::Kind::ImportImage(imp) => {
-                let Some(towa_node_proto::v1::import_image::Source::Oci(oci)) = &imp.source else {
-                    return;
-                };
-                let progress_op = op.clone();
-                let node = self.clone();
-                let progress = move |done: u64, total: u64| {
-                    let mut p = progress_op.clone();
-                    p.progress = Some(Progress {
-                        done,
-                        total,
-                        unit: "bytes".into(),
-                    });
-                    node.save_operation(&p, None);
-                };
-                let result = self
-                    .inner
-                    .images
-                    .import(&imp.image_id, oci, &progress)
-                    .await;
-                op.finished_at = Some(now());
-                let change = match result {
-                    Ok(imported) => {
-                        let img = Image {
-                            id: imp.image_id.clone(),
-                            digest: imported.digest,
-                            size_bytes: imported.size_bytes,
-                            state: ImageState::Ready as i32,
-                            created_at: op.finished_at,
-                            user: imported.user,
-                            guest_written: false,
-                        };
-                        op.state = OperationState::Succeeded as i32;
-                        op.result = Some(operation::Result::Image(img.clone()));
-                        Some(ImageChange::Put(img))
-                    }
-                    Err(f) => {
-                        op.state = OperationState::Failed as i32;
-                        op.error = Some(f.detail);
-                        None
-                    }
-                };
-                self.save_operation(&op, change);
-                self.state().importing.remove(&imp.image_id);
-                self.wake_all();
-            }
-            operation_spec::Kind::CommitImage(c) => {
-                let (parent, class) = {
-                    let st = self.state();
-                    let record = st.store.machine(&c.machine_id).ok().flatten();
-                    let parent = record
-                        .as_ref()
-                        .and_then(|r| st.store.image(&r.spec.image_id).ok().flatten());
-                    (parent, record.map(|r| r.spec.runtime_class))
-                };
-                // Fails closed: a class or a parent the node cannot tell about (a class no longer
-                // configured, a store that cannot be read) marks the image as a guest's.
-                let guest_blocks = class
-                    .and_then(|c| self.inner.runtimes.get(&c).map(|rt| rt.class()))
-                    .is_none_or(|c| {
-                        c.capabilities
-                            .iter()
-                            .any(|x| x == towa_node_proto::capability::CLASS_GUEST_BLOCKS)
-                    });
-                let result = self.inner.images.commit(&c.image_id, &c.machine_id).await;
-                op.finished_at = Some(now());
-                let change = match result {
-                    Ok(made) => {
-                        let img = Image {
-                            id: c.image_id.clone(),
-                            digest: made.digest,
-                            size_bytes: made.size_bytes,
-                            state: ImageState::Ready as i32,
-                            created_at: op.finished_at,
-                            // What the machine ran as by default, it still does.
-                            user: parent.as_ref().map(|p| p.user.clone()).unwrap_or_default(),
-                            guest_written: guest_blocks
-                                || parent.as_ref().is_none_or(|p| p.guest_written),
-                        };
-                        op.state = OperationState::Succeeded as i32;
-                        op.result = Some(operation::Result::Image(img.clone()));
-                        Some(ImageChange::Put(img))
-                    }
-                    Err(f) => {
-                        op.state = OperationState::Failed as i32;
-                        op.error = Some(f.detail);
-                        None
-                    }
-                };
-                self.save_operation(&op, change);
-                {
-                    let mut st = self.state();
-                    st.importing.remove(&c.image_id);
-                    st.committing.remove(&c.image_id);
-                }
-                self.wake_all();
-            }
-            operation_spec::Kind::DeleteImage(del) => {
-                loop {
-                    let changed = self.inner.machines_changed.notified();
-                    tokio::pin!(changed);
-                    changed.as_mut().enable();
-                    if !self.image_in_use(&del.image_id) {
-                        break;
-                    }
-                    changed.await;
-                }
-                let image = self.state().store.image(&del.image_id).ok().flatten();
-                let result = match &image {
-                    Some(img) => self.inner.images.delete(img).await,
-                    None => Ok(()),
-                };
-                op.finished_at = Some(now());
-                let change = match result {
-                    Ok(()) => {
-                        op.state = OperationState::Succeeded as i32;
-                        image.map(|_| ImageChange::Remove(del.image_id.clone()))
-                    }
-                    Err(f) => {
-                        op.state = OperationState::Failed as i32;
-                        op.error = Some(f.detail);
-                        None
-                    }
-                };
-                self.save_operation(&op, change);
-            }
+            operation_spec::Kind::ImportImage(imp) => self.import_image(op, &imp).await,
+            operation_spec::Kind::CommitImage(c) => self.commit_image(op, &c).await,
+            operation_spec::Kind::DeleteImage(del) => self.delete_image(op, &del).await,
         }
+    }
+
+    /// Imports an image from its registry; the machines waiting for it go on.
+    async fn import_image(&self, mut op: Operation, imp: &ImportImage) {
+        let Some(towa_node_proto::v1::import_image::Source::Oci(oci)) = &imp.source else {
+            return;
+        };
+        let progress_op = op.clone();
+        let node = self.clone();
+        let progress = move |done: u64, total: u64| {
+            let mut p = progress_op.clone();
+            p.progress = Some(Progress {
+                done,
+                total,
+                unit: "bytes".into(),
+            });
+            node.save_operation(&p, None);
+        };
+        let result = self
+            .inner
+            .images
+            .import(&imp.image_id, oci, &progress)
+            .await;
+        op.finished_at = Some(now());
+        let change = match result {
+            Ok(imported) => {
+                let img = Image {
+                    id: imp.image_id.clone(),
+                    digest: imported.digest,
+                    size_bytes: imported.size_bytes,
+                    state: ImageState::Ready as i32,
+                    created_at: op.finished_at,
+                    user: imported.user,
+                    guest_written: false,
+                };
+                op.state = OperationState::Succeeded as i32;
+                op.result = Some(operation::Result::Image(img.clone()));
+                Some(ImageChange::Put(img))
+            }
+            Err(f) => {
+                op.state = OperationState::Failed as i32;
+                op.error = Some(f.detail);
+                None
+            }
+        };
+        self.save_operation(&op, change);
+        self.state().importing.remove(&imp.image_id);
+        self.wake_all();
+    }
+
+    /// Makes an image of a stopped machine's disk.
+    async fn commit_image(&self, mut op: Operation, c: &CommitImage) {
+        let (parent, class) = {
+            let st = self.state();
+            let record = st.store.machine(&c.machine_id).ok().flatten();
+            let parent = record
+                .as_ref()
+                .and_then(|r| st.store.image(&r.spec.image_id).ok().flatten());
+            (parent, record.map(|r| r.spec.runtime_class))
+        };
+        // Fails closed: a class or a parent the node cannot tell about (a class no longer
+        // configured, a store that cannot be read) marks the image as a guest's.
+        let guest_blocks = class
+            .and_then(|c| self.inner.runtimes.get(&c).map(|rt| rt.class()))
+            .is_none_or(|c| {
+                c.capabilities
+                    .iter()
+                    .any(|x| x == towa_node_proto::capability::CLASS_GUEST_BLOCKS)
+            });
+        let result = self.inner.images.commit(&c.image_id, &c.machine_id).await;
+        op.finished_at = Some(now());
+        let change = match result {
+            Ok(made) => {
+                let img = Image {
+                    id: c.image_id.clone(),
+                    digest: made.digest,
+                    size_bytes: made.size_bytes,
+                    state: ImageState::Ready as i32,
+                    created_at: op.finished_at,
+                    // What the machine ran as by default, it still does.
+                    user: parent.as_ref().map(|p| p.user.clone()).unwrap_or_default(),
+                    guest_written: guest_blocks || parent.as_ref().is_none_or(|p| p.guest_written),
+                };
+                op.state = OperationState::Succeeded as i32;
+                op.result = Some(operation::Result::Image(img.clone()));
+                Some(ImageChange::Put(img))
+            }
+            Err(f) => {
+                op.state = OperationState::Failed as i32;
+                op.error = Some(f.detail);
+                None
+            }
+        };
+        self.save_operation(&op, change);
+        {
+            let mut st = self.state();
+            st.importing.remove(&c.image_id);
+            st.committing.remove(&c.image_id);
+        }
+        self.wake_all();
+    }
+
+    /// Deletes an image once no machine is declared on it.
+    async fn delete_image(&self, mut op: Operation, del: &DeleteImage) {
+        loop {
+            let changed = self.inner.machines_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !self.image_in_use(&del.image_id) {
+                break;
+            }
+            changed.await;
+        }
+        let image = self.state().store.image(&del.image_id).ok().flatten();
+        let result = match &image {
+            Some(img) => self.inner.images.delete(img).await,
+            None => Ok(()),
+        };
+        op.finished_at = Some(now());
+        let change = match result {
+            Ok(()) => {
+                op.state = OperationState::Succeeded as i32;
+                image.map(|_| ImageChange::Remove(del.image_id.clone()))
+            }
+            Err(f) => {
+                op.state = OperationState::Failed as i32;
+                op.error = Some(f.detail);
+                None
+            }
+        };
+        self.save_operation(&op, change);
     }
 
     fn image_in_use(&self, image_id: &str) -> bool {
@@ -333,4 +285,67 @@ impl Node {
 enum ImageChange {
     Put(Image),
     Remove(String),
+}
+
+/// An import's image id and source, and that the node has no image with the id yet.
+fn check_import(st: &State, imp: &ImportImage) -> Result<(), ErrorDetail> {
+    if imp.image_id.is_empty() {
+        return Err(err(ErrorKind::InvalidSpec, "the image id is missing"));
+    }
+    let reference = match &imp.source {
+        Some(towa_node_proto::v1::import_image::Source::Oci(oci)) => &oci.reference,
+        None => return Err(err(ErrorKind::InvalidSpec, "the source is missing")),
+    };
+    if reference.is_empty() {
+        return Err(err(
+            ErrorKind::InvalidSpec,
+            "the image reference is missing",
+        ));
+    }
+    if st.store.image(&imp.image_id).map_err(internal)?.is_some()
+        || st.importing.contains(&imp.image_id)
+    {
+        return Err(err(
+            ErrorKind::AlreadyExists,
+            "the node already has this image id",
+        ));
+    }
+    Ok(())
+}
+
+/// A commit's ids, a new image id, and a machine stopped at the generation committed.
+fn check_commit(st: &State, c: &CommitImage) -> Result<(), ErrorDetail> {
+    if c.image_id.is_empty() || c.machine_id.is_empty() {
+        return Err(err(
+            ErrorKind::InvalidSpec,
+            "the image id and the machine id are needed",
+        ));
+    }
+    if st.store.image(&c.image_id).map_err(internal)?.is_some()
+        || st.importing.contains(&c.image_id)
+    {
+        return Err(err(
+            ErrorKind::AlreadyExists,
+            "the node already has this image id",
+        ));
+    }
+    let record = st
+        .store
+        .machine(&c.machine_id)
+        .map_err(internal)?
+        .filter(|r| !r.deleted)
+        .ok_or_else(|| err(ErrorKind::MachineNotFound, "the node has no such machine"))?;
+    let status = st.statuses.get(&c.machine_id);
+    let stopped = record.generation() == c.generation
+        && record.spec.desired() == DesiredState::Stopped
+        && status
+            .is_some_and(|s| s.phase() == Phase::Stopped && s.observed_generation == c.generation);
+    if !stopped {
+        return Err(err(
+            ErrorKind::MachineNotStopped,
+            "the machine is not stopped at this generation",
+        )
+        .with("accepted_generation", record.generation().to_string()));
+    }
+    Ok(())
 }
