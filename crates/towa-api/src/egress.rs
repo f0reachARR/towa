@@ -232,7 +232,7 @@ impl World {
                     node: r.get(1),
                     project: r.get(2),
                     principal: r.get(3),
-                    shared: !crate::sharing::parse(&r.get::<String, _>(5)).is_empty(),
+                    shared: crate::sharing::shared(&r.get::<String, _>(5)),
                     fields,
                 },
             );

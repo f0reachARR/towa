@@ -383,6 +383,15 @@ pub enum MachineCmd {
     },
 }
 
+/// A machine's creation's list: none when nothing is given (a machine made with a machine's
+/// token follows its root's, and may not name one).
+pub fn creation_shared_with(principals: &[String], project: bool) -> Value {
+    if principals.is_empty() && !project {
+        return Value::Null;
+    }
+    shared_with(principals, project)
+}
+
 /// A list of who may operate a machine, as towa-api takes it.
 pub fn shared_with(principals: &[String], project: bool) -> Value {
     let mut list: Vec<&str> = principals.iter().map(String::as_str).collect();

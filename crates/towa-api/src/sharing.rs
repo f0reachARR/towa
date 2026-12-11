@@ -25,9 +25,17 @@ pub const PROJECT: &str = "project";
 /// The list's name, in a machine's answer and in requests.
 pub const FIELD: &str = "shared_with";
 
-/// A list as stored (JSON text, written by towa only; an unreadable one counts as empty).
+/// A list as stored (JSON text, written by towa only; an unreadable one counts as empty here,
+/// which lets only the egress principal operate, and as shared in `shared`).
 pub fn parse(text: &str) -> Vec<String> {
     serde_json::from_str(text).unwrap_or_default()
+}
+
+/// Whether a stored list shares its tree, for what hands out Credentials (the egress
+/// assembly, towa-broker): an unreadable one counts as shared, so that no personal Credential
+/// goes out on it.
+pub fn shared(text: &str) -> bool {
+    serde_json::from_str::<Vec<String>>(text).map_or(true, |l| !l.is_empty())
 }
 
 pub fn to_text(list: &[String]) -> String {

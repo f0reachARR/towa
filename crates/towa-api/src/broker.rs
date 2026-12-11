@@ -126,7 +126,7 @@ pub async fn resolve(
         node: m.get(0),
         project: m.get(1),
         principal: m.get(2),
-        shared: !crate::sharing::parse(&m.get::<String, _>(4)).is_empty(),
+        shared: crate::sharing::shared(&m.get::<String, _>(4)),
         fields,
     };
     if m.fields.credentials.get(&c.slot).map(String::as_str) != Some(reference)

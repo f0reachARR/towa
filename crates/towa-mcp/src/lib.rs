@@ -168,7 +168,8 @@ pub struct CreateMachine {
     pub egress: Option<Value>,
     /// Who else may operate it: principals (IDs or names), or "project" for everyone in the
     /// project. Omitted or empty, it is personal (the caller's principal alone, which may
-    /// bind its own credentials). A machine made with a machine's token follows its root's.
+    /// bind its own credentials). A machine made with a machine's token follows its root's
+    /// and takes none.
     pub shared_with: Option<Vec<String>>,
 }
 
@@ -416,7 +417,8 @@ impl Towa {
         if let Some(e) = p.egress {
             body["egress"] = e;
         }
-        if let Some(l) = p.shared_with {
+        // An empty list is personal, as omitted; omitted, a machine's token may make one too.
+        if let Some(l) = p.shared_with.filter(|l| !l.is_empty()) {
             body["shared_with"] = json!(l);
         }
         let path = format!("/v1/projects/{}/machines", take!(seg(&p.project)));

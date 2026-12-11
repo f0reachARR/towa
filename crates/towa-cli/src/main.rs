@@ -282,7 +282,7 @@ fn machine(c: &Client, cmd: MachineCmd) -> Value {
             let mut body = json!({"template": template, "name": name,
                                   "desired_state": spelled(if stopped { Desired::Stopped } else { Desired::Running }),
                                   "egress": egress.json(),
-                                  "shared_with": args::shared_with(&shared_with, shared_with_project)});
+                                  "shared_with": args::creation_shared_with(&shared_with, shared_with_project)});
             suspend.fill(&mut body);
             c.post(&format!("/v1/projects/{project}/machines"), body)
         }
