@@ -8,9 +8,9 @@ use tonic::Streaming;
 use tonic::transport::Channel;
 use towa_node_proto::v1::data_client::DataClient;
 use towa_node_proto::v1::{
-    ErrorDetail, ExecAttach, ExecRequest, ExecResponse, ExecStart, FileInfo, OutputStream,
-    ReadFileRequest, StatFileRequest, Tty, WriteFileHeader, WriteFileRequest, exec_exit,
-    exec_request, exec_response, write_file_request,
+    ErrorDetail, ExecAttach, ExecInfo, ExecRequest, ExecResponse, ExecStart, FileInfo,
+    ListExecsRequest, OutputStream, ReadFileRequest, StatFileRequest, Tty, WriteFileHeader,
+    WriteFileRequest, exec_exit, exec_request, exec_response, write_file_request,
 };
 
 use ed25519_dalek::SigningKey;
@@ -349,4 +349,21 @@ pub async fn stat_file(
         .await
         .map_err(status_error)?
         .into_inner())
+}
+
+pub async fn list_execs(data: &mut Data, machine: &str) -> Result<Vec<ExecInfo>, ErrorDetail> {
+    let req = authorized(
+        data,
+        machine,
+        ListExecsRequest {
+            machine_id: machine.into(),
+        },
+    );
+    Ok(data
+        .client
+        .list_execs(req)
+        .await
+        .map_err(status_error)?
+        .into_inner()
+        .execs)
 }

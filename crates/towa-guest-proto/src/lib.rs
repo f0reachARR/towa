@@ -12,6 +12,8 @@ pub mod capability {
     pub const EXEC: &str = "exec";
     pub const EXEC_TTY: &str = "exec.tty";
     pub const FILES: &str = "files";
+    /// ListExecs: the running execs and the finished ones kept.
+    pub const EXEC_LIST: &str = "exec.list";
     pub const CONFIGURE: &str = "configure";
     /// Configures the guest's network, DNS, kanata's CA and placeholders (stage 1e).
     pub const EGRESS: &str = "egress";

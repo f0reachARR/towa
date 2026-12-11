@@ -12,6 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,6 +27,10 @@ const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/s
 
 /// The most bytes in one output chunk.
 pub const CHUNK: usize = 64 * 1024;
+
+/// The most bytes of an exec's argv kept for the listing: 256 kept execs with long `sh -c`
+/// lines would otherwise make one answer larger than a gRPC message may be.
+pub const LISTED_ARGV_BYTES: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -90,6 +95,47 @@ pub struct Spec {
     pub term: String,
 }
 
+/// What the listing says of an exec.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Info {
+    pub id: String,
+    /// At most [`LISTED_ARGV_BYTES`] of it.
+    pub argv: Vec<String>,
+    pub argv_truncated: bool,
+    pub tty: bool,
+    /// As the start named it (empty: the agent's own user).
+    pub user: String,
+    /// Where it was started.
+    pub cwd: String,
+    /// Milliseconds since the epoch, by the guest's clock.
+    pub started_ms: i64,
+    /// Set once it exited and its output is in the buffers.
+    pub exit: Option<Exit>,
+    /// The end of each stream: what the process has written to it so far.
+    pub stdout_end: u64,
+    pub stderr_end: u64,
+}
+
+/// `argv` within `max` bytes, and whether some was cut.
+fn capped(argv: &[String], max: usize) -> (Vec<String>, bool) {
+    let mut left = max;
+    let mut out = Vec::new();
+    for a in argv {
+        if a.len() <= left {
+            left -= a.len();
+            out.push(a.clone());
+            continue;
+        }
+        let mut end = left;
+        while !a.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push(a[..end].to_owned());
+        return (out, true);
+    }
+    (out, false)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TtySize {
     pub rows: u16,
@@ -112,6 +158,8 @@ struct Shared {
     /// Added to every exec's environment (Configure: placeholders and the like); the exec's own
     /// variables win.
     extra_env: Mutex<HashMap<String, String>>,
+    /// The order execs started in, for the listing (the guest's clock may go back).
+    next_seq: AtomicU64,
 }
 
 #[derive(Default)]
@@ -129,6 +177,7 @@ impl Execs {
                 config,
                 table: Mutex::default(),
                 extra_env: Mutex::default(),
+                next_seq: AtomicU64::new(0),
             }),
         }
     }
@@ -142,11 +191,21 @@ impl Execs {
         self.shared.table.lock().unwrap().execs.get(id).cloned()
     }
 
+    /// Every exec the table holds, running or finished and kept, the newest first.
+    pub fn list(&self) -> Vec<Info> {
+        let mut execs: Vec<Arc<Exec>> = {
+            let table = self.shared.table.lock().unwrap();
+            table.execs.values().cloned().collect()
+        };
+        execs.sort_by_key(|e| std::cmp::Reverse(e.seq));
+        execs.iter().map(|e| e.info()).collect()
+    }
+
     pub fn start(&self, spec: Spec) -> Result<Arc<Exec>, ErrorDetail> {
         let Some(program) = spec.argv.first() else {
             return Err(error(ErrorKind::InvalidArgument, "argv is empty"));
         };
-        let (mut cmd, pty) = self.command(program, &spec)?;
+        let (mut cmd, pty, cwd) = self.command(program, &spec)?;
 
         let mut child = cmd.spawn().map_err(|e| {
             error(
@@ -162,8 +221,17 @@ impl Execs {
         let stderr = child.stderr.take();
         let cap = self.shared.config.buffer_bytes;
         let (changed, _) = watch::channel(());
+        let (argv, argv_truncated) = capped(&spec.argv, LISTED_ARGV_BYTES);
         let exec = Arc::new(Exec {
             id: uuid::Uuid::new_v4().to_string(),
+            seq: self.shared.next_seq.fetch_add(1, Ordering::Relaxed),
+            started: Started {
+                argv,
+                argv_truncated,
+                user: spec.user.clone(),
+                cwd,
+                ms: now_ms(),
+            },
             pid,
             state: Mutex::new(State {
                 out: [Ring::new(cap), Ring::new(cap)],
@@ -187,12 +255,12 @@ impl Execs {
     }
 
     /// The command for `spec`, as `user` in its directory and environment, with pipes or a PTY
-    /// (also given back) for its input and output.
+    /// (also given back) for its input and output, and the directory.
     fn command(
         &self,
         program: &str,
         spec: &Spec,
-    ) -> Result<(Command, Option<Arc<Pty>>), ErrorDetail> {
+    ) -> Result<(Command, Option<Arc<Pty>>, String), ErrorDetail> {
         let user = if spec.user.is_empty() {
             None
         } else {
@@ -239,7 +307,7 @@ impl Execs {
         }
         cmd.envs(self.shared.extra_env.lock().unwrap().iter());
         cmd.envs(&spec.env);
-        Ok((cmd, pty))
+        Ok((cmd, pty, cwd))
     }
 
     /// Kills every exec still running, with what it started. For a machine
@@ -381,8 +449,27 @@ async fn pump_pty(exec: Arc<Exec>, pty: Arc<Pty>) {
     }
 }
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// How an exec was started, for the listing.
+struct Started {
+    argv: Vec<String>,
+    argv_truncated: bool,
+    user: String,
+    cwd: String,
+    ms: i64,
+}
+
 pub struct Exec {
     id: String,
+    /// Its place in the order execs started in.
+    seq: u64,
+    started: Started,
     /// Also the process group.
     pid: i32,
     state: Mutex<State>,
@@ -401,6 +488,23 @@ struct State {
 impl Exec {
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    pub fn info(&self) -> Info {
+        let st = self.state.lock().unwrap();
+        let s = &self.started;
+        Info {
+            id: self.id.clone(),
+            argv: s.argv.clone(),
+            argv_truncated: s.argv_truncated,
+            tty: self.pty.is_some(),
+            user: s.user.clone(),
+            cwd: s.cwd.clone(),
+            started_ms: s.ms,
+            exit: st.exit,
+            stdout_end: st.out[0].end(),
+            stderr_end: st.out[1].end(),
+        }
     }
 
     /// Reads from the given positions on. A position past what the stream
@@ -716,6 +820,73 @@ mod tests {
         let c = run_to_exit(&execs, &["printf", "0123456789abcdef"]).await;
         assert!(execs.get(b.id()).is_none());
         assert!(execs.get(c.id()).is_some());
+    }
+
+    #[tokio::test]
+    async fn the_listing_has_running_and_kept_execs_newest_first() {
+        let execs = Execs::new(Config {
+            keep_finished: 2,
+            ..Default::default()
+        });
+        assert!(execs.list().is_empty());
+        let gone = run_to_exit(&execs, &["true"]).await;
+        let a = run_to_exit(&execs, &["sh", "-c", "printf 12345; printf ab >&2; exit 4"]).await;
+        let b = run_to_exit(&execs, &["sh", "-c", "kill -TERM $$"]).await;
+        // Running, in a terminal of its own, with output so far.
+        let c = execs
+            .start(Spec {
+                argv: vec!["sh".into(), "-c".into(), "echo ready; exec cat".into()],
+                cwd: "/".into(),
+                tty: Some(TtySize { rows: 24, cols: 80 }),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut r = c.reader(0, 0).unwrap();
+        let mut seen = 0;
+        while seen < 7 {
+            match r.next().await {
+                Some(Event::Output { data, .. }) => seen += data.len(),
+                other => panic!("{other:?}"),
+            }
+        }
+        let list = execs.list();
+        let ids: Vec<&str> = list.iter().map(|i| i.id.as_str()).collect();
+        // The oldest finished one is forgotten (two are kept).
+        assert_eq!(
+            ids,
+            [c.id(), b.id(), a.id()],
+            "{list:?} (not {})",
+            gone.id()
+        );
+
+        let (ci, bi, ai) = (&list[0], &list[1], &list[2]);
+        assert!(ci.tty && ci.exit.is_none());
+        assert_eq!(ci.cwd, "/");
+        // "ready" and the terminal's line end.
+        assert_eq!((ci.stdout_end, ci.stderr_end), (7, 0));
+        assert_eq!(bi.exit, Some(Exit::Signal(libc::SIGTERM)));
+        assert_eq!(ai.exit, Some(Exit::Code(4)));
+        assert_eq!((ai.stdout_end, ai.stderr_end), (5, 2));
+        assert_eq!(ai.argv[2], "printf 12345; printf ab >&2; exit 4");
+        assert!(!ai.tty && !ai.argv_truncated);
+        assert!(ai.started_ms > 0 && ai.started_ms <= ci.started_ms);
+        // The end is where reading on from would start: nothing there yet.
+        let mut r = a.reader(ai.stdout_end, ai.stderr_end).unwrap();
+        assert_eq!(r.next().await, Some(Event::Exit(Exit::Code(4))));
+        c.signal(libc::SIGKILL).unwrap();
+    }
+
+    #[test]
+    fn a_long_argv_is_cut_for_the_listing() {
+        let argv = vec!["sh".to_string(), "-c".into(), "é".repeat(10)];
+        assert_eq!(capped(&argv, 100), (argv.clone(), false));
+        // Seven bytes left for the last: three of its two-byte letters.
+        let (got, cut) = capped(&argv, 2 + 2 + 7);
+        assert!(cut);
+        assert_eq!(got, ["sh", "-c", "ééé"]);
+        let (got, cut) = capped(&argv, 1);
+        assert!(cut);
+        assert_eq!(got, ["s"]);
     }
 
     #[tokio::test]

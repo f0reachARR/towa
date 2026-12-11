@@ -27,6 +27,7 @@ impl Node {
                 capability::IMAGE_COMMIT,
                 capability::DATA_EXEC_TTY,
                 capability::DATA_FILES,
+                capability::DATA_EXEC_LIST,
             ]
             .into_iter()
             .chain(

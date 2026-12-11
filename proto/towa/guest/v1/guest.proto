@@ -27,6 +27,8 @@ service Guest {
   rpc ReadFile(ReadFileRequest) returns (stream FileChunk);
   rpc WriteFile(stream WriteFileRequest) returns (WriteFileResponse);
   rpc StatFile(StatFileRequest) returns (FileInfo);
+  // 動いている exec と、残している終わった exec。capabilities に "exec.list" を申告したゲストだけ。
+  rpc ListExecs(ListExecsRequest) returns (ListExecsResponse);
 
   // ファイルシステムを書き出してから電源を切る。開いている exec の流れは、プロセスを止める前に切る
   // （towa-node は、マシンの停止で終わった流れを GUEST_UNREACHABLE として上位層に返す）。
@@ -244,4 +246,31 @@ enum FileKind {
   FILE_KIND_DIRECTORY = 2;
   FILE_KIND_SYMLINK = 3;
   FILE_KIND_OTHER = 4;
+}
+
+message ListExecsRequest {}
+
+message ListExecsResponse {
+  repeated ExecInfo execs = 1;       // 新しく始めたものから。
+}
+
+message ExecInfo {
+  string exec_id = 1;
+  // start の argv。長いものは切り詰める（argv_truncated）。
+  repeated string argv = 2;
+  bool argv_truncated = 3;
+  bool tty = 4;
+  string user = 5;                   // start の user（towa-node が埋めたもの）。空なら towa-guest-agent と同じユーザー。
+  string cwd = 6;                    // 実際に動かしたディレクトリ。
+  ExecState state = 7;
+  ExecExit exit = 8;                 // state が EXITED のときだけ。
+  int64 started_ms = 9;              // 始めた時刻（UNIX の ms）。ゲストの時計による。
+  uint64 stdout_end = 10;            // stdout にこれまで書いたバイト数（次に書く位置）。
+  uint64 stderr_end = 11;
+}
+
+enum ExecState {
+  EXEC_STATE_UNSPECIFIED = 0;
+  EXEC_STATE_RUNNING = 1;
+  EXEC_STATE_EXITED = 2;             // プロセスが終わり、出力をバッファに入れ終えた。
 }

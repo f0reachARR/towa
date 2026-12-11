@@ -1,6 +1,6 @@
 // データプレーン：マシンの中の操作。上位層が towa-api の発行した短い期限のトークンで直接つなぐ。
 // トークンは gRPC のメタデータ "authorization: Bearer <token>" で渡す（docs/design/machine-ops.md）。
-// 段階 1d で PTY セッションとファイルを加えた。ポートの転送はまだない。
+// 段階 1d で PTY セッションとファイルを加えた。exec の一覧はそのあとに加えた。ポートの転送はまだない。
 syntax = "proto3";
 
 package towa.node.v1;
@@ -14,6 +14,9 @@ service Data {
   // 最初のメッセージが header、続けて data。一時ファイルに書いてから rename する。
   rpc WriteFile(stream WriteFileRequest) returns (WriteFileResponse);
   rpc StatFile(StatFileRequest) returns (FileInfo);
+  // マシンの exec の一覧：動いているものと、残している終わったもの。新しく始めたものから。
+  // exec の操作と同じトークン（exec）で呼べる。ほかの人が始めた exec も含む。
+  rpc ListExecs(ListExecsRequest) returns (ListExecsResponse);
 }
 
 message ExecRequest {
@@ -146,4 +149,34 @@ enum FileKind {
   FILE_KIND_DIRECTORY = 2;
   FILE_KIND_SYMLINK = 3;
   FILE_KIND_OTHER = 4;
+}
+
+message ListExecsRequest {
+  string machine_id = 1;
+}
+
+message ListExecsResponse {
+  repeated ExecInfo execs = 1;
+}
+
+message ExecInfo {
+  string exec_id = 1;
+  repeated string argv = 2;
+  bool argv_truncated = 3;           // argv が長いので切り詰めた。
+  bool tty = 4;
+  string user = 5;                   // exec を始めたときの user（省いたなら Image の既定のユーザー）。
+  string cwd = 6;
+  ExecState state = 7;
+  ExecExit exit = 8;                 // state が EXITED のときだけ。
+  int64 started_ms = 9;              // 始めた時刻（UNIX の ms）。マシンの中の時計による。
+  // それぞれの流れの末尾の位置。attach の stdout_offset、stderr_offset にこれを渡すと、
+  // これから書かれる出力だけを読む。
+  uint64 stdout_end = 10;
+  uint64 stderr_end = 11;
+}
+
+enum ExecState {
+  EXEC_STATE_UNSPECIFIED = 0;
+  EXEC_STATE_RUNNING = 1;
+  EXEC_STATE_EXITED = 2;
 }

@@ -6,7 +6,7 @@ use std::time::Duration;
 use tonic::transport::Channel;
 use towa_node_proto::v1::data_client::DataClient;
 use towa_node_proto::v1::{
-    CloseStdin, ErrorKind, ExecStart, FileKind, Resize, Signal, exec_exit, exec_request,
+    CloseStdin, ErrorKind, ExecStart, ExecState, FileKind, Resize, Signal, exec_exit, exec_request,
     write_file_request,
 };
 
@@ -341,4 +341,68 @@ pub async fn files_are_written_whole_and_read_in_parts(data: &mut Data, m: &str)
     let mut s = open(data, start(m, &["rm", "-r", &dir])).await.unwrap();
     s.started().await;
     s.read_to_exit().await;
+}
+
+/// The listing has the running execs and the finished ones kept, the newest first, with
+/// where each stream ends: attaching from there reads only what comes next. The machine may
+/// hold other execs (from the other cases).
+pub async fn execs_are_listed_newest_first(data: &mut Data, m: &str) {
+    let mut s = open(
+        data,
+        start(m, &["sh", "-c", "printf done; printf e >&2; exit 5"]),
+    )
+    .await
+    .unwrap();
+    let done = s.started().await;
+    s.read_to_exit().await;
+    let mut s = open(
+        data,
+        exec_request::Msg::Start(ExecStart {
+            machine_id: m.into(),
+            argv: vec!["sh".into(), "-c".into(), "echo ready; exec cat".into()],
+            cwd: "/".into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let running = s.started().await;
+    s.read_until(|r| r.stdout_text() == "ready\n").await;
+    // Left without closing stdin: it runs on.
+    drop(s);
+
+    let list = list_execs(data, m).await.unwrap();
+    let at = |id: &str| list.iter().position(|i| i.exec_id == id);
+    let (r, d) = (at(&running).unwrap(), at(&done).unwrap());
+    assert!(r < d, "the newest first: {list:?}");
+    let (ri, di) = (&list[r], &list[d]);
+    assert_eq!(ri.state(), ExecState::Running);
+    assert!(ri.exit.is_none() && !ri.tty);
+    assert_eq!(ri.argv, ["sh", "-c", "echo ready; exec cat"]);
+    assert_eq!(ri.cwd, "/");
+    assert_eq!((ri.stdout_end, ri.stderr_end), (6, 0));
+    assert!(ri.started_ms >= di.started_ms && di.started_ms > 0);
+    assert_eq!(di.state(), ExecState::Exited);
+    assert_eq!(
+        di.exit.as_ref().unwrap().status,
+        Some(exec_exit::Status::Code(5))
+    );
+    assert_eq!((di.stdout_end, di.stderr_end), (4, 1));
+
+    // Back by the listed id, from the listed end: only what comes after.
+    let mut s = open(data, attach(m, &running, ri.stdout_end, ri.stderr_end))
+        .await
+        .unwrap();
+    s.stdin("after\n").await;
+    let r = s.read_until(|r| r.stdout_text() == "after\n").await;
+    assert_contiguous(&r.stdout, 6);
+    s.send(exec_request::Msg::CloseStdin(CloseStdin {})).await;
+    assert_eq!(
+        s.read_to_exit().await.exit,
+        Some(exec_exit::Status::Code(0))
+    );
+    let list = list_execs(data, m).await.unwrap();
+    let ri = list.iter().find(|i| i.exec_id == running).unwrap();
+    assert_eq!(ri.state(), ExecState::Exited);
+    assert_eq!(ri.stdout_end, 12);
 }

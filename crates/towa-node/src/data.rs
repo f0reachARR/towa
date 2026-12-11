@@ -22,9 +22,10 @@ use towa_guest_proto::v1::guest_client::GuestClient;
 use towa_node_proto::data_token;
 use towa_node_proto::v1::data_server::{self, DataServer};
 use towa_node_proto::v1::{
-    ErrorDetail, ErrorKind, ExecExit, ExecRequest, ExecResponse, ExecStarted, FileChunk, FileInfo,
-    Output, ReadFileRequest, Resize, Signal, StatFileRequest, Tty, WriteFileRequest,
-    WriteFileResponse, exec_exit, exec_request, exec_response, write_file_request,
+    ErrorDetail, ErrorKind, ExecExit, ExecInfo, ExecRequest, ExecResponse, ExecStarted, FileChunk,
+    FileInfo, ListExecsRequest, ListExecsResponse, Output, ReadFileRequest, Resize, Signal,
+    StatFileRequest, Tty, WriteFileRequest, WriteFileResponse, exec_exit, exec_request,
+    exec_response, write_file_request,
 };
 
 use crate::node::Node;
@@ -225,6 +226,32 @@ fn to_guest(msg: exec_request::Msg) -> guest::exec_request::Msg {
     }
 }
 
+fn from_guest_exit(e: guest::ExecExit) -> ExecExit {
+    ExecExit {
+        status: e.status.map(|s| match s {
+            guest::exec_exit::Status::Code(c) => exec_exit::Status::Code(c),
+            guest::exec_exit::Status::Signal(s) => exec_exit::Status::Signal(s),
+        }),
+    }
+}
+
+fn from_guest_exec_info(i: guest::ExecInfo) -> ExecInfo {
+    ExecInfo {
+        exec_id: i.exec_id,
+        argv: i.argv,
+        argv_truncated: i.argv_truncated,
+        tty: i.tty,
+        user: i.user,
+        cwd: i.cwd,
+        // The states are numbered alike in both protocols.
+        state: i.state,
+        exit: i.exit.map(from_guest_exit),
+        started_ms: i.started_ms,
+        stdout_end: i.stdout_end,
+        stderr_end: i.stderr_end,
+    }
+}
+
 fn from_guest_response(r: guest::ExecResponse) -> Option<ExecResponse> {
     use guest::exec_response::Msg as G;
     let msg = match r.msg? {
@@ -235,12 +262,7 @@ fn from_guest_response(r: guest::ExecResponse) -> Option<ExecResponse> {
             offset: o.offset,
             data: o.data,
         }),
-        G::Exit(e) => exec_response::Msg::Exit(ExecExit {
-            status: e.status.map(|s| match s {
-                guest::exec_exit::Status::Code(c) => exec_exit::Status::Code(c),
-                guest::exec_exit::Status::Signal(s) => exec_exit::Status::Signal(s),
-            }),
-        }),
+        G::Exit(e) => exec_response::Msg::Exit(from_guest_exit(e)),
     };
     Some(ExecResponse { msg: Some(msg) })
 }
@@ -495,5 +517,29 @@ impl data_server::Data for DataService {
             .map_err(from_guest)?
             .into_inner();
         Ok(Response::new(from_guest_info(info)))
+    }
+
+    /// Every exec of the machine, whoever started it: whoever may attach to an exec by its id
+    /// may list them.
+    async fn list_execs(
+        &self,
+        req: Request<ListExecsRequest>,
+    ) -> Result<Response<ListExecsResponse>, Status> {
+        let metadata = req.metadata().clone();
+        let r = req.into_inner();
+        self.authorize(&metadata, &r.machine_id, data_token::Op::Exec)?;
+        let _opened = self.open(&r.machine_id)?;
+        let (mut client, _) = self
+            .guest(&r.machine_id, Some(towa_guest_proto::capability::EXEC_LIST))
+            .await?;
+        let execs = client
+            .list_execs(guest::ListExecsRequest {})
+            .await
+            .map_err(from_guest)?
+            .into_inner()
+            .execs;
+        Ok(Response::new(ListExecsResponse {
+            execs: execs.into_iter().map(from_guest_exec_info).collect(),
+        }))
     }
 }

@@ -69,6 +69,13 @@ async fn closing_the_sending_side_does_not_end_the_exec() {
 }
 
 #[tokio::test]
+async fn execs_are_listed_newest_first() {
+    let mut h = Harness::new().await;
+    running_machine(&mut h, "m").await;
+    cases::execs_are_listed_newest_first(&mut h.data, "m").await;
+}
+
+#[tokio::test]
 async fn exec_rejects_bad_requests() {
     let mut h = Harness::new().await;
     running_machine(&mut h, "m").await;
@@ -103,6 +110,8 @@ async fn stopping_the_machine_ends_its_streams_and_execs() {
         .err()
         .unwrap();
     assert_eq!(e.kind(), ErrorKind::ExecNotFound);
+    // And the listing starts empty again.
+    assert!(list_execs(&mut h.data, "m").await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -257,6 +266,25 @@ async fn the_data_plane_takes_only_tokens_meant_for_it() {
     );
     let e = status_error(h.data.client.stat_file(req).await.err().unwrap());
     assert_eq!(e.kind(), ErrorKind::Unauthenticated);
+    // The listing of execs needs "exec", as attaching does.
+    let files_only = sign(&key, &Claims::new("m", &node, &[Op::Files], now, 60_000));
+    let mut req = tonic::Request::new(towa_node_proto::v1::ListExecsRequest {
+        machine_id: "m".into(),
+    });
+    req.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {files_only}").parse().unwrap(),
+    );
+    let e = status_error(h.data.client.list_execs(req).await.err().unwrap());
+    assert_eq!(e.kind(), ErrorKind::Unauthenticated);
+    let mut req = tonic::Request::new(towa_node_proto::v1::ListExecsRequest {
+        machine_id: "m".into(),
+    });
+    req.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {exec_only}").parse().unwrap(),
+    );
+    h.data.client.list_execs(req).await.unwrap();
 
     // A stream opened before its token expired stays open past it.
     let short = sign(&key, &Claims::new("m", &node, &[Op::Exec], now, 1));

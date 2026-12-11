@@ -8,11 +8,12 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 use towa_guest_proto::v1::guest_server::{self, GuestServer};
 use towa_guest_proto::v1::{
-    ConfigureRequest, ConfigureResponse, ErrorDetail, ErrorKind, ExecExit, ExecRequest,
-    ExecResponse, ExecStarted, FileChunk, FileInfo, HelloRequest, HelloResponse,
-    NotifyRestoredRequest, NotifyRestoredResponse, Output, OutputStream, ReadFileRequest,
-    ShutdownRequest, ShutdownResponse, StatFileRequest, Tty, WriteFileRequest, WriteFileResponse,
-    exec_exit, exec_request, exec_response, write_file_request,
+    ConfigureRequest, ConfigureResponse, ErrorDetail, ErrorKind, ExecExit, ExecInfo, ExecRequest,
+    ExecResponse, ExecStarted, ExecState, FileChunk, FileInfo, HelloRequest, HelloResponse,
+    ListExecsRequest, ListExecsResponse, NotifyRestoredRequest, NotifyRestoredResponse, Output,
+    OutputStream, ReadFileRequest, ShutdownRequest, ShutdownResponse, StatFileRequest, Tty,
+    WriteFileRequest, WriteFileResponse, exec_exit, exec_request, exec_response,
+    write_file_request,
 };
 
 use crate::exec::{self, Event, Execs, Exit};
@@ -64,6 +65,35 @@ fn invalid(message: &str) -> Status {
     ErrorDetail::new(ErrorKind::InvalidArgument, message).into()
 }
 
+fn exit_message(exit: Exit) -> ExecExit {
+    ExecExit {
+        status: Some(match exit {
+            Exit::Code(c) => exec_exit::Status::Code(c),
+            Exit::Signal(s) => exec_exit::Status::Signal(s),
+        }),
+    }
+}
+
+fn exec_info(i: exec::Info) -> ExecInfo {
+    ExecInfo {
+        exec_id: i.id,
+        argv: i.argv,
+        argv_truncated: i.argv_truncated,
+        tty: i.tty,
+        user: i.user,
+        cwd: i.cwd,
+        state: if i.exit.is_some() {
+            ExecState::Exited
+        } else {
+            ExecState::Running
+        } as i32,
+        exit: i.exit.map(exit_message),
+        started_ms: i.started_ms,
+        stdout_end: i.stdout_end,
+        stderr_end: i.stderr_end,
+    }
+}
+
 fn response(ev: Event) -> ExecResponse {
     let msg = match ev {
         Event::Output {
@@ -78,12 +108,7 @@ fn response(ev: Event) -> ExecResponse {
             offset,
             data,
         }),
-        Event::Exit(exit) => exec_response::Msg::Exit(ExecExit {
-            status: Some(match exit {
-                Exit::Code(c) => exec_exit::Status::Code(c),
-                Exit::Signal(s) => exec_exit::Status::Signal(s),
-            }),
-        }),
+        Event::Exit(exit) => exec_response::Msg::Exit(exit_message(exit)),
     };
     ExecResponse { msg: Some(msg) }
 }
@@ -103,7 +128,9 @@ fn tty_size(t: &Tty) -> exec::TtySize {
 /// What this agent can do, for towa-node to check before asking.
 pub const CAPABILITIES: &[&str] = {
     use towa_guest_proto::capability::*;
-    &[EXEC, EXEC_TTY, FILES, CONFIGURE, EGRESS, RESTORE, IDENTITY]
+    &[
+        EXEC, EXEC_TTY, EXEC_LIST, FILES, CONFIGURE, EGRESS, RESTORE, IDENTITY,
+    ]
 };
 
 #[tonic::async_trait]
@@ -406,6 +433,14 @@ impl guest_server::Guest for GuestService {
 
     async fn stat_file(&self, req: Request<StatFileRequest>) -> Result<Response<FileInfo>, Status> {
         Ok(Response::new(crate::files::stat(&req.into_inner().path)?))
+    }
+
+    async fn list_execs(
+        &self,
+        _req: Request<ListExecsRequest>,
+    ) -> Result<Response<ListExecsResponse>, Status> {
+        let execs = self.execs.list().into_iter().map(exec_info).collect();
+        Ok(Response::new(ListExecsResponse { execs }))
     }
 
     async fn shutdown(

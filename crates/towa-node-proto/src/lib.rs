@@ -64,6 +64,8 @@ pub mod capability {
     pub const DATA_EXEC_TTY: &str = "data.exec.tty";
     /// The node: files on the data plane.
     pub const DATA_FILES: &str = "data.files";
+    /// The node: ListExecs on the data plane.
+    pub const DATA_EXEC_LIST: &str = "data.exec.list";
     /// The node: kanata is configured (stage 1e).
     pub const EGRESS: &str = "egress";
     /// A runtime class: machines with managed egress.
@@ -112,6 +114,17 @@ pub mod v1 {
                 | ErrorKind::SourceUnavailable => Code::Unavailable,
                 ErrorKind::RevisionExpired => Code::OutOfRange,
                 ErrorKind::Internal | ErrorKind::Unspecified => Code::Internal,
+            }
+        }
+    }
+
+    impl ExecState {
+        /// How clients (the CLI, towa-mcp) spell it.
+        pub fn name(self) -> &'static str {
+            match self {
+                ExecState::Running => "running",
+                ExecState::Exited => "exited",
+                ExecState::Unspecified => "unknown",
             }
         }
     }
