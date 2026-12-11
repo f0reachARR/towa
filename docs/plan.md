@@ -331,9 +331,11 @@ towa-broker と towa-mcp を先に作り、その上に、マシンの中のエ�
 - towa-api がマシンの外で GitHub App の device flow を行い、得たトークンを Credential の値として封じて置き、期限の前に towa-api が更新する（[マシンの外でのログイン](design/logins.md)）。マシンの中では、アクセストークンのプレースホルダーを使う。device flow をマシンの中で行うと、本物の `device_code` がゲストに入るため、外で行う（2026-12-11 に決めた）。
 - 完了条件：利用者がブラウザでコードを入れるとログインが終わり、マシンの中から本物のトークンを持たずに GitHub の API を使えること。期限が来る前に更新され、使い続けられること（e2e では偽の GitHub を使う）。
 
-#### 2h：マシンの中での OAuth のログイン
+#### 2h：外の broker への約束と API
 
-- kanata の `Rewrite`（交換）に答える towa-broker。マシンの中で Claude Code が PKCE のログインと更新を行い、towa-broker が本物のトークンとプレースホルダーを入れ替える。ログインは、個人のマシンなら本人の、共有のマシンなら Project の共有の Credential に入る。共有の木の commit から作った個人のマシンでログインする場合の扱いも、ここで決める（[マシンを操作できる人](design/sharing.md#防がないこと)）。
+- マシンの中での OAuth のログイン（Claude Code の PKCE と kanata の `Rewrite`）は、別のリポジトリの broker が受け持つ。ログインは `ref` とマシンの組ごとに持つ。towa は、その broker が頼ってよい約束と、broker が呼ぶ gRPC の API（towa-api の `Watch` と `Check`）を用意する。broker は、secret source ごとに登録したクライアント証明書でつなぎ、自分の source の `ref` だけを見る（[外の broker への約束と API](design/broker-api.md)。2026-12-11 に決めた）。
+- 共有の木の commit から作った個人のマシンでのログインは、防がずに文書に書く。towa には、Image の中身を信頼できるかを判断する手段がない（[マシンを操作できる人](design/sharing.md#防がないこと)）。
+- 完了条件：broker 役のテスト用のクライアントが、自分の source の取り消し、結びつけが外れたこと、マシンの削除を `Watch` で順に受け取り、つなぎ直したときにカーソルから読み直せること。`Check` が towa-broker と同じ判定を返すこと。ほかの source の変更と、登録のない証明書は見えないこと。
 
 #### 2h より後
 

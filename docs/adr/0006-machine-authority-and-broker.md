@@ -101,3 +101,8 @@ towa-broker は、kanata の broker v2 の `Resolve` を実装する別のプロ
 
 - マシンのトークンの持ち主は、マシンごとに作る Principal（種類 `machine`）にした。権限の元は egress の Principal のままなので、届く範囲は変わらない。上位層のサービスの委任のトークンと同じ形になり、イベントの持ち主の欄にマシンが出て、Principal を無効にすればトークンも止まる。実装の途中では持ち主も egress の Principal にしていたが、IAM の考え方（誰の権限で、誰が動いたか）に合わせて改めた。マシンの Principal に Project の役割を与えて権限の元にする形は取らない。子が誰のために働くのかが利用者から切り離され、利用者が Project を抜けても動き続けてしまうためである（ADR 5）。
 - マシンの中のエージェントが子と話す経路は、towa-mcp の exec にした。ノードのデータプレーンの宛先はホストの中の名前で、ゲストからは届かないためである。
+
+2026-12-11、この ADR の範囲外にしていた OAuth のトークンの交換（kanata の `Rewrite`）を、towa の外の broker が受け持つことにした（[外の broker への約束と API](../design/broker-api.md)）。
+
+- towa-broker は `Rewrite` を実装しない（`UNIMPLEMENTED` のまま）。マシンの中でのログインは、別のリポジトリの broker が、`ref` とマシンの組ごとに持つ。
+- towa は、外の broker が呼ぶ gRPC の API（`Watch` と `Check`）を towa-api に足し、ログインを忘れるべき時と、割り当てを確かめ直す手段を渡す。
