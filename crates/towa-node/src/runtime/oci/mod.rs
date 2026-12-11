@@ -31,7 +31,7 @@ mod registry;
 mod unpack;
 
 use ext4::make_ext4;
-use registry::{ConfigFile, Registry};
+use registry::{Blob, ConfigFile, Registry};
 pub use unpack::Budget;
 use unpack::unpack;
 
@@ -134,59 +134,8 @@ impl Fetch for Oci {
             dir.file_name().unwrap().to_string_lossy()
         ));
         let result = async {
-            let at = dir.join("config");
-            reg.blob(&config.digest, &at, &mut |_| {}).await?;
-            let file: ConfigFile =
-                serde_json::from_slice(&std::fs::read(&at).map_err(internal)?)
-                    .map_err(|e| unavailable(true, format!("reading the image's config: {e}")))?;
-            // A plain manifest (not an index) says its platform only here.
-            let mut want = platform.split('/');
-            let (os, arch) = (want.next().unwrap_or(""), want.next().unwrap_or(""));
-            if (!file.os.is_empty() && file.os != os)
-                || (!file.architecture.is_empty() && file.architecture != arch)
-            {
-                return Err(unavailable(
-                    true,
-                    format!(
-                        "the image is for {}/{}, not {platform}",
-                        file.os, file.architecture
-                    ),
-                ));
-            }
-            let user = file.config.user.unwrap_or_default();
-
-            let mut done = 0u64;
-            let mut last = Instant::now();
-            let mut budget = Budget::default();
-            progress(0, total);
-            for layer in &manifest.layers {
-                let at = dir.join("layer");
-                reg.blob(&layer.digest, &at, &mut |n| {
-                    done += n;
-                    if last.elapsed() >= PROGRESS_EVERY {
-                        last = Instant::now();
-                        progress(done, total);
-                    }
-                })
-                .await?;
-                let (blob, kind, root) = (at.clone(), layer.media_type.clone(), rootfs.clone());
-                let (r, b) = tokio::task::spawn_blocking(move || {
-                    let r = unpack(&blob, &kind, &root, &mut budget);
-                    (r, budget)
-                })
-                .await
-                .map_err(internal)?;
-                budget = b;
-                r.map_err(|e| {
-                    let what = format!("unpacking {}: {e}", layer.digest);
-                    if e.kind() == std::io::ErrorKind::InvalidData {
-                        unavailable(true, what)
-                    } else {
-                        internal(what)
-                    }
-                })?;
-                let _ = std::fs::remove_file(&at);
-            }
+            let user = read_config(&mut reg, &config, &dir, &platform).await?;
+            pull_layers(&mut reg, &manifest.layers, &dir, &rootfs, total, progress).await?;
             progress(total, total);
             let (root, to) = (rootfs.clone(), ext4.clone());
             tokio::task::spawn_blocking(move || make_ext4(&root, &to))
@@ -210,4 +159,77 @@ impl Fetch for Oci {
             }
         }
     }
+}
+
+/// The image's config, into `dir`: the platform it is for checked, and its default user.
+async fn read_config(
+    reg: &mut Registry,
+    config: &Blob,
+    dir: &Path,
+    platform: &str,
+) -> Result<String> {
+    let at = dir.join("config");
+    reg.blob(&config.digest, &at, &mut |_| {}).await?;
+    let file: ConfigFile = serde_json::from_slice(&std::fs::read(&at).map_err(internal)?)
+        .map_err(|e| unavailable(true, format!("reading the image's config: {e}")))?;
+    // A plain manifest (not an index) says its platform only here.
+    let mut want = platform.split('/');
+    let (os, arch) = (want.next().unwrap_or(""), want.next().unwrap_or(""));
+    if (!file.os.is_empty() && file.os != os)
+        || (!file.architecture.is_empty() && file.architecture != arch)
+    {
+        return Err(unavailable(
+            true,
+            format!(
+                "the image is for {}/{}, not {platform}",
+                file.os, file.architecture
+            ),
+        ));
+    }
+    Ok(file.config.user.unwrap_or_default())
+}
+
+/// Downloads the layers one by one into `dir` and lays each over `rootfs`, reporting the bytes
+/// downloaded of `total`.
+async fn pull_layers(
+    reg: &mut Registry,
+    layers: &[Blob],
+    dir: &Path,
+    rootfs: &Path,
+    total: u64,
+    progress: &(dyn Fn(u64, u64) + Send + Sync),
+) -> Result<()> {
+    let mut done = 0u64;
+    let mut last = Instant::now();
+    let mut budget = Budget::default();
+    progress(0, total);
+    for layer in layers {
+        let at = dir.join("layer");
+        reg.blob(&layer.digest, &at, &mut |n| {
+            done += n;
+            if last.elapsed() >= PROGRESS_EVERY {
+                last = Instant::now();
+                progress(done, total);
+            }
+        })
+        .await?;
+        let (blob, kind, root) = (at.clone(), layer.media_type.clone(), rootfs.to_owned());
+        let (r, b) = tokio::task::spawn_blocking(move || {
+            let r = unpack(&blob, &kind, &root, &mut budget);
+            (r, budget)
+        })
+        .await
+        .map_err(internal)?;
+        budget = b;
+        r.map_err(|e| {
+            let what = format!("unpacking {}: {e}", layer.digest);
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                unavailable(true, what)
+            } else {
+                internal(what)
+            }
+        })?;
+        let _ = std::fs::remove_file(&at);
+    }
+    Ok(())
 }
