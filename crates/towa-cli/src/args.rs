@@ -54,6 +54,10 @@ pub enum Cmd {
     /// OAuth Apps to log in to outside the machine (operators write them; stage 2g).
     #[command(subcommand, name = "oauth-app")]
     OauthApp(OauthAppCmd),
+    /// Which brokers outside towa may name a secret source on the source API (operators;
+    /// stage 2h).
+    #[command(subcommand, name = "source-client")]
+    SourceClient(SourceClientCmd),
     /// Runs a command in a machine; stdin, stdout and stderr are relayed.
     /// With --tty, in a terminal of its own.
     Exec {
@@ -662,6 +666,28 @@ pub enum OauthAppCmd {
     },
     Rm {
         name: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SourceClientCmd {
+    /// Writes the registration whole: the brokers' client certificate names, and whether a
+    /// broker on the Unix socket may name it. Its open Watch streams close.
+    Put {
+        /// A secret source of type grpc.
+        source: String,
+        /// A DNS name of a broker's client certificate (again for more).
+        #[arg(long = "name")]
+        names: Vec<String>,
+        /// A broker on the Unix socket may name it.
+        #[arg(long)]
+        unix: bool,
+    },
+    Show {
+        source: String,
+    },
+    Rm {
+        source: String,
     },
 }
 

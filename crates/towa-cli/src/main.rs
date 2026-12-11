@@ -106,6 +106,7 @@ fn run(c: &Client, cmd: Cmd) -> Value {
         Cmd::Grant(cmd) => grant(c, cmd),
         Cmd::Webhook(cmd) => webhook(c, cmd),
         Cmd::OauthApp(cmd) => oauth_app(c, cmd),
+        Cmd::SourceClient(cmd) => source_client(c, cmd),
         Cmd::Exec { machine, tty, argv } => {
             let a = c.access(&machine, &[Op::Exec]);
             runtime().block_on(data::run(a, data::start(&machine, argv, tty), tty))
@@ -456,6 +457,21 @@ fn oauth_app(c: &Client, cmd: OauthAppCmd) -> Value {
         OauthAppCmd::List => c.get("/v1/oauth-apps"),
         OauthAppCmd::Show { name } => c.get(&format!("/v1/oauth-apps/{name}")),
         OauthAppCmd::Rm { name } => c.delete(&format!("/v1/oauth-apps/{name}"), false),
+    }
+}
+
+fn source_client(c: &Client, cmd: SourceClientCmd) -> Value {
+    match cmd {
+        SourceClientCmd::Put {
+            source,
+            names,
+            unix,
+        } => c.put(
+            &format!("/v1/source-clients/{source}"),
+            Some(json!({"names": names, "unix": unix})),
+        ),
+        SourceClientCmd::Show { source } => c.get(&format!("/v1/source-clients/{source}")),
+        SourceClientCmd::Rm { source } => c.delete(&format!("/v1/source-clients/{source}"), false),
     }
 }
 
