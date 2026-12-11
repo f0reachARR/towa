@@ -308,7 +308,12 @@ impl data_server::Data for DataService {
         let opened = self.open(&machine_id)?;
         let mut first = first.expect("matched above");
 
-        let (mut client, default_user) = self.guest(&machine_id, tty.then_some("exec.tty")).await?;
+        let (mut client, default_user) = self
+            .guest(
+                &machine_id,
+                tty.then_some(towa_guest_proto::capability::EXEC_TTY),
+            )
+            .await?;
         if let exec_request::Msg::Start(s) = &mut first
             && s.user.is_empty()
         {
@@ -389,7 +394,9 @@ impl data_server::Data for DataService {
         let r = req.into_inner();
         self.authorize(&metadata, &r.machine_id, data_token::Op::Files)?;
         let opened = self.open(&r.machine_id)?;
-        let (mut client, _) = self.guest(&r.machine_id, Some("files")).await?;
+        let (mut client, _) = self
+            .guest(&r.machine_id, Some(towa_guest_proto::capability::FILES))
+            .await?;
         let mut from = client
             .read_file(guest::ReadFileRequest {
                 path: r.path,
@@ -434,7 +441,9 @@ impl data_server::Data for DataService {
         };
         self.authorize(&metadata, &h.machine_id, data_token::Op::Files)?;
         let _opened = self.open(&h.machine_id)?;
-        let (mut client, default_user) = self.guest(&h.machine_id, Some("files")).await?;
+        let (mut client, default_user) = self
+            .guest(&h.machine_id, Some(towa_guest_proto::capability::FILES))
+            .await?;
         let (tx, rx) = mpsc::channel(4);
         tx.send(guest::WriteFileRequest {
             msg: Some(guest::write_file_request::Msg::Header(
@@ -510,7 +519,9 @@ impl data_server::Data for DataService {
         let r = req.into_inner();
         self.authorize(&metadata, &r.machine_id, data_token::Op::Files)?;
         let _opened = self.open(&r.machine_id)?;
-        let (mut client, _) = self.guest(&r.machine_id, Some("files")).await?;
+        let (mut client, _) = self
+            .guest(&r.machine_id, Some(towa_guest_proto::capability::FILES))
+            .await?;
         let info = client
             .stat_file(guest::StatFileRequest { path: r.path })
             .await
