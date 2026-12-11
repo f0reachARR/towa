@@ -8,12 +8,12 @@ use axum::routing::{get, post};
 use serde_json::{Value, json};
 use sqlx::Row;
 
-use super::egress::{check_fields, fields_from};
 use super::images::{Table, claim_image, node_has_class, node_has_egress, owned, resources};
 use super::{AppState, Begun, Reply, check_name, field, idempotent, opt_field, project};
 use crate::auth::{Caller, Scope};
 use crate::db::now_ms;
 use crate::egress::Network;
+use crate::egress::fields::{check_fields, check_machine_tokens, fields_from};
 use crate::error::{ApiError, ApiResult, Kind};
 use crate::events::{EventKind, emit};
 use crate::ids::new_id;
@@ -521,7 +521,7 @@ async fn create(
             };
             new.machines.insert(id.clone(), m);
             check_fields(&new, &new.machines[&id])?;
-            super::egress::check_machine_tokens(&new, &id, fields)?;
+            check_machine_tokens(&new, &id, fields)?;
             crate::egress::validate(&old, &new, &settings, false)?;
         }
         let r = sqlx::query(
