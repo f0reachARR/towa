@@ -19,7 +19,7 @@ async fn value_for(api: &TestApi, cred: &str, machine: &str) -> Result<String, R
         .await
         .unwrap()
     {
-        Resolved::Value(f) => Ok(String::from_utf8(f[VALUE_FIELD].clone()).unwrap()),
+        Resolved::Value { fields: f, .. } => Ok(String::from_utf8(f[VALUE_FIELD].clone()).unwrap()),
         Resolved::Refused(r) => Err(r),
     }
 }
@@ -338,7 +338,7 @@ async fn owners_register_their_values_and_only_bound_machines_get_them() {
             .await
             .unwrap()
         {
-            Resolved::Value(f) => assert_eq!(
+            Resolved::Value { fields: f, .. } => assert_eq!(
                 f.keys().collect::<Vec<_>>(),
                 ["access_token"],
                 "{name}: the refresh token left towa-broker"

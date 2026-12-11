@@ -65,12 +65,18 @@ crate::str_enum! {
         NoValue = "no-value",
         NotInjected = "no-inject-rule-uses-the-slot",
         Unreadable = "value-unreadable",
+        /// A login's access token past its expiry, not refreshed (docs/design/logins.md).
+        LoginExpired = "login-expired",
     }
 }
 
 pub enum Resolved {
-    /// Field name → value.
-    Value(BTreeMap<String, Vec<u8>>),
+    Value {
+        /// Field name → value.
+        fields: BTreeMap<String, Vec<u8>>,
+        /// When the value stops being valid (a login's access token, UNIX ms); none: never.
+        expires_ms: Option<i64>,
+    },
     Refused(Refusal),
 }
 
@@ -147,26 +153,35 @@ pub async fn resolve(
         Some(f) if !f.is_empty() => f,
         _ => return Ok(Refused(Refusal::NotInjected)),
     };
-    let Some(sealed) = sqlx::query("SELECT sealed FROM credential_values WHERE credential = $1")
-        .bind(reference)
-        .fetch_optional(&mut *conn)
-        .await?
+    // The value and its expiry in one read: a refresh writes both in one transaction.
+    let Some(sealed) = sqlx::query(
+        "SELECT v.sealed, l.access_expires_ms FROM credential_values v \
+         LEFT JOIN credential_logins l ON l.credential = v.credential WHERE v.credential = $1",
+    )
+    .bind(reference)
+    .fetch_optional(&mut *conn)
+    .await?
     else {
         return Ok(Refused(Refusal::NoValue));
     };
+    let expires_ms: Option<i64> = sealed.get(1);
+    if expires_ms.is_some_and(|e| crate::db::now_ms() >= e) {
+        return Ok(Refused(Refusal::LoginExpired));
+    }
     let Ok(plain) = broker.vault.open(reference, &sealed.get::<String, _>(0)) else {
         return Ok(Refused(Refusal::Unreadable));
     };
     let Ok(fields) = serde_json::from_slice::<BTreeMap<String, String>>(&plain) else {
         return Ok(Refused(Refusal::Unreadable));
     };
-    Ok(Resolved::Value(
-        fields
+    Ok(Resolved::Value {
+        fields: fields
             .into_iter()
             .filter(|(k, _)| injected.contains(k))
             .map(|(k, v)| (k, v.into_bytes()))
             .collect(),
-    ))
+        expires_ms,
+    })
 }
 
 /// Only what `usable` reads: the owner's standing and membership.

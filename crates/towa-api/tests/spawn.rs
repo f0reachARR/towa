@@ -124,7 +124,7 @@ async fn a_machine_makes_machines_within_its_own_reach() {
             .await
             .unwrap()
         {
-            Resolved::Value(f) => String::from_utf8(f[VALUE_FIELD].clone()).unwrap(),
+            Resolved::Value { fields: f, .. } => String::from_utf8(f[VALUE_FIELD].clone()).unwrap(),
             Resolved::Refused(r) => panic!("{name}: {r:?}"),
         };
         assert!(token.starts_with("towa_"), "{name}");
@@ -493,7 +493,9 @@ async fn a_machine_makes_machines_within_its_own_reach() {
                     .unwrap()
                     .to_owned();
                 match resolve(&api.db, &test_broker(), &c, &id).await.unwrap() {
-                    Resolved::Value(f) => (id, String::from_utf8(f[VALUE_FIELD].clone()).unwrap()),
+                    Resolved::Value { fields: f, .. } => {
+                        (id, String::from_utf8(f[VALUE_FIELD].clone()).unwrap())
+                    }
                     Resolved::Refused(r) => panic!("{r:?}"),
                 }
             }

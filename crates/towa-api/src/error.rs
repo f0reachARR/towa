@@ -24,6 +24,8 @@ crate::str_enum! {
         EgressInvalid = "EGRESS_INVALID",
         /// A change lets secrets reach more destinations and was not confirmed.
         ReachGrowth = "REACH_GROWTH",
+        /// A service towa-api called for the request (an OAuth App's endpoint) failed.
+        UpstreamFailed = "UPSTREAM_FAILED",
         Internal = "INTERNAL",
     }
 }

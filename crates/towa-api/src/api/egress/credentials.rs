@@ -27,8 +27,28 @@ fn credential_json(r: &sqlx::any::AnyRow) -> Value {
         "slot": r.get::<String, _>("slot"),
         "revoked": r.get::<i64, _>("revoked") != 0,
         "created_ms": r.get::<i64, _>("created_ms"),
+        "login": login_json(r),
     })
 }
+
+/// The Credential's login (stage 2g), when the row was read with it (`WITH_LOGIN`): its app,
+/// whether it still refreshes, and when the access token expires.
+fn login_json(r: &sqlx::any::AnyRow) -> Value {
+    match r.try_get::<Option<String>, _>("login_app").ok().flatten() {
+        Some(app) => json!({
+            "app": app,
+            "state": r.try_get::<Option<String>, _>("login_state").ok().flatten(),
+            "expires_ms": r.try_get::<Option<i64>, _>("login_expires_ms").ok().flatten(),
+            "error": r.try_get::<Option<String>, _>("login_error").ok().flatten(),
+        }),
+        None => Value::Null,
+    }
+}
+
+/// Credentials with their logins' columns.
+const WITH_LOGIN: &str = "SELECT c.*, l.app AS login_app, l.state AS login_state, \
+     l.access_expires_ms AS login_expires_ms, l.last_error AS login_error \
+     FROM credentials c LEFT JOIN credential_logins l ON l.credential = c.id";
 
 /// A slot's ruleset and name: `<ruleset>.<slot>`.
 fn split_slot(slot: &str) -> ApiResult<(String, String)> {
@@ -396,9 +416,11 @@ pub(super) async fn list_credentials(
     State(s): State<AppState>,
     caller: Caller,
 ) -> ApiResult<axum::Json<Value>> {
-    let rows = sqlx::query("SELECT * FROM credentials ORDER BY created_ms")
-        .fetch_all(&s.db.pool)
-        .await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{WITH_LOGIN} ORDER BY c.created_ms"
+    )))
+    .fetch_all(&s.db.pool)
+    .await?;
     let mut out = vec![];
     for r in &rows {
         if may_see(&s, &caller, r).await? {
@@ -413,7 +435,7 @@ pub(super) async fn show_credential(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
-    let r = sqlx::query("SELECT * FROM credentials WHERE id = $1")
+    let r = sqlx::query(sqlx::AssertSqlSafe(format!("{WITH_LOGIN} WHERE c.id = $1")))
         .bind(&id)
         .fetch_optional(&s.db.pool)
         .await?
@@ -466,7 +488,12 @@ pub(super) async fn revoke_credential(
         // Its children were made with it: they stop too (deleting goes down the line the same way).
         crate::auth::end_machine_principal(&mut tx, &m, true).await?;
     }
-    // A value towa held goes with it: nothing can bring it back.
+    // A login's tokens and a value towa held go with it: nothing can bring them back. The
+    // login's row before the value's, the order a refresh takes them in.
+    sqlx::query("DELETE FROM credential_logins WHERE credential = $1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM credential_values WHERE credential = $1")
         .bind(&id)
         .execute(&mut *tx)

@@ -16,6 +16,26 @@ pub mod proto {
 use proto::broker_server::{Broker as BrokerService, BrokerServer};
 use proto::{Resolution, RewriteRequest, RewriteResponse, Target, Value};
 
+fn now_ms() -> i64 {
+    towa_api::db::now_ms()
+}
+
+fn timestamp(ms: i64) -> prost_types::Timestamp {
+    prost_types::Timestamp {
+        seconds: ms.div_euclid(1000),
+        nanos: (ms.rem_euclid(1000) * 1_000_000) as i32,
+    }
+}
+
+/// How long kanata may keep a value: the configured time, never beyond the value's expiry (a
+/// login's access token), so that a refreshed token replaces it in time. Zero: not cached.
+pub fn ttl_until(ttl: Duration, expires_ms: Option<i64>, now_ms: i64) -> Duration {
+    match expires_ms {
+        Some(e) => ttl.min(Duration::from_millis(e.saturating_sub(now_ms).max(0) as u64)),
+        None => ttl,
+    }
+}
+
 pub struct Service {
     db: Db,
     broker: Arc<Broker>,
@@ -52,16 +72,16 @@ impl BrokerService for Service {
                 tonic::Status::unavailable("towa-broker cannot read its database")
             })?;
         let answer = match out {
-            Resolved::Value(fields) => {
+            Resolved::Value { fields, expires_ms } => {
                 tracing::info!(credential = %t.r#ref, machine = %t.client, "resolved");
                 Resolution {
                     value: Some(Value {
                         fields: fields.into_iter().collect(),
-                        expires_at: None,
+                        expires_at: expires_ms.map(timestamp),
                     }),
                     reason: String::new(),
                     ttl: Some(prost_types::Duration {
-                        seconds: self.ttl.as_secs() as i64,
+                        seconds: ttl_until(self.ttl, expires_ms, now_ms()).as_secs() as i64,
                         nanos: 0,
                     }),
                     response: None,

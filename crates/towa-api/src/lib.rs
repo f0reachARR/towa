@@ -9,6 +9,7 @@ pub mod egress;
 pub mod error;
 pub mod events;
 pub mod ids;
+pub mod logins;
 pub mod names;
 pub mod sharing;
 pub mod states;

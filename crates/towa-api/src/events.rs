@@ -15,6 +15,13 @@ crate::str_enum! {
     /// What happened: an event's `kind`.
     pub enum EventKind {
         CredentialCreated = "credential.created",
+        /// A login outside the machine made the Credential, or gave it a new value (stage 2g).
+        CredentialLoginCompleted = "credential.login_completed",
+        /// The refresh token was refused: the access token is good until it expires, no longer.
+        CredentialLoginExpired = "credential.login_expired",
+        /// A login ended without a token: denied, its code expired, or refused otherwise.
+        CredentialLoginFailed = "credential.login_failed",
+        CredentialLoginStarted = "credential.login_started",
         CredentialRevoked = "credential.revoked",
         EgressDenialsLost = "egress.denials_lost",
         EgressDenialsSuppressed = "egress.denials_suppressed",
@@ -62,6 +69,9 @@ crate::str_enum! {
         NodeMismatch = "node.mismatch",
         NodeRegistered = "node.registered",
         NodeUnknownMachine = "node.unknown_machine",
+        /// An operator registered or changed an OAuth App to log in to (stage 2g).
+        OauthAppChanged = "oauth_app.changed",
+        OauthAppDeleted = "oauth_app.deleted",
         PrincipalCreated = "principal.created",
         ProjectChanged = "project.changed",
         ProjectCreated = "project.created",

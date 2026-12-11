@@ -40,6 +40,18 @@ pub fn test_webhooks() -> towa_api::webhooks::Settings {
     }
 }
 
+/// Logins in these tests: to a fake GitHub on loopback (http), refreshed seconds before expiry,
+/// a `slow_down` adding a second.
+pub fn test_logins() -> towa_api::logins::Settings {
+    towa_api::logins::Settings {
+        allow_http: true,
+        refresh_before_secs: 3,
+        slow_down_secs: 1,
+        timeout_secs: 2,
+        max_backoff_secs: 1,
+    }
+}
+
 /// The broker towa-api seals values for in these tests; `resolve` opens them with the same.
 pub fn test_broker() -> towa_api::broker::Broker {
     towa_api::broker::Broker {
@@ -223,7 +235,8 @@ impl TestApi {
                 ..Default::default()
             })
             .with_broker(test_broker())
-            .with_webhooks(test_webhooks());
+            .with_webhooks(test_webhooks())
+            .with_logins(test_logins());
         self.streams = state.streams.clone();
         let broker = state.broker.clone();
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -233,7 +246,8 @@ impl TestApi {
             .unwrap();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
-            let _hooks = towa_api::webhooks::spawn(db.clone(), test_webhooks(), broker);
+            let _hooks = towa_api::webhooks::spawn(db.clone(), test_webhooks(), broker.clone());
+            let _logins = towa_api::logins::spawn(db.clone(), test_logins(), broker);
             let _control = control::spawn(
                 db.clone(),
                 control::Config {

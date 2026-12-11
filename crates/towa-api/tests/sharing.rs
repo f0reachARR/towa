@@ -196,7 +196,7 @@ impl Team {
             .await
             .unwrap()
         {
-            Resolved::Value(f) => String::from_utf8(f[VALUE_FIELD].clone()).unwrap(),
+            Resolved::Value { fields: f, .. } => String::from_utf8(f[VALUE_FIELD].clone()).unwrap(),
             Resolved::Refused(r) => panic!("{r:?}"),
         }
     }
@@ -683,7 +683,9 @@ async fn a_personal_credential_never_reaches_a_shared_machine() {
                 .await
                 .unwrap()
             {
-                Resolved::Value(f) => Ok(String::from_utf8(f[VALUE_FIELD].clone()).unwrap()),
+                Resolved::Value { fields: f, .. } => {
+                    Ok(String::from_utf8(f[VALUE_FIELD].clone()).unwrap())
+                }
                 Resolved::Refused(r) => Err(r),
             }
         };

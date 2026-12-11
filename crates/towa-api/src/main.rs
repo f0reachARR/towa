@@ -34,6 +34,10 @@ struct Config {
     /// Where webhooks may go, and how long they are tried (docs/design/webhooks.md).
     #[serde(default)]
     webhooks: towa_api::webhooks::Settings,
+    /// Logins outside the machine: whether OAuth Apps may be http, when tokens are refreshed
+    /// (docs/design/logins.md).
+    #[serde(default)]
+    logins: towa_api::logins::Settings,
 }
 
 fn default_resync() -> u64 {
@@ -157,11 +161,13 @@ async fn serve(cfg: Config) {
         .unwrap_or_else(|e| fail(format!("{}: {e}", cfg.listen)));
     tracing::info!(listen = %cfg.listen, backend = ?db.backend, "towa-api started");
     let state = app_state(&cfg, db.clone());
-    let hooks = towa_api::webhooks::spawn(db, cfg.webhooks.clone(), state.broker.clone());
+    let hooks = towa_api::webhooks::spawn(db.clone(), cfg.webhooks.clone(), state.broker.clone());
+    let logins = towa_api::logins::spawn(db, cfg.logins.clone(), state.broker.clone());
     serve_until_stopped(listener, router(state)).await;
     control.abort();
     expiry.abort();
     hooks.abort();
+    logins.abort();
 }
 
 /// Idempotency keys are kept a day (docs/design/api.md).
@@ -184,7 +190,8 @@ fn spawn_expiry(db: Db) -> tokio::task::JoinHandle<()> {
 fn app_state(cfg: &Config, db: Db) -> AppState {
     let mut state = AppState::new(db)
         .with_egress(cfg.egress.clone())
-        .with_webhooks(cfg.webhooks.clone());
+        .with_webhooks(cfg.webhooks.clone())
+        .with_logins(cfg.logins.clone());
     match &cfg.data_signing_key_file {
         Some(p) => state = state.with_signing_key(signing_key(p)),
         None => tracing::warn!("no data_signing_key_file: machines cannot be connected to"),

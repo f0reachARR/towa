@@ -325,6 +325,58 @@ UPDATE machines SET shared_with = '["project"]' WHERE id NOT IN (
     )
 );
 "#,
+    // Stage 2g: logins outside the machine (docs/design/logins.md). `logins` holds a device
+    // flow under way (its device_code sealed); `credential_logins`, one row per Credential a
+    // login made, the refresh token (sealed) and when to refresh.
+    r#"
+CREATE TABLE oauth_apps (
+    name TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    device_authorization_url TEXT NOT NULL,
+    token_url TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    field TEXT,
+    created_ms BIGINT NOT NULL,
+    updated_ms BIGINT NOT NULL
+);
+CREATE TABLE logins (
+    id TEXT PRIMARY KEY,
+    app TEXT NOT NULL,
+    authority TEXT NOT NULL,
+    holder TEXT NOT NULL,
+    token TEXT NOT NULL,
+    project TEXT,
+    credential TEXT,
+    description TEXT NOT NULL,
+    state TEXT NOT NULL,
+    device_code TEXT,
+    user_code TEXT NOT NULL,
+    verification_uri TEXT NOT NULL,
+    interval_ms BIGINT NOT NULL,
+    expires_ms BIGINT NOT NULL,
+    next_ms BIGINT NOT NULL,
+    error TEXT,
+    lease_until_ms BIGINT NOT NULL,
+    lease_owner TEXT,
+    created_ms BIGINT NOT NULL,
+    finished_ms BIGINT
+);
+CREATE INDEX logins_state ON logins (state, next_ms);
+CREATE TABLE credential_logins (
+    credential TEXT PRIMARY KEY,
+    app TEXT NOT NULL,
+    refresh_token TEXT,
+    access_expires_ms BIGINT,
+    refresh_ms BIGINT,
+    state TEXT NOT NULL,
+    attempts BIGINT NOT NULL,
+    last_error TEXT,
+    lease_until_ms BIGINT NOT NULL,
+    lease_owner TEXT,
+    updated_ms BIGINT NOT NULL
+);
+CREATE INDEX credential_logins_due ON credential_logins (state, refresh_ms);
+"#,
 ];
 
 pub fn now_ms() -> i64 {
