@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use sqlx::any::AnyRow;
 
-use super::spawn::{Spawn, check_policy, check_within, lock_parent, read_parent};
+use super::spawn::{Parent, Spawn, check_policy, check_within, lock_parent, read_parent};
 use super::{class_suspends, desired, idle_suspend, machine_json, restore_policy};
 use crate::api::images::{claim_image, node_has_class, node_has_egress, resources};
 use crate::api::{AppState, Begun, Reply, check_name, field, idempotent, opt_field, project};
@@ -106,88 +106,150 @@ pub(super) async fn create(
     };
     let tx = &mut p.tx;
     let result: ApiResult<Reply> = async move {
-        let (t, image_id) = template(tx, &project, &req.template).await?;
-        let class: String = t.get("runtime_class");
-        let network = Network::parse(&t.get::<String, _>("network"))
-            .ok_or_else(|| ApiError::internal("a template with an unknown network"))?;
-        let egress = network == Network::Egress;
-        if !egress && req.egress.is_some() {
-            if parent.is_some() && body.get("egress").is_none() {
-                // Only the parent's profile filled in: a child without network needs none.
-                req.egress = None;
-            } else {
-                return Err(ApiError::invalid("egress", "the template's network is none"));
-            }
-        }
-        let parent = match parent {
-            None => None,
-            Some(before) => Some(lock_parent(tx, &caller, before).await?),
-        };
-        if let Some(parent) = &parent {
-            check_policy(tx, parent, &t, &class, egress, req.spawn.as_ref()).await?;
-        }
-        // The egress version before the node's row (crate::egress): the order every writer takes.
-        let version = if egress {
-            Some(crate::egress::bump(tx).await?)
-        } else {
-            None
-        };
-        let mut fields = if egress {
-            Some(fields_from(tx, &project, req.egress.as_ref()).await?)
-        } else {
-            None
-        };
-        let size = req.overrides.unwrap_or((
-            t.get("vcpus"),
-            t.get("memory_bytes"),
-            t.get("disk_bytes"),
-        ));
-        if let Some(parent) = &parent {
-            check_within(tx, parent, size, fields.as_ref()).await?;
-        }
-        let node = place(tx, &image_id, &class, egress, req.idle.is_some(), size).await?;
+        let mut m = prepare(tx, &caller, &project, &mut req, &body, parent).await?;
         let id = new_id("mch");
         let now = now_ms();
         // A policy comes with the machine's own token, carried by kanata (ADR 6).
         if req.spawn.is_some() {
-            machine_token(tx, &caller, broker.as_deref(), &project, &id, now, &mut fields)
-                .await?;
+            machine_token(
+                tx,
+                &caller,
+                broker.as_deref(),
+                &project,
+                &id,
+                now,
+                &mut m.fields,
+            )
+            .await?;
         }
-        if let Some(fields) = &fields {
-            let m = crate::egress::Machine {
-                node: node.clone(),
+        if let Some(fields) = &m.fields {
+            let em = crate::egress::Machine {
+                node: m.node.clone(),
                 project: project.clone(),
                 // The egress principal (ADR 5).
                 principal: caller.authority.clone(),
                 fields: fields.clone(),
             };
-            check_egress(tx, &settings, &id, m).await?;
+            check_egress(tx, &settings, &id, em).await?;
         }
-        let parent_id = parent.as_ref().map(|p| p.id.clone());
         let row = NewMachine {
             id: &id,
-            parent: parent_id.as_deref(),
+            parent: m.parent.as_ref().map(|p| p.id.as_str()),
             project: &project,
-            template: t.get("id"),
-            image: &image_id,
-            class: &class,
-            size,
-            node: &node,
-            network,
-            fields: fields.as_ref(),
-            principal: &caller.authority,
+            template: m.template.get("id"),
+            image: &m.image,
+            class: &m.class,
+            size: m.size,
+            node: &m.node,
+            network: m.network,
+            fields: m.fields.as_ref(),
+            version: m.version,
             now,
         };
-        insert_machine(tx, &req, &row).await?;
-        emit(tx, Some(&project), EventKind::MachineCreated, &id,
-             json!({"desired_state": req.want, "generation": 1, "network": network, "egress": fields, "egress_version": version,
-                    "restore_policy": req.policy, "idle_suspend_ms": req.idle, "parent": parent_id, "spawn": req.spawn}),
-             &caller.actor()).await?;
-        let m = sqlx::query("SELECT * FROM machines WHERE id = $1").bind(&id).fetch_one(&mut **tx).await?;
-        Ok(Reply(StatusCode::CREATED, machine_json(&m)))
+        insert_machine(tx, &caller, &req, &row).await?;
+        let r = sqlx::query("SELECT * FROM machines WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&mut **tx)
+            .await?;
+        Ok(Reply(StatusCode::CREATED, machine_json(&r)))
     }
     .await;
     p.finish(result).await
+}
+
+/// What the machine will be, all checked: its template and image, class and network, the
+/// parent (locked) and its policy, the egress version and field, its size, and its node.
+struct Prepared {
+    template: AnyRow,
+    image: String,
+    class: String,
+    network: Network,
+    parent: Option<Parent>,
+    version: Option<i64>,
+    fields: Option<Fields>,
+    size: Size,
+    node: String,
+}
+
+/// The steps in the transaction up to the machine's placement.
+async fn prepare(
+    tx: &mut Tx<'_>,
+    caller: &Caller,
+    project: &str,
+    req: &mut Request,
+    body: &Value,
+    parent: Option<Parent>,
+) -> ApiResult<Prepared> {
+    let (t, image_id) = template(tx, project, &req.template).await?;
+    let class: String = t.get("runtime_class");
+    let network = Network::parse(&t.get::<String, _>("network"))
+        .ok_or_else(|| ApiError::internal("a template with an unknown network"))?;
+    let egress = network == Network::Egress;
+    if !egress {
+        no_egress(
+            &mut req.egress,
+            parent.is_some() && body.get("egress").is_none(),
+        )?;
+    }
+    let parent = match parent {
+        None => None,
+        Some(before) => Some(lock_parent(tx, caller, before).await?),
+    };
+    if let Some(parent) = &parent {
+        check_policy(tx, parent, &t, &class, egress, req.spawn.as_ref()).await?;
+    }
+    let (version, fields) = if egress {
+        let (version, fields) = egress_fields(tx, project, req.egress.as_ref()).await?;
+        (Some(version), Some(fields))
+    } else {
+        (None, None)
+    };
+    let size =
+        req.overrides
+            .unwrap_or((t.get("vcpus"), t.get("memory_bytes"), t.get("disk_bytes")));
+    if let Some(parent) = &parent {
+        check_within(tx, parent, size, fields.as_ref()).await?;
+    }
+    let node = place(tx, &image_id, &class, egress, req.idle.is_some(), size).await?;
+    Ok(Prepared {
+        template: t,
+        image: image_id,
+        class,
+        network,
+        parent,
+        version,
+        fields,
+        size,
+        node,
+    })
+}
+
+/// A template without network: the child's egress was only the parent's profile filled in
+/// (`from_parent`), which it needs none of; asked for, it is refused.
+fn no_egress(asked: &mut Option<Value>, from_parent: bool) -> ApiResult<()> {
+    if asked.is_some() {
+        if from_parent {
+            // Only the parent's profile filled in: a child without network needs none.
+            *asked = None;
+        } else {
+            return Err(ApiError::invalid(
+                "egress",
+                "the template's network is none",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The egress version, and the machine's egress field as asked for.
+async fn egress_fields(
+    tx: &mut Tx<'_>,
+    project: &str,
+    asked: Option<&Value>,
+) -> ApiResult<(i64, Fields)> {
+    // The egress version before the node's row (crate::egress): the order every writer takes.
+    let version = crate::egress::bump(tx).await?;
+    Ok((version, fields_from(tx, project, asked).await?))
 }
 
 /// The template, and the image the machine is made from.
@@ -402,7 +464,8 @@ async fn check_egress(
     Ok(())
 }
 
-/// The machine's row, as everything before found it; its parent and policy, if any.
+/// The machine's row, as everything before found it; its parent and policy, if any; and its
+/// event.
 struct NewMachine<'a> {
     id: &'a str,
     parent: Option<&'a str>,
@@ -414,11 +477,17 @@ struct NewMachine<'a> {
     node: &'a str,
     network: Network,
     fields: Option<&'a Fields>,
-    principal: &'a str,
+    /// The egress version, with egress.
+    version: Option<i64>,
     now: i64,
 }
 
-async fn insert_machine(tx: &mut Tx<'_>, req: &Request, m: &NewMachine<'_>) -> ApiResult<()> {
+async fn insert_machine(
+    tx: &mut Tx<'_>,
+    caller: &Caller,
+    req: &Request,
+    m: &NewMachine<'_>,
+) -> ApiResult<()> {
     let (vcpus, memory, disk) = m.size;
     let r = sqlx::query(
         "INSERT INTO machines (id, project, name, template, image, runtime_class, vcpus, memory_bytes, disk_bytes, \
@@ -438,7 +507,7 @@ async fn insert_machine(tx: &mut Tx<'_>, req: &Request, m: &NewMachine<'_>) -> A
     .bind(m.node)
     .bind(req.want.as_str())
     // Recorded now, used from stage 1e (ADR 5).
-    .bind(m.principal)
+    .bind(&caller.authority)
     .bind(m.now)
     .bind(m.network.as_str())
     .bind(m.fields.map(|f| serde_json::to_string(f).expect("JSON")))
@@ -468,5 +537,16 @@ async fn insert_machine(tx: &mut Tx<'_>, req: &Request, m: &NewMachine<'_>) -> A
             .execute(&mut **tx)
             .await?;
     }
+    emit(
+        tx,
+        Some(m.project),
+        EventKind::MachineCreated,
+        m.id,
+        json!({"desired_state": req.want, "generation": 1, "network": m.network, "egress": m.fields,
+               "egress_version": m.version, "restore_policy": req.policy, "idle_suspend_ms": req.idle,
+               "parent": m.parent, "spawn": req.spawn}),
+        &caller.actor(),
+    )
+    .await?;
     Ok(())
 }
