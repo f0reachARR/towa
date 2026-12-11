@@ -323,8 +323,8 @@ towa-broker と towa-mcp を先に作り、その上に、マシンの中のエ�
 
 #### 2e より後
 
-- assertion を受けたサービスが、マシンの egress の Principal を引ける API（次に進める。2026-12-11 に決めた）。
-- towa-broker での利用者ごとの OAuth のトークン（kanata の `Rewrite`。その次）。
+- towa-broker での利用者ごとの OAuth のトークン（kanata の `Rewrite`。次に進める）。
+- assertion を受けたサービスが、マシンの egress の Principal を引ける API（使い手のサービスが決まるまで後に回す。スコープの届く範囲と返す内容は、その使い手に合わせて決める。2026-12-11 に決めた）。
 - 上位層の最初のアプリとして、SSH の入口を別リポジトリで作る（当面は進めない）。
 
 ### 段階 3：資源を広げる
