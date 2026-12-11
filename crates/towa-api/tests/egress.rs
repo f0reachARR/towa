@@ -316,7 +316,8 @@ async fn egress_from_the_api_to_kanata_and_back() {
             .await;
         assert_eq!(st, 400, "{name}: a grant with more than allow rules: {v}");
 
-        // Another member may not bind the egress principal's personal Credentials.
+        // Another member may not bind the egress principal's personal Credentials: the
+        // machine, which binds one, is personal (stage 2f), and theirs is not to operate.
         let bob = api
             .call(
                 &api.token,
@@ -355,7 +356,7 @@ async fn egress_from_the_api_to_kanata_and_back() {
                 Some(json!({"profile": "web", "credentials": {"web.token": other["id"]}})),
             )
             .await;
-        assert_eq!(st, 400, "{name}: bob bound the admin's Credential: {v}");
+        assert_eq!(st, 404, "{name}: bob bound the admin's Credential: {v}");
         let (st, v) = api
             .call(
                 &bob_token,
@@ -365,7 +366,7 @@ async fn egress_from_the_api_to_kanata_and_back() {
                 Some(json!({"profile": "web", "credentials": {"web.token": cred_id}})),
             )
             .await;
-        assert_eq!(st, 200, "{name}: a binding already there may stay: {v}");
+        assert_eq!(st, 404, "{name}: bob changed a personal machine: {v}");
 
         // A guest retrying: one event a minute per destination, port and reason, the rest
         // counted; a destination refused for the first time among them is still an event.

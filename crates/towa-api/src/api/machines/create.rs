@@ -35,6 +35,8 @@ struct Request {
     overrides: Option<Size>,
     egress: Option<Value>,
     spawn: Option<Spawn>,
+    /// Asked for (crate::sharing): a root's only.
+    shared_with: Option<Vec<String>>,
 }
 
 impl Request {
@@ -65,6 +67,7 @@ impl Request {
             .filter(|v| !v.is_null())
             .map(Spawn::parse)
             .transpose()?;
+        let shared_with = crate::sharing::asked(body)?;
         Ok(Request {
             template,
             name,
@@ -74,6 +77,7 @@ impl Request {
             overrides,
             egress,
             spawn,
+            shared_with,
         })
     }
 }
@@ -100,6 +104,12 @@ pub(super) async fn create(
         None => None,
         Some(me) => Some(read_parent(&s.db, &project, me, &body, &mut req.egress).await?),
     };
+    if parent.is_some() && req.shared_with.is_some() {
+        return Err(ApiError::invalid(
+            crate::sharing::FIELD,
+            "a machine made by a machine follows its root's list: change it there",
+        ));
+    }
     let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
@@ -128,6 +138,7 @@ pub(super) async fn create(
                 project: project.clone(),
                 // The egress principal (ADR 5).
                 principal: caller.authority.clone(),
+                shared: !m.shared_with.is_empty(),
                 fields: fields.clone(),
             };
             check_egress(tx, &settings, &id, em).await?;
@@ -144,6 +155,7 @@ pub(super) async fn create(
             network: m.network,
             fields: m.fields.as_ref(),
             version: m.version,
+            shared_with: &m.shared_with,
             now,
         };
         insert_machine(tx, &caller, &req, &row).await?;
@@ -169,6 +181,8 @@ struct Prepared {
     fields: Option<Fields>,
     size: Size,
     node: String,
+    /// Its tree's list: the parent's, or as asked for.
+    shared_with: Vec<String>,
 }
 
 /// The steps in the transaction up to the machine's placement.
@@ -194,6 +208,13 @@ async fn prepare(
     let parent = match parent {
         None => None,
         Some(before) => Some(lock_parent(tx, caller, before).await?),
+    };
+    let shared_with = match (&parent, &req.shared_with) {
+        (Some(p), _) => p.shared_with.clone(),
+        (None, None) => vec![],
+        (None, Some(asked)) => {
+            crate::sharing::resolve(tx, project, &caller.authority, asked).await?
+        }
     };
     if let Some(parent) = &parent {
         check_policy(tx, parent, &t, &class, egress, req.spawn.as_ref()).await?;
@@ -221,6 +242,7 @@ async fn prepare(
         fields,
         size,
         node,
+        shared_with,
     })
 }
 
@@ -478,6 +500,7 @@ struct NewMachine<'a> {
     fields: Option<&'a Fields>,
     /// The egress version, with egress.
     version: Option<i64>,
+    shared_with: &'a [String],
     now: i64,
 }
 
@@ -492,8 +515,9 @@ async fn insert_machine(
     let r = sqlx::query(
         "INSERT INTO machines (id, project, name, template, image, runtime_class, vcpus, memory_bytes, disk_bytes, \
          node, desired, generation, egress_principal, phase, observed_generation, error, declaration_error, \
-         rejected_generation, forgotten, created_ms, updated_ms, network, egress, restore_policy, idle_suspend_ms, active_ms) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $16, 0, NULL, NULL, 0, 0, $13, $13, $14, $15, $17, $18, $13)",
+         rejected_generation, forgotten, created_ms, updated_ms, network, egress, restore_policy, idle_suspend_ms, active_ms, \
+         shared_with) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $16, 0, NULL, NULL, 0, 0, $13, $13, $14, $15, $17, $18, $13, $19)",
     )
     .bind(m.id)
     .bind(m.project)
@@ -514,6 +538,7 @@ async fn insert_machine(
     .bind(Phase::Pending.as_str())
     .bind(req.policy.as_str())
     .bind(req.idle)
+    .bind(crate::sharing::to_text(m.shared_with))
     .execute(&mut **tx)
     .await;
     if let Err(e) = r {
@@ -544,7 +569,7 @@ async fn insert_machine(
         m.id,
         json!({"desired_state": req.want, "generation": 1, "network": m.network, "egress": m.fields,
                "egress_version": m.version, "restore_policy": req.policy, "idle_suspend_ms": req.idle,
-               "parent": m.parent, "spawn": req.spawn}),
+               "parent": m.parent, "spawn": req.spawn, "shared_with": m.shared_with}),
         &caller.actor(),
     )
     .await?;

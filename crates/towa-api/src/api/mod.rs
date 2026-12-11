@@ -6,7 +6,7 @@ pub(crate) use commits::put_tag;
 mod egress;
 mod events;
 mod images;
-mod machines;
+pub(crate) mod machines;
 mod nodes;
 mod principals;
 mod projects;

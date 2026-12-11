@@ -4,11 +4,12 @@
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use serde_json::{Value, json};
 use sqlx::Row;
+use sqlx::any::AnyRow;
 
-use super::images::{Table, owned};
+use super::images::{Table, deletable, owned};
 use super::{AppState, Reply, opt_field, project};
 use crate::auth::{Caller, Scope};
 use crate::db::{Tx, now_ms};
@@ -17,16 +18,18 @@ use crate::events::{EventKind, emit};
 use crate::states::{Desired, RestorePolicy};
 
 mod create;
+mod share;
 mod spawn;
 
 use create::create;
 
-pub(crate) use spawn::descends;
+pub(crate) use spawn::{MAX_DEPTH, descends};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/projects/{project}/machines", post(create).get(list))
         .route("/v1/machines/{id}", get(show).patch(change).delete(delete))
+        .route("/v1/machines/{id}/shared-with", put(share::put_shared_with))
 }
 
 pub(crate) fn machine_json(r: &sqlx::any::AnyRow) -> Value {
@@ -50,6 +53,8 @@ pub(crate) fn machine_json(r: &sqlx::any::AnyRow) -> Value {
         "desired_state": r.get::<String, _>("desired"),
         "generation": r.get::<i64, _>("generation"),
         "egress_principal": r.get::<String, _>("egress_principal"),
+        // Who else may operate it: its tree's root's list (crate::sharing). Empty: personal.
+        "shared_with": crate::sharing::json(&r.get::<String, _>("shared_with")),
         "observed": {
             "phase": r.get::<String, _>("phase"),
             "generation": r.get::<i64, _>("observed_generation"),
@@ -156,6 +161,21 @@ struct Change {
     idle_suspend_ms: Option<Option<i64>>,
 }
 
+impl Change {
+    /// The machine, if the caller may make this change: a deletion alone is a project admin's
+    /// too, whoever operates it (docs/design/sharing.md).
+    async fn target(&self, s: &AppState, caller: &Caller, id: &str) -> ApiResult<AnyRow> {
+        let deleting_only = self.desired == Some(Desired::Deleted)
+            && self.restore_policy.is_none()
+            && self.idle_suspend_ms.is_none();
+        if deleting_only {
+            deletable(s, caller, id).await
+        } else {
+            owned(s, caller, Table::Machines, id, Scope::MachinesWrite).await
+        }
+    }
+}
+
 /// A new desired state or restore policy: the generation goes up by one (both are part of the
 /// node's declaration), unless nothing changes. `If-Match: <generation>` makes the change
 /// conditional. `idle_suspend_secs` is towa-api's own and changes no generation.
@@ -166,7 +186,7 @@ async fn apply(
     id: &str,
     change: Change,
 ) -> ApiResult<Value> {
-    let r = owned(s, caller, Table::Machines, id, Scope::MachinesWrite).await?;
+    let r = change.target(s, caller, id).await?;
     let project: String = r.get("project");
     let if_match = if_match(headers)?;
     let mut tx = s.db.begin().await?;

@@ -38,7 +38,7 @@ fn one() -> i64 {
 }
 
 /// The deepest a line of machines may go, and the most machines one may have.
-const MAX_DEPTH: i64 = 4;
+pub(crate) const MAX_DEPTH: i64 = 4;
 const MAX_CHILDREN: i64 = 64;
 
 impl Spawn {
@@ -113,6 +113,8 @@ pub(super) struct Parent {
     network: String,
     fields: Option<Fields>,
     principal: String,
+    /// Its tree's list (crate::sharing), the child's too: read with the root locked.
+    pub(super) shared_with: Vec<String>,
 }
 
 /// The parent as read before the transaction: live, of the project, with a policy. The child's
@@ -156,12 +158,14 @@ pub(super) async fn read_parent(
         network: r.get::<String, _>(2),
         fields,
         principal: r.get::<String, _>(4),
+        shared_with: vec![],
     })
 }
 
 /// The parent's row, locked before anything about it is read again: its deletion and
 /// other children made at once wait here (or this waits for them), so that none outlives
-/// it and max_children holds. After the egress version, the order every writer takes.
+/// it and max_children holds. After the egress version and the root's row (whose list the
+/// child takes), the order every writer takes.
 pub(super) async fn lock_parent(
     tx: &mut Tx<'_>,
     caller: &Caller,
@@ -171,6 +175,7 @@ pub(super) async fn lock_parent(
         id: me, principal, ..
     } = before;
     crate::egress::bump(tx).await?;
+    let (_, shared_with) = crate::sharing::lock_root(tx, &me).await?;
     let locked = sqlx::query("UPDATE machines SET spawn = spawn WHERE id = $1 AND desired != $2")
         .bind(&me)
         .bind(Desired::Deleted.as_str())
@@ -205,6 +210,7 @@ pub(super) async fn lock_parent(
         network: parent_network,
         fields,
         principal,
+        shared_with,
     })
 }
 

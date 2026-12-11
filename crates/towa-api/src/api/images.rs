@@ -262,8 +262,44 @@ impl Table {
 }
 
 /// A row of a project's resource, NOT_FOUND unless the caller may use its project with
-/// `scope`.
+/// `scope`. A machine, to operate (any scope but reading and grants), also NOT_FOUND unless
+/// its list lets the caller in (docs/design/sharing.md).
 pub(crate) async fn owned(
+    s: &AppState,
+    caller: &Caller,
+    table: Table,
+    id: &str,
+    scope: Scope,
+) -> ApiResult<sqlx::any::AnyRow> {
+    let r = reach(s, caller, table, id, scope).await?;
+    let unlisted = matches!(table, Table::Machines)
+        && !matches!(scope, Scope::MachinesRead | Scope::EgressGrant)
+        && !crate::sharing::operates_row(caller, &r);
+    if unlisted {
+        return Err(ApiError::not_found(table.noun()));
+    }
+    Ok(r)
+}
+
+/// A machine to delete: as to operate, or by an admin of its project whether its list lets
+/// them in or not (to clean up: deleting it reaches no Credential).
+pub(crate) async fn deletable(
+    s: &AppState,
+    caller: &Caller,
+    id: &str,
+) -> ApiResult<sqlx::any::AnyRow> {
+    let r = reach(s, caller, Table::Machines, id, Scope::MachinesWrite).await?;
+    if !crate::sharing::operates_row(caller, &r) {
+        caller
+            .require(&s.db, &r.get::<String, _>("project"), Scope::ProjectsAdmin)
+            .await
+            .map_err(|_| ApiError::not_found(Table::Machines.noun()))?;
+    }
+    Ok(r)
+}
+
+/// `owned` without the machine's list.
+async fn reach(
     s: &AppState,
     caller: &Caller,
     table: Table,

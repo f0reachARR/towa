@@ -55,6 +55,8 @@ crate::str_enum! {
         MachineRejected = "machine.rejected",
         /// Back from suspended, as it ran.
         MachineRestored = "machine.restored",
+        /// Its tree's list of who may operate it changed (stage 2f): the new list.
+        MachineSharedWithChanged = "machine.shared_with_changed",
         NodeCreated = "node.created",
         NodeEgressDenied = "node.egress_denied",
         NodeMismatch = "node.mismatch",

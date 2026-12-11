@@ -305,6 +305,26 @@ CREATE TABLE webhooks (
 );
 CREATE INDEX webhooks_project ON webhooks (project);
 "#,
+    // Stage 2f: who may operate a machine (docs/design/sharing.md). Each row holds its tree's
+    // list (crate::sharing). A tree where a machine not yet forgotten binds a personal
+    // Credential (one of no project, and no machine's token) stays personal (`[]`); the others
+    // are shared with the project, operated as before.
+    r#"
+ALTER TABLE machines ADD COLUMN shared_with TEXT NOT NULL DEFAULT '[]';
+UPDATE machines SET shared_with = '["project"]' WHERE id NOT IN (
+    WITH RECURSIVE tree(id, root) AS (
+        SELECT id, id FROM machines WHERE parent IS NULL
+        UNION ALL
+        SELECT m.id, tree.root FROM machines m JOIN tree ON m.parent = tree.id
+    )
+    SELECT t.id FROM tree t WHERE t.root IN (
+        SELECT b.root FROM tree b
+        JOIN machines m ON m.id = b.id
+        JOIN credentials c ON c.project IS NULL AND c.machine IS NULL
+        WHERE m.forgotten = 0 AND m.egress LIKE '%"' || c.id || '"%'
+    )
+);
+"#,
 ];
 
 pub fn now_ms() -> i64 {
@@ -318,16 +338,25 @@ impl Db {
     /// Connects and brings the schema up to date. `url` is `sqlite://PATH`
     /// (add `?mode=rwc` to create the file) or `postgres://...`.
     pub async fn connect(url: &str) -> anyhow::Result<Db> {
-        Db::open(url, true).await
+        Db::open(url, Some(MIGRATIONS.len())).await
     }
 
     /// Connects without changing the schema, which must be at least this build's: for
     /// processes beside towa-api (towa-broker), which leave the schema to it.
     pub async fn connect_existing(url: &str) -> anyhow::Result<Db> {
-        Db::open(url, false).await
+        Db::open(url, None).await
     }
 
-    async fn open(url: &str, migrate: bool) -> anyhow::Result<Db> {
+    /// Connects and brings the schema up to `version` only: for the tests of a migration,
+    /// which write rows as an older build did.
+    #[doc(hidden)]
+    pub async fn connect_at(url: &str, version: usize) -> anyhow::Result<Db> {
+        Db::open(url, Some(version.min(MIGRATIONS.len()))).await
+    }
+
+    /// `migrate`: the version to bring the schema up to; none to check that it is this
+    /// build's at least.
+    async fn open(url: &str, migrate: Option<usize>) -> anyhow::Result<Db> {
         install_default_drivers();
         let backend = if url.starts_with("sqlite:") {
             Backend::Sqlite
@@ -355,8 +384,8 @@ impl Db {
             backend,
             events: Arc::new(tokio::sync::Notify::new()),
         };
-        if migrate {
-            db.migrate().await?;
+        if let Some(version) = migrate {
+            db.migrate(version).await?;
         } else {
             let current: i64 = sqlx::query("SELECT COUNT(*) FROM schema_version")
                 .fetch_one(&db.pool)
@@ -374,7 +403,7 @@ impl Db {
         Ok(db)
     }
 
-    async fn migrate(&self) -> anyhow::Result<()> {
+    async fn migrate(&self, version: usize) -> anyhow::Result<()> {
         sqlx::raw_sql("CREATE TABLE IF NOT EXISTS schema_version (version BIGINT NOT NULL)")
             .execute(&self.pool)
             .await?;
@@ -383,7 +412,8 @@ impl Db {
             .fetch_one(&mut *tx)
             .await?
             .get(0);
-        for (i, script) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+        let scripts = MIGRATIONS.iter().enumerate().take(version);
+        for (i, script) in scripts.skip(current as usize) {
             sqlx::raw_sql(sqlx::AssertSqlSafe(*script))
                 .execute(&mut *tx)
                 .await?;

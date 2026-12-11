@@ -10,6 +10,7 @@ pub mod error;
 pub mod events;
 pub mod ids;
 pub mod names;
+pub mod sharing;
 pub mod states;
 pub mod vault;
 pub mod webhooks;

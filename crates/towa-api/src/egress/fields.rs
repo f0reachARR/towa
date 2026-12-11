@@ -98,6 +98,15 @@ pub(crate) fn check_fields(w: &World, m: &Machine) -> ApiResult<()> {
             )
         };
         let c = w.credentials.get(cid).ok_or_else(unusable)?;
+        if c.personal() && m.shared && c.owner == m.principal {
+            // Told apart: the egress principal's own, which their personal machines may use.
+            return Err(ApiError::invalid(
+                "egress.credentials",
+                format!(
+                    "{cid} is a personal Credential, and the machine is shared (shared_with): it may use the project's Credentials only"
+                ),
+            ));
+        }
         if !w.usable(c, m) {
             return Err(unusable());
         }

@@ -65,6 +65,9 @@ pub(super) async fn put_machine_egress(
     let project: String = r.get("project");
     let mut tx = s.db.begin().await?;
     let version = bump(&mut tx).await?;
+    // The tree's list as it stands (World reads it from the machine's row): a change of it
+    // waits for this binding, or this for it.
+    crate::sharing::lock_root(&mut tx, &id).await?;
     let fields = fields_from(&mut tx, &project, Some(&body)).await?;
     let old = World::load(&mut tx).await?;
     let mut new = old.clone();

@@ -60,6 +60,8 @@ crate::str_enum! {
         NoSuchMachine = "no-such-machine",
         NotBound = "not-bound-to-the-machine",
         NotUsable = "not-usable-by-the-machine",
+        /// A personal Credential, and the machine's tree is shared (docs/design/sharing.md).
+        SharedMachine = "personal-credential-on-a-shared-machine",
         NoValue = "no-value",
         NotInjected = "no-inject-rule-uses-the-slot",
         Unreadable = "value-unreadable",
@@ -105,7 +107,7 @@ pub async fn resolve(
         return Ok(Refused(Refusal::NotHeldHere));
     }
     let Some(m) = sqlx::query(
-        "SELECT node, project, egress_principal, egress FROM machines \
+        "SELECT node, project, egress_principal, egress, shared_with FROM machines \
          WHERE id = $1 AND network = $2 AND forgotten = 0",
     )
     .bind(client)
@@ -124,12 +126,16 @@ pub async fn resolve(
         node: m.get(0),
         project: m.get(1),
         principal: m.get(2),
+        shared: !crate::sharing::parse(&m.get::<String, _>(4)).is_empty(),
         fields,
     };
     if m.fields.credentials.get(&c.slot).map(String::as_str) != Some(reference)
         || c.machine.as_ref().is_some_and(|own| own != client)
     {
         return Ok(Refused(Refusal::NotBound));
+    }
+    if c.personal() && m.shared {
+        return Ok(Refused(Refusal::SharedMachine));
     }
     let w = owner_world(&mut conn, &c, &m).await?;
     if !w.usable(&c, &m) {

@@ -109,12 +109,22 @@ pub struct Credential {
     pub machine: Option<String>,
 }
 
+impl Credential {
+    /// One person's own (docs/design/sharing.md): of no project, and no machine's token
+    /// (which reaches only its machine's tree, and follows the tree's list).
+    pub fn personal(&self) -> bool {
+        self.project.is_none() && self.machine.is_none()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Machine {
     pub node: String,
     pub project: String,
     /// The egress principal (ADR 5).
     pub principal: String,
+    /// Its tree's list is not empty (crate::sharing): it may use no personal Credential.
+    pub shared: bool,
     pub fields: Fields,
 }
 
@@ -203,7 +213,7 @@ impl World {
             );
         }
         for r in sqlx::query(
-            "SELECT id, node, project, egress_principal, egress FROM machines \
+            "SELECT id, node, project, egress_principal, egress, shared_with FROM machines \
              WHERE network = $1 AND forgotten = 0",
         )
         .bind(Network::Egress.as_str())
@@ -222,6 +232,7 @@ impl World {
                     node: r.get(1),
                     project: r.get(2),
                     principal: r.get(3),
+                    shared: !crate::sharing::parse(&r.get::<String, _>(5)).is_empty(),
                     fields,
                 },
             );
@@ -273,7 +284,8 @@ impl World {
 
     /// Whether a machine may use a Credential now (ADR 5): neither revoked nor its owner
     /// disabled; shared with the machine's project, or the egress principal's own while they
-    /// are still in that project.
+    /// are still in that project, and the machine personal (docs/design/sharing.md; a
+    /// machine's token is not personal in this sense).
     pub fn usable(&self, c: &Credential, m: &Machine) -> bool {
         if c.revoked || self.disabled.contains(&c.owner) {
             return false;
@@ -282,6 +294,7 @@ impl World {
             Some(p) => *p == m.project,
             None => {
                 c.owner == m.principal
+                    && !(c.personal() && m.shared)
                     && (self.operators.contains(&c.owner)
                         || self.members.contains(&(m.project.clone(), c.owner.clone())))
             }
@@ -532,6 +545,7 @@ mod tests {
                 node: "nod_1".into(),
                 project: "prj_1".into(),
                 principal: "prn_a".into(),
+                shared: false,
                 fields: Fields {
                     profile: "web".into(),
                     rulesets: vec![],
