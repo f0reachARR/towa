@@ -4,8 +4,8 @@
 # TOWA_E2E=1e stage 1e (scripts/e2e/1e.sh, with kanata built from TOWA_KANATA_DIR, default
 # ../kanata), or TOWA_E2E=1f / 1g stages 1f and 1g (scripts/e2e/1f.sh, 1g.sh, with kanata too),
 # or TOWA_E2E=2a stage 2a (scripts/e2e/2a.sh, with kanata and towa-broker), or TOWA_E2E=2b
-# stage 2b (scripts/e2e/2b.sh, with towa-mcp), or TOWA_E2E=2c stage 2c (scripts/e2e/2c.sh, with kanata,
-# towa-broker and towa-mcp).
+# stage 2b (scripts/e2e/2b.sh, with towa-mcp), or TOWA_E2E=2c stages 2c to 2g (scripts/e2e/2c.sh, with
+# kanata, towa-broker, towa-mcp, and a fake GitHub for stage 2g's login).
 # Usage: scripts/e2e-test.sh [postgres]   (postgres: towa-api on PostgreSQL
 #        in a container on the host instead of SQLite)
 set -euo pipefail

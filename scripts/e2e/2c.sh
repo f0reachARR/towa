@@ -10,6 +10,9 @@
 # - Deleting the parent deletes the child.
 # - Stage 2d's approval flow, seen from the agent through towa-mcp: a refusal it may ask a grant
 #   for, the grant in effect, the retry passing, and the grant's expiry.
+# - Stage 2g's login outside the machine, against a fake GitHub: `towa credential login` prints
+#   the code, the fake approves it, the token reaches the upstream from inside a machine bound to
+#   the Credential (and is nowhere in the guest), and after a refresh the new token does.
 #
 # Env: BIN (towa-api, towa-node, towa, towa-broker, towa-guest-agent, initramfs.cpio.gz, kanata),
 #      FC_BIN (firecracker, jailer, runsc), KERNEL, REF (an image in a local registry; its
@@ -19,12 +22,12 @@ P=twe$(( $$ % 100000 )); D=/var/tmp/towa-e2e-$P
 PA=$(( 20000 + $$ % 10000 )); PN=$(( PA + 10000 )); PD=$(( PA + 20000 ))
 # kanata's listeners and the upstream, apart for each run.
 KB=$(( 1700 + $$ % 100 )); PU=$(( 50000 + $$ % 10000 ))
-api_pid=; node_pid=; kanata_pid=; up_pid=; broker_pid=; mcp_pid=; hook_pid=; PM=$(( PU + 1 ))
+api_pid=; node_pid=; kanata_pid=; up_pid=; broker_pid=; mcp_pid=; hook_pid=; gh_pid=; PM=$(( PU + 1 ))
 log() { echo "[$(date +%T)] $*"; }
 
 cleanup() {
   set +e
-  for p in $api_pid $node_pid $kanata_pid $up_pid $broker_pid $mcp_pid $hook_pid; do kill -9 $p 2>/dev/null; done
+  for p in $api_pid $node_pid $kanata_pid $up_pid $broker_pid $mcp_pid $hook_pid $gh_pid; do kill -9 $p 2>/dev/null; done
   pkill -9 -f -- "[-]-id $P-m"
   for c in /sys/fs/cgroup/$P/$P-g*/; do echo 1 > $c/cgroup.kill; done 2>/dev/null
   sleep 1
@@ -75,6 +78,66 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
 setsid python3 $D/hook.py $PW $D/hooks.jsonl >$D/hook.log 2>&1 < /dev/null & hook_pid=$!
+# A fake GitHub (stage 2g): the device flow and the refresh grant, as GitHub answers them (errors
+# with 200). Access tokens live argv[2] seconds; each refresh replaces the refresh token.
+# POST /approve (user_code=...) stands for the user entering the code; GET /state tells what it gave.
+PG=$(( PU + 3 ))
+cat > $D/fakegh.py <<'PY'
+import http.server, json, sys, threading, urllib.parse
+PORT, LIFE = int(sys.argv[1]), int(sys.argv[2])
+lock = threading.Lock()
+st = {"n": 0, "devices": {}, "refresh": set(), "issued": [], "refreshes": 0}
+def issue():
+    st["n"] += 1; n = st["n"]
+    st["refresh"].add("ghr_e2e_%d" % n); st["issued"].append("gho_e2e_%d" % n)
+    return {"access_token": "gho_e2e_%d" % n, "expires_in": LIFE, "refresh_token": "ghr_e2e_%d" % n,
+            "refresh_token_expires_in": 15897600, "token_type": "bearer", "scope": ""}
+class H(http.server.BaseHTTPRequestHandler):
+    def reply(self, v, status=200):
+        b = json.dumps(v).encode()
+        self.send_response(status); self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_GET(self):
+        with lock:
+            return self.reply({"issued": st["issued"], "refreshes": st["refreshes"]})
+    def do_POST(self):
+        n = int(self.headers.get("content-length") or 0)
+        f = {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(n).decode()).items()}
+        with lock:
+            if self.path == "/approve":
+                for d in st["devices"].values():
+                    if d["user_code"] == f.get("user_code"):
+                        d["approved"] = True
+                        return self.reply({})
+                return self.reply({"error": "no such code"}, 404)
+            if self.headers.get("accept") != "application/json" or f.get("client_id") != "Iv1.e2e":
+                return self.reply({"error": "incorrect_client_credentials"})
+            if self.path == "/login/device/code":
+                st["n"] += 1
+                dc, uc = "dc_e2e_%d" % st["n"], "E2E-%04d" % st["n"]
+                st["devices"][dc] = {"user_code": uc, "approved": False, "used": False}
+                return self.reply({"device_code": dc, "user_code": uc, "expires_in": 900, "interval": 1,
+                                   "verification_uri": "http://127.0.0.1:%d/login/device" % PORT})
+            g = f.get("grant_type")
+            if g == "urn:ietf:params:oauth:grant-type:device_code":
+                d = st["devices"].get(f.get("device_code"))
+                if not d or d["used"]:
+                    return self.reply({"error": "incorrect_device_code"})
+                if not d["approved"]:
+                    return self.reply({"error": "authorization_pending"})
+                d["used"] = True
+                return self.reply(issue())
+            if g == "refresh_token":
+                st["refreshes"] += 1
+                if f.get("refresh_token") not in st["refresh"]:
+                    return self.reply({"error": "bad_refresh_token"})
+                st["refresh"].discard(f.get("refresh_token"))
+                return self.reply(issue())
+            return self.reply({"error": "unsupported_grant_type"})
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
+PY
+setsid python3 $D/fakegh.py $PG 30 >$D/fakegh.log 2>&1 < /dev/null & gh_pid=$!
 
 # kanata, as the operator runs it: a service of its own, in managed mode.
 cat > $D/kanata/kanata.toml <<TOML
@@ -153,6 +216,9 @@ key_files = ["$D/credential.key"]
 machine_token_slot = "towa.token"
 [webhooks]
 allow_private = true
+[logins]
+allow_http = true
+refresh_before_secs = 20
 TOML
 $BIN/towa-api credential-keygen $D/credential.key
 cat > $D/towa-broker.toml <<TOML
@@ -323,6 +389,74 @@ towa machine start $parent >/dev/null
 running $parent
 r=$(ok exec_output "{\"machine\": \"$child\", \"exec_id\": \"$exec_id\", \"stdout_offset\": 0, \"stderr_offset\": 0, \"wait_secs\": 10}")
 echo "$r" | jq -e '.running == false and .exit_code == 0 and .stdout.text == "finished\n"' >/dev/null || fail "after the suspend: $r"
+
+log "stage 2g: alice logs in to a fake GitHub outside the machine"
+cat > $D/github.toml <<'TOML'
+[slots.token]
+placeholder = "gho_ph_{id}"
+hints = { env = ["GH_TOKEN"] }
+[[allow]]
+hosts = ["echo.test"]
+allow_private = true
+[[inject]]
+slot = "token"
+hosts = ["echo.test"]
+ports = [80]
+plaintext = true
+header = "authorization"
+TOML
+towa egress put rulesets github $D/github.toml >/dev/null
+cat > $D/github-app.json <<JSON
+{"client_id": "Iv1.e2e", "slot": "github.token",
+ "device_authorization_url": "http://127.0.0.1:$PG/login/device/code",
+ "token_url": "http://127.0.0.1:$PG/login/oauth/access_token"}
+JSON
+towa oauth-app put github --file $D/github-app.json >/dev/null
+alice credential login github --description e2e >$D/login.json 2>$D/login.err & login_pid=$!
+code=
+for _ in $(seq 50); do
+  code=$(sed -n 's/.*enter the code \([^ ]*\).*/\1/p' $D/login.err); [ -n "$code" ] && break; sleep 0.2
+done
+[ -n "$code" ] || fail "no code from towa credential login: $(cat $D/login.err)"
+grep -q "open http://127.0.0.1:$PG/login/device " $D/login.err || fail "no URL to open: $(cat $D/login.err)"
+curl -sS -X POST --data "user_code=$code" http://127.0.0.1:$PG/approve >/dev/null
+wait $login_pid || fail "the login: $(cat $D/login.json $D/login.err)"
+gh_cred=$(jq -r .credential $D/login.json)
+case "$gh_cred" in crd_*) ;; *) fail "the login's Credential: $(cat $D/login.json)";; esac
+alice credential show $gh_cred | jq -e '.owner == "'$alice_id'" and .project == null and .login.state == "active"' >/dev/null \
+  || fail "alice's personal Credential: $(alice credential show $gh_cred)"
+issued() { curl -sS http://127.0.0.1:$PG/state | jq -r "$1"; }
+
+log "stage 2g: her machine uses the token without holding it"
+ghm=$(alice machine create e2e --template light --name gh --egress-ruleset github --credential github.token=$gh_cred | jq -r .id)
+running $ghm; latest
+case "$(in_machine $ghm 'printenv GH_TOKEN')" in gho_ph_*) ;; *) fail "no GH_TOKEN placeholder in the guest";; esac
+gh_seen() { in_machine $ghm 'curl -sS -m 10 -H "authorization: Bearer $GH_TOKEN" http://echo.test/ 2>&1' \
+  | grep -oE 'Bearer gho_e2e_[0-9]+' | head -1 | cut -d' ' -f2; }
+# The token the fake gave last (a refresh may have come while the machine booted).
+got=$(gh_seen)
+[ -n "$got" ] && issued '.issued' | jq -e --arg t "$got" 'index($t) != null' >/dev/null \
+  || fail "the upstream did not get a token the fake gave: '$got' ($(issued .issued))"
+in_machine $ghm 'cat /proc/1/environ /proc/self/environ | tr "\0" "\n"' \
+  | grep -qE 'gho_e2e|ghr_e2e|dc_e2e' && fail "a token or the device code is in the guest"
+
+log "stage 2g: refreshed before it expires (every 15 s here); the new token arrives"
+for _ in $(seq 60); do [ "$(issued '.issued[-1]')" != "$got" ] && break; sleep 1; done
+[ "$(issued '.issued[-1]')" != "$got" ] || fail "no refresh in 60 seconds: $(alice credential show $gh_cred)"
+# The latest token, read again each time (another refresh may come meanwhile).
+for _ in $(seq 20); do
+  seen=$(gh_seen); newer=$(issued '.issued[-1]')
+  [ "$seen" = "$newer" ] && [ "$seen" != "$got" ] && break; sleep 1
+done
+[ "$seen" = "$newer" ] && [ "$seen" != "$got" ] || fail "after the refresh, the upstream got '$seen' (wanted $newer)"
+alice credential show $gh_cred | jq -e '.login.state == "active"' >/dev/null || fail "the login after the refresh"
+grep -qa -E 'gho_e2e|ghr_e2e|dc_e2e' $D/api.log $D/broker.log $D/node.log $D/kanata.log $D/kanata/requests.jsonl \
+  && fail "a token or the device code is in a log"
+case "${DB:-}" in
+  "") grep -qa -E 'gho_e2e|ghr_e2e|dc_e2e' $D/api.db* && fail "a token or the device code is in towa-api's database as sent" ;;
+esac
+alice machine rm $ghm >/dev/null
+await "gh forgotten" '.forgotten == true' 120 machine show $ghm
 
 log "deleting the parent deletes the child"
 alice machine rm $parent >/dev/null
