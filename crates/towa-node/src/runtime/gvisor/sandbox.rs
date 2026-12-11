@@ -239,8 +239,8 @@ impl Gvisor {
         self.wait_for_agent(sandbox, &spec.id).await
     }
 
-    /// Kills and tears down what a failed `what` (start, restore) left of the machine; a
-    /// failure to is only logged.
+    /// Kills and tears down what a failed `what` (start, restore) left of the machine; if that
+    /// fails too, the failure is only logged.
     pub(super) async fn clean_up_failed(&self, id: &str, slot: u64, what: crate::runtime::Attempt) {
         if let Err(t) = self.kill_and_teardown(id, slot).await {
             tracing::warn!(machine = %id, error = %t.detail.message, "cleaning up a failed {what}");

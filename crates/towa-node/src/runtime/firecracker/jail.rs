@@ -39,7 +39,7 @@ pub(super) fn find_process(jail_id: &str) -> Option<i32> {
 
 impl Firecracker {
     /// Makes the jail `jail` for a VM to run in as `uid`: its netns (with `net`'s device), the
-    /// parent cgroup, the machine's disk (`volume`) active and the chroot filled. Its root.
+    /// parent cgroup, the machine's disk (`thin_id`, `sectors`) active and the chroot filled. Its root.
     pub(super) async fn make_jail(
         &self,
         jail: &str,
@@ -250,8 +250,8 @@ impl Firecracker {
         disk::release_slot(&self.store, SLOT_KIND, slot)
     }
 
-    /// Kills and tears down what a failed `what` (start, restore) left of the machine; a
-    /// failure to is only logged.
+    /// Kills and tears down what a failed `what` (start, restore) left of the machine; if that
+    /// fails too, the failure is only logged.
     pub(super) async fn clean_up_failed(&self, id: &str, slot: u64, what: crate::runtime::Attempt) {
         if let Err(t) = self.kill_and_teardown(id, slot).await {
             tracing::warn!(machine = %id, error = %t.detail.message, "cleaning up a failed {what}");

@@ -119,7 +119,7 @@ impl Gvisor {
     }
 
     /// Makes what the sandbox `sandbox` runs in: the parent cgroup, `net`'s device, the
-    /// machine's disk (`volume`) active, then mounted with the bundle written (`prepare`), with
+    /// machine's disk (`thin_id`, `sectors`) active, then mounted with the bundle written (`prepare`), with
     /// the guest agent `agent`.
     pub(super) async fn make_sandbox(
         &self,
