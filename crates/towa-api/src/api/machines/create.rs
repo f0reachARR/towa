@@ -464,8 +464,7 @@ async fn check_egress(
     Ok(())
 }
 
-/// The machine's row, as everything before found it; its parent and policy, if any; and its
-/// event.
+/// The machine's row, as everything before found it, with its parent and policy, if any.
 struct NewMachine<'a> {
     id: &'a str,
     parent: Option<&'a str>,
@@ -482,6 +481,7 @@ struct NewMachine<'a> {
     now: i64,
 }
 
+/// Inserts the machine's row, records it with its parent and policy, and writes its event.
 async fn insert_machine(
     tx: &mut Tx<'_>,
     caller: &Caller,

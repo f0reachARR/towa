@@ -17,8 +17,6 @@ use crate::runtime::{Failure, Observed, Runtime};
 use crate::store::MachineRecord;
 
 impl Node {
-    // ---- reconciling ----
-
     /// One reconciler per machine: the lookup and the insertion under one
     /// lock, so two declarations at once do not start two.
     pub(super) fn wake_or_spawn(&self, id: &str) {

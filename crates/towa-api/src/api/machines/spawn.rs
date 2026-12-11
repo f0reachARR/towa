@@ -67,7 +67,7 @@ impl Spawn {
     }
 
     /// Whether a child's policy asks for nothing this one does not give its children.
-    pub(super) fn within(&self, parent: &Spawn) -> bool {
+    fn within(&self, parent: &Spawn) -> bool {
         let le = |c: Option<i64>, p: Option<i64>| p.is_none_or(|p| c.is_some_and(|c| c <= p));
         self.depth < parent.depth
             && self.classes.iter().all(|c| parent.classes.contains(c))
@@ -99,7 +99,7 @@ pub(crate) async fn descends(db: &Db, ancestor: &str, id: &str) -> ApiResult<boo
     Ok(false)
 }
 
-pub(super) fn denied_spawn(msg: impl Into<String>) -> ApiError {
+fn denied_spawn(msg: impl Into<String>) -> ApiError {
     ApiError::denied(format!(
         "a machine makes no machine beyond its own (ADR 6): {}",
         msg.into()
@@ -109,10 +109,10 @@ pub(super) fn denied_spawn(msg: impl Into<String>) -> ApiError {
 /// The machine whose token makes a machine, and what it may make.
 pub(super) struct Parent {
     pub(super) id: String,
-    pub(super) policy: Spawn,
-    pub(super) network: String,
-    pub(super) fields: Option<Fields>,
-    pub(super) principal: String,
+    policy: Spawn,
+    network: String,
+    fields: Option<Fields>,
+    principal: String,
 }
 
 /// The parent as read before the transaction: live, of the project, with a policy. The child's

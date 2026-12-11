@@ -8,8 +8,6 @@ use towa_node_proto::v1::{
 use super::{Node, State, err, internal, now};
 
 impl Node {
-    // ---- operations ----
-
     pub fn start_operation(
         &self,
         id: String,

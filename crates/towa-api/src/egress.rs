@@ -17,7 +17,7 @@ use towa_node_proto::v1::{EgressRulesetRef, MachineEgress};
 use crate::db::{Tx, now_ms};
 use crate::error::{ApiError, ApiResult, Kind};
 
-pub mod fields;
+pub(crate) mod fields;
 
 /// What kanata's validation needs to know of the nodes' kanata: the same as their settings
 /// files say, or towa-api accepts what the nodes refuse (or the other way round).
