@@ -13,8 +13,8 @@ use sqlx::Row;
 use tonic::transport::{Channel, Endpoint};
 use towa_node_proto::v1::node_client::NodeClient;
 use towa_node_proto::v1::{
-    ErrorDetail, ErrorKind, GetStateRequest, HelloRequest, Image, MachineStatus, NodeState,
-    NodeStatus, Operation, WatchRequest, event,
+    ErrorDetail, ErrorKind, GetStateRequest, HelloRequest, HelloResponse, Image, MachineStatus,
+    NodeState, NodeStatus, Operation, WatchRequest, event,
 };
 
 use crate::db::{Db, now_ms};
@@ -278,10 +278,26 @@ async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
         })
         .await?
         .into_inner();
+    check_node(db, cfg, node, recorded.as_deref(), &hello).await?;
+    record_hello(db, node, recorded.is_none(), &hello).await?;
 
-    // The node behind the address must be the one recorded: a mistyped
-    // address must not make every machine anew on another node.
-    match &recorded {
+    let state = client.get_state(GetStateRequest {}).await?.into_inner();
+    let mut view = View::from_state(state);
+    report_unknown(db, node, &view).await?;
+    step(db, node, &mut client, &mut view).await?;
+    follow(db, cfg, node, &mut client, view).await
+}
+
+/// The node behind the address must be the one recorded: a mistyped
+/// address must not make every machine anew on another node.
+async fn check_node(
+    db: &Db,
+    cfg: &Config,
+    node: &str,
+    recorded: Option<&str>,
+    hello: &HelloResponse,
+) -> anyhow::Result<()> {
+    match recorded {
         Some(id) if *id != hello.node_id => {
             let mut tx = db.begin().await?;
             emit(
@@ -299,8 +315,17 @@ async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
             tokio::time::sleep(cfg.max_backoff).await;
             anyhow::bail!("node {node} answered as {}, not {id}", hello.node_id);
         }
-        _ => {}
+        _ => Ok(()),
     }
+}
+
+/// Keeps what the node said of itself; the node is registered at its first answer.
+async fn record_hello(
+    db: &Db,
+    node: &str,
+    first: bool,
+    hello: &HelloResponse,
+) -> anyhow::Result<()> {
     let hello_json = json!({
         "node_id": hello.node_id,
         "version": hello.node_version,
@@ -309,7 +334,7 @@ async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
             .map(|c| json!({"name": c.name, "capabilities": c.capabilities}))
             .collect::<Vec<_>>(),
         "data_endpoint": hello.data_endpoint,
-        "capacity": hello.capacity.map(|c| json!({
+        "capacity": hello.capacity.as_ref().map(|c| json!({
             "vcpus": c.vcpus, "memory_bytes": c.memory_bytes, "disk_bytes": c.disk_bytes, "machines": c.machines,
         })),
     });
@@ -320,7 +345,7 @@ async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
         .bind(node)
         .execute(&mut *tx)
         .await?;
-    if recorded.is_none() {
+    if first {
         emit(
             &mut tx,
             None,
@@ -333,12 +358,18 @@ async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
     }
     tx.commit().await?;
     db.events.notify_waiters();
+    Ok(())
+}
 
-    let state = client.get_state(GetStateRequest {}).await?.into_inner();
-    let mut view = View::from_state(state);
-    report_unknown(db, node, &view).await?;
-    step(db, node, &mut client, &mut view).await?;
-
+/// Follows the node's changes from the revision `view` has, and takes a step after each, at
+/// every resync and whenever the database changes. Ends only with an error.
+async fn follow(
+    db: &Db,
+    cfg: &Config,
+    node: &str,
+    client: &mut NodeClient<Channel>,
+    mut view: View,
+) -> anyhow::Result<()> {
     let mut stream = client
         .watch(WatchRequest {
             from_revision: view.revision,
@@ -368,7 +399,7 @@ async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
         }
         woken.set(db.events.notified());
         woken.as_mut().enable();
-        step(db, node, &mut client, &mut view).await?;
+        step(db, node, client, &mut view).await?;
     }
 }
 
