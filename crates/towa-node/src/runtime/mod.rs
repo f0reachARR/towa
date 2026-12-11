@@ -9,6 +9,7 @@ pub mod disk;
 #[cfg(feature = "fake")]
 pub mod fake;
 pub mod firecracker;
+pub mod guest;
 pub mod gvisor;
 pub mod net;
 pub mod oci;

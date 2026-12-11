@@ -3,16 +3,12 @@
 use std::path::Path;
 use std::time::Duration;
 
-use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tonic::transport::{Channel, Endpoint, Uri};
-use towa_guest_proto::v1::HelloRequest;
-use towa_guest_proto::v1::guest_client::GuestClient;
-use towa_node_proto::v1::ErrorKind;
+use tonic::transport::Channel;
 
 use super::{AGENT_PORT, Firecracker};
-use crate::runtime::{Failure, Result};
+use crate::runtime::{Result, guest};
 
 /// Opens a connection to the guest's vsock port through Firecracker's
 /// hybrid vsock socket.
@@ -50,39 +46,21 @@ async fn dial_vsock_inner(uds: &Path, port: u32) -> std::io::Result<UnixStream> 
 
 impl Firecracker {
     pub(super) async fn wait_for_agent(&self, jail: &str, machine_id: &str) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + self.cfg.boot_timeout;
-        let mut last = String::new();
-        while tokio::time::Instant::now() < deadline {
-            match self.channel(jail).await {
-                Ok(ch) => {
-                    let mut client = GuestClient::new(ch);
-                    let hello = client.hello(HelloRequest {
-                        machine_id: machine_id.into(),
-                    });
-                    match tokio::time::timeout(Duration::from_secs(2), hello).await {
-                        Ok(Ok(_)) => return Ok(()),
-                        Ok(Err(e)) => last = e.to_string(),
-                        Err(_) => last = "hello timed out".into(),
-                    }
-                }
-                Err(e) => last = e.detail.message,
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        Err(Failure::retry(
-            ErrorKind::GuestUnreachable,
-            format!("the guest agent did not answer: {last}"),
-        ))
+        guest::wait_for_agent(
+            self.cfg.boot_timeout,
+            machine_id,
+            || self.channel(jail),
+            || None,
+        )
+        .await
     }
 
     pub(super) async fn channel(&self, jail: &str) -> Result<Channel> {
         let uds = self.jail_root(jail).join("v.sock");
-        Endpoint::from_static("http://guest")
-            .connect_with_connector(tower::service_fn(move |_: Uri| {
-                let uds = uds.clone();
-                async move { dial_vsock(&uds, AGENT_PORT).await.map(TokioIo::new) }
-            }))
-            .await
-            .map_err(|e| Failure::retry(ErrorKind::GuestUnreachable, format!("{e:?}")))
+        guest::channel(move || {
+            let uds = uds.clone();
+            async move { dial_vsock(&uds, AGENT_PORT).await }
+        })
+        .await
     }
 }
