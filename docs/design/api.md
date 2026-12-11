@@ -96,9 +96,9 @@ egress の Principal（[ADR 5](../adr/0005-principal-egress.md)）は、作成�
 | `images:write` | Image の取り込みと削除、Template の作成と削除 | member |
 | `projects:admin` | Project のメンバーの変更 | admin |
 | `tokens:write` | 自分のトークンから狭めたトークンを作る、取り消す | （役割は問わない） |
-| `credentials:write` | 自分の Credential を取り消す（段階 1e）。自分の値を送って、自分の Credential を登録する（段階 2a） | （役割は問わない） |
+| `credentials:write` | 自分の Credential を取り消す（段階 1e）。自分の値を送って、自分の Credential を登録する（段階 2a）。マシンの外でのログインを始める（段階 2g。Project で共有するには、その Project の `projects:admin` も要る） | （役割は問わない） |
 | `egress:grant` | マシンへの期限つきの許可の作成と取り消し（段階 1e） | admin |
-| `operator` | Node、Principal、Project の作成。egress の資源（secret source、ruleset、profile）の変更と、Credential の登録（段階 1e） | 運用者 |
+| `operator` | Node、Principal、Project の作成。egress の資源（secret source、ruleset、profile）の変更と、Credential の登録（段階 1e）。OAuth App の変更（段階 2g） | 運用者 |
 
 段階 2f から、Machine を操作するスコープ（`machines:write`、`machines:exec`、commit の `images:write`）は、役割に加えて、マシンの共有の一覧に入っていることも求める（[マシンを操作できる人](sharing.md)）。
 
@@ -185,6 +185,28 @@ Principal とトークンの作成は、冪等キーの対象にしない。
 - **同時の要求**：一覧の変更、egress の欄の変更、子の作成は、どれも egress の版を上げたあと、根の行を更新して押さえ、それから一覧と結びつけを読む。一覧を足す変更と、木のどこかへの個人の Credential の結びつけは、この順番を待つので、両方が通ることはない。組み立ては一覧に従う（共有の木の個人の Credential は配らない）ので、一覧の変更も egress の版を上げる。
 - **`409` の中身**：個人の Credential を結びつけている木に人を足すと、`FAILED_PRECONDITION` の `bound` に、マシン、slot、Credential を並べて返す。忘れ終えたマシンは数えない。
 - **試験**：`crates/towa-api/tests/sharing.rs`。
+
+### マシンの外でのログイン（段階 2g）
+
+[マシンの外でのログイン](logins.md) のとおり、towa-api が OAuth App の device flow を行い、トークンを Credential の値として持つ。
+
+| 操作 | パス | 権限 |
+| --- | --- | --- |
+| OAuth App の登録、消す | `PUT`、`DELETE /v1/oauth-apps/{name}` | `operator` |
+| OAuth App を読む、一覧 | `GET /v1/oauth-apps/{name}`、`GET /v1/oauth-apps` | トークンを持つ人すべて（マシンのトークンは除く） |
+| ログインを始める | `POST /v1/logins`（冪等キーが要る） | `credentials:write`。`project` を渡すと、その Project の `projects:admin` |
+| ログインを読む | `GET /v1/logins/{id}` | 始めた人（権限の元）か運用者。ほかは `404` |
+
+- **マシンのトークン**：どの経路も `MACHINE_ROUTES` に入れていないので、`403` で断る。
+- **表**：`oauth_apps`（運用者の資源）、`logins`（ログインの資源。`device_code` は封じて置き、終わると消す）、`credential_logins`（Credential ごとに一行。refresh token は封じて置く。アクセストークンの期限、次に更新する時刻 `refresh_ms`、失敗の回数と最後の誤り、借用）。
+- **封の関連データ**：値は Credential の ID、refresh token は `<Credential の ID>/refresh_token`、`device_code` は `<ログインの ID>/device_code` で封じる。どれも、ほかの行や、ほかの種類の値としては開かない。
+- **外への呼び出しとトランザクション**：`POST /v1/logins` は、冪等キーで送り直しかを確かめてから、トランザクションを開かずに device authorization のエンドポイントを呼び、答えを得てから、冪等キーの記録とログインを一つのトランザクションで書く。送り直しは、最初の応答を返し、OAuth App には問い合わせない。
+- **常駐の処理**：`logins::spawn`（Webhook の送信と同じ形）。期限の来たログインと更新を、一回の実行ごとに 60 秒の借用（`lease_until_ms`、`lease_owner`）で押さえ、借用を持ったまま問い合わせ、答えを借用を条件にした一つのトランザクションで書く。問い合わせの時間は 25 秒までなので、借用のうちに終わる。
+- **行の順番**：Credential の値とトークンを書くトランザクション（完了、ログインし直し、更新、期限切れ）は、`credentials`（取り消されていないことを条件にした空の更新）、`credential_logins`、`credential_values`、イベントの順に行を押さえる。取り消しも同じ順で `credential_logins` と `credential_values` を消すので、PostgreSQL で互いに待ち合って止まらない。新しい Credential を作る完了だけは、最初に egress の版を上げる。
+- **ログインし直しと更新**：ログインし直しは、`credential_logins` の借用も外す。実行中の更新は、借用を失って書けず、ログインし直しのトークンが残る。
+- **towa-broker**：`Resolve` は、値と期限を一つの問い合わせで読む（更新は二つを一つのトランザクションで書く）。期限があれば値に `expires_at` を付け、`ttl` を期限までに縮める。期限を過ぎると、理由 `login-expired` で値を返さない。
+- **誤りの種類**：OAuth App のエンドポイントが断るか応答しないと、`502` の `UPSTREAM_FAILED`。
+- **試験**：`crates/towa-api/tests/logins.rs`、`crates/towa-broker/tests/transport.rs`。
 
 ## Operation
 

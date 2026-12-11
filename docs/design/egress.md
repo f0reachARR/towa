@@ -169,7 +169,7 @@ towa は、承認の依頼を資源として持たない。
 - **登録**：持ち主は `POST /v1/credentials` に `slot` と値を送る。slot が placeholder を一つ持つなら `value`（文字列）、`fields` を持つなら、その名前をすべて持つ `fields` にする。`source` と `ref` は送らない。towa-api は、towa-broker の secret source を `source` に、Credential の ID を `ref` に書く。値は合わせて 64 KiB までで、応答にもイベントにも出さない。CLI は `towa credential store --slot S [--value-file F | --field NAME=FILE ...]` で、値をコマンドラインに置かない（ファイルか標準入力から読む）。
 - **登録できる人**：値の持ち主は、送った本人である。他人を持ち主にできるのは運用者だけで、Project で共有するには、その Project の admin（`projects:admin`）が要る。運用者が `ref` で登録するときに、towa-broker の secret source は使えない。
 - **保管**：値は `credential_values` の表に、共通鍵（ChaCha20-Poly1305）で封をして置く。封には鍵の ID と、関連データとして Credential の ID を含めるので、別の行に移しても開かない。鍵は `towa-api credential-keygen` で作り（16 進の 32 バイト、0600）、towa-api と towa-broker の設定の `[broker]` の `key_files` に並べる。先頭の鍵で封をし、どの鍵でも開くので、新しい鍵を先頭に足せば替えられる。取り消すと、値の行を消す。
-- **答え**：`Resolve` の `ref` を Credential の ID、`client` をマシンの ID として、Credential が towa-broker のものであること、マシンの欄のその slot に今結びついていること、組み立てと同じ条件で使えること（取り消されていない、持ち主が無効でない、個人のものなら持ち主が Project にいる）を毎回確かめる。満たさなければ値を返さず、理由（`reason`）だけを返す。返すのは、slot の inject rule が書く field だけである（kanata の broker の約束。交換のために持つ refresh token を kanata のキャッシュに置かない）。値には設定の `ttl_secs`（既定 60 秒）の `ttl` を付ける。
+- **答え**：`Resolve` の `ref` を Credential の ID、`client` をマシンの ID として、Credential が towa-broker のものであること、マシンの欄のその slot に今結びついていること、組み立てと同じ条件で使えること（取り消されていない、持ち主が無効でない、個人のものなら持ち主が Project にいる）を毎回確かめる。満たさなければ値を返さず、理由（`reason`）だけを返す。返すのは、slot の inject rule が書く field だけである（kanata の broker の約束。交換のために持つ refresh token を kanata のキャッシュに置かない）。値には設定の `ttl_secs`（既定 60 秒）の `ttl` を付ける。ログインで得た値（段階 2g）には、アクセストークンの期限を `expires_at` として付け、`ttl` を期限までに縮め、期限を過ぎると理由 `login-expired` で返さない。
 - **待ち受け**：同じホストの kanata には Unix ソケット（`listen = "unix:PATH"`。ソケットは 0600）、ほかのホストからは mTLS（`listen = "tcp:HOST:PORT"` と `[tls]` の `cert`、`key`、`client_ca`）で待ち受ける。答えは値そのものなので、クライアント証明書なしの TCP では待ち受けない。ソケットは最初から 0600 で作るので、kanata は towa-broker と同じ uid（か root）で動かす。動いている towa-broker のソケットは奪わない。
 - **冪等キー**：送り直しを見分けるための要求のハッシュには、値をそのまま入れず、鍵から導いた HMAC に置き換えて入れる。DB を読めても、鍵がなければ値の候補を試せない。
 - **DB**：towa-api と同じ DB を読み、スキーマは変えない。towa-api より古いスキーマの DB では起動しない。
@@ -177,7 +177,7 @@ towa は、承認の依頼を資源として持たない。
 
 ### 段階 2a で作っていないもの
 
-- 値の差し替え。今は取り消して作り直す。
+- API で送った値の差し替え。今は取り消して作り直す。ログインで得た値は、ログインし直しと更新で差し替わる（段階 2g、[マシンの外でのログイン](logins.md)）。
 - 運用者が ruleset の slot の `fields` を後から変えたときの確かめ。持っている値の field の名前は古いままになり、kanata は値を得られない。
 - kanata の broker rule（`broker`）に渡す slot の値。今の towa-broker は inject rule の field だけを返す。
 - towa-broker が、問い合わせてきた kanata のノードと、マシンのノードが同じかを確かめること。ノードごとのクライアント証明書から、ノードを引けるようにしてから足す（段階 4 の mTLS と合わせる）。
