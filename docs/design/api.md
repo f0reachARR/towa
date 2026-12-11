@@ -217,8 +217,8 @@ Principal とトークンの作成は、冪等キーの対象にしない。
 | --- | --- | --- |
 | 登録を書く（全体を置き換える）、読む、消す | `PUT`、`GET`、`DELETE /v1/source-clients/{source}` | `operator` |
 
-- **本文**：`{"names": ["oauth-broker.internal"], "unix": false}`。`names` は broker のクライアント証明書の SAN の DNS 名（小文字にそろえ、重なりを除く。32 個まで）。`unix` を真にすると、Unix ソケットでつないだ broker が名乗れる。どちらもない登録は `400` で断る。
-- **source**：egress の secret source で、型が `grpc` のもの（ないと `404`、型が違うと `400`）。towa-broker の source（`[broker] source`）は、towa-broker が自分で答えるので断る（`400`）。登録のある secret source は消せない（`409`。先に登録を消す）。
+- **本文**：`{"names": ["oauth-broker.internal"], "unix": false}`。`names` は broker のクライアント証明書の SAN の DNS 名（小文字にそろえ、重なりを除く。32 個まで）。書いたとおりの文字列で照らし合わせるので、`*` は断る。`unix` を真にすると、Unix ソケットでつないだ broker が名乗れる。どちらもない登録は `400` で断る。
+- **source**：egress の secret source で、型が `grpc` のもの（ないと `404`、型が違うと `400`）。towa-broker の source（`[broker] source`）は、towa-broker が自分で答えるので断る（`400`）。登録のある secret source は消せない（`409`。先に登録を消す）。secret source の削除は、登録の書き込みと同じカウンターの行を先に上げて、並んで待つ。あとで `[broker] source` が登録のある名前に変わっても、その source は名乗れない（`PERMISSION_DENIED`）。
 - **表と世代**：`source_clients`（source、`names` は JSON の文字列、`unix`、`generation`、作成と更新の時刻）。書くたびに（同じ内容でも）カウンターの行 `source_clients` を上げて、その値を `generation` にする。開いている `Watch` は、つないだときの世代と今の世代が違えば（行が消えても）閉じる。カウンターから取るので、消して作り直しても世代は違う。
 - **イベント**：`source_client.changed`、`source_client.deleted`（Project を持たない）。
 - **CLI**：`towa source-client put SOURCE --name N... [--unix]`、`show SOURCE`、`rm SOURCE`。

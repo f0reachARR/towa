@@ -125,7 +125,7 @@ impl Source for Service {
         let who = Identity::of(self.transport, &request);
         let r = request.into_inner();
         let mut conn = self.shared.db.pool.acquire().await.map_err(unavailable)?;
-        authorize(&mut conn, &who, &r.source).await?;
+        authorize(&mut conn, &self.shared.broker, &who, &r.source).await?;
         let v = check_one(
             &mut conn,
             self.shared.vault(),
@@ -153,12 +153,12 @@ impl Source for Service {
         let who = Identity::of(self.transport, &request);
         let r = request.into_inner();
         let mut tx = self.shared.db.begin().await.map_err(unavailable)?;
-        authorize(&mut tx, &who, &r.source).await?;
+        authorize(&mut tx, &self.shared.broker, &who, &r.source).await?;
         // The version before the rows (crate::egress), as the nodes' configuration is read.
         let version = crate::egress::version(&mut tx).await.map_err(unavailable)?;
         let w = crate::egress::World::load(&mut tx)
             .await
-            .map_err(|e| tonic::Status::unavailable(e.message))?;
+            .map_err(|e| unavailable(e.message))?;
         tx.commit().await.map_err(unavailable)?;
         Ok(tonic::Response::new(ListResponse {
             version: version as u64,
@@ -175,7 +175,7 @@ impl Source for Service {
         let who = Identity::of(self.transport, &request);
         let source = request.into_inner().source;
         let mut conn = self.shared.db.pool.acquire().await.map_err(unavailable)?;
-        let reg = authorize(&mut conn, &who, &source).await?;
+        let reg = authorize(&mut conn, &self.shared.broker, &who, &source).await?;
         let version = crate::egress::version(&mut conn)
             .await
             .map_err(unavailable)?;
@@ -229,7 +229,8 @@ async fn follow(
                         return;
                     }
                 }
-                if now.egress != sent && now.egress != 0 {
+                // Only newer: a poll that began before the Watch opened may end after it.
+                if now.egress > sent {
                     sent = now.egress;
                     if tx.send(tick(sent)).await.is_err() {
                         return;

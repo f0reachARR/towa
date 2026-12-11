@@ -87,19 +87,26 @@ pub async fn registration(
 }
 
 /// The registration of `source` if `who` may name it; `PERMISSION_DENIED` otherwise, the same
-/// for a source without a registration as for one `who` is not in.
+/// for a source without a registration as for one `who` is not in. towa-broker's source is
+/// never named, even if a registration from before it became so is left.
 pub async fn authorize(
     conn: &mut sqlx::AnyConnection,
+    broker: &crate::broker::Broker,
     who: &Identity,
     source: &str,
 ) -> Result<Registration, tonic::Status> {
+    if source == broker.source {
+        return Err(denied());
+    }
     match registration(conn, source)
         .await
         .map_err(super::unavailable)?
     {
         Some(r) if r.permits(who) => Ok(r),
-        _ => Err(tonic::Status::permission_denied(
-            "this broker may not name the source",
-        )),
+        _ => Err(denied()),
     }
+}
+
+fn denied() -> tonic::Status {
+    tonic::Status::permission_denied("this broker may not name the source")
 }

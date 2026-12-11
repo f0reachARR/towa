@@ -58,7 +58,7 @@ fn names(body: &Value) -> ApiResult<Vec<String>> {
         ApiError::invalid(
             "names",
             format!(
-                "a list of at most {MAX_NAMES} DNS names (a-z, 0-9, -, ., * ; at most {MAX_NAME} characters each)"
+                "a list of at most {MAX_NAMES} DNS names (a-z, 0-9, - and ., matched as written: no wildcards; at most {MAX_NAME} characters each)"
             ),
         )
     };
@@ -73,7 +73,7 @@ fn names(body: &Value) -> ApiResult<Vec<String>> {
         let ok = !n.is_empty()
             && n.len() <= MAX_NAME
             && n.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '*'));
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'));
         if !ok {
             return Err(bad());
         }

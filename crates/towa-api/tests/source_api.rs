@@ -203,6 +203,7 @@ async fn a_broker_learns_which_logins_it_may_use() {
             (OAUTH, json!({"names": [], "unix": false}), 400),
             (OAUTH, json!({"names": ["bad name"]}), 400),
             (OAUTH, json!({"names": BROKER_NAME}), 400),
+            (OAUTH, json!({"names": ["*.internal"]}), 400),
             (BROKER_SOURCE, json!({"unix": true}), 400),
             ("nope", json!({"unix": true}), 404),
         ] {
@@ -468,6 +469,44 @@ async fn a_broker_learns_which_logins_it_may_use() {
         let (st, b3) = status(&mut c, "claude", &m1).await;
         assert_eq!(st, Status::Assigned, "{name}");
         assert_ne!(b3, b2, "{name}: sharing changes the binding");
+        let l = list(&mut c, OAUTH).await.unwrap();
+        assert_eq!(
+            find(&l, "claude", &m1).unwrap().binding,
+            b3,
+            "{name}: List as Check"
+        );
+        assert!(find(&l, "claude-me", &m1).is_none(), "{name}");
+
+        // Rows from before the rule, with two Credentials of one source and ref in a machine:
+        // no assignment, in Check and in List alike.
+        let fields = json!({"profile": "web", "credentials": {"claude.session": team2, "claude.extra": dup}});
+        sqlx::query("UPDATE machines SET egress = $1 WHERE id = $2")
+            .bind(fields.to_string())
+            .bind(&m1)
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            status(&mut c, "claude", &m1).await.0,
+            Status::NotAssigned,
+            "{name}"
+        );
+        assert!(
+            find(&list(&mut c, OAUTH).await.unwrap(), "claude", &m1).is_none(),
+            "{name}"
+        );
+        let fields = json!({"profile": "web", "credentials": {"claude.session": team2}});
+        sqlx::query("UPDATE machines SET egress = $1 WHERE id = $2")
+            .bind(fields.to_string())
+            .bind(&m1)
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            status(&mut c, "claude", &m1).await,
+            (Status::Assigned, b3),
+            "{name}"
+        );
 
         // Another source's Credential with the same ref is not this source's assignment, and
         // another source may not be named.
@@ -566,8 +605,7 @@ async fn a_broker_learns_which_logins_it_may_use() {
             }
         };
         assert!(
-            matches!(&closed, Ok(None))
-                || matches!(&closed, Err(e) if e.code() == tonic::Code::Aborted),
+            matches!(&closed, Err(e) if e.code() == tonic::Code::Aborted),
             "{name}: {closed:?}"
         );
         let mut w = c
@@ -578,9 +616,29 @@ async fn a_broker_learns_which_logins_it_may_use() {
             .unwrap()
             .into_inner();
         next_tick(&mut w).await.unwrap().unwrap();
+        // Only by certificate names now: the socket's broker is refused.
+        let (st, _) = call(
+            &api,
+            Method::PUT,
+            &path,
+            Some(json!({"names": [BROKER_NAME]})),
+        )
+        .await;
+        assert_eq!(st, 200, "{name}");
+        let closed = loop {
+            match next_tick(&mut w).await {
+                Ok(Some(_)) => continue,
+                end => break end,
+            }
+        };
+        assert!(
+            matches!(&closed, Err(e) if e.code() == tonic::Code::Aborted),
+            "{name}: {closed:?}"
+        );
+        let e = list(&mut c, OAUTH).await.unwrap_err();
+        assert_eq!(e.code(), tonic::Code::PermissionDenied, "{name}");
         let (st, _) = call(&api, Method::DELETE, &path, None).await;
         assert_eq!(st, 204, "{name}");
-        assert!(!matches!(next_tick(&mut w).await, Ok(Some(_))), "{name}");
         let e = c
             .watch(WatchRequest {
                 source: OAUTH.into(),

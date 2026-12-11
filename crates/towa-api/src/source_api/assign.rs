@@ -96,10 +96,10 @@ pub fn list(w: &World, vault: &Vault, source: &str) -> Vec<Assignment> {
     let mut out = vec![];
     for (client, m) in &w.machines {
         let mut by_ref: BTreeMap<&str, Vec<(&str, &Credential)>> = BTreeMap::new();
-        for cid in m.fields.credentials.values() {
+        for (slot, cid) in &m.fields.credentials {
             if let Some(c) = w.credentials.get(cid)
                 && c.source == source
-                && m.fields.credentials.get(&c.slot) == Some(cid)
+                && *slot == c.slot
             {
                 by_ref
                     .entry(c.reference.as_str())

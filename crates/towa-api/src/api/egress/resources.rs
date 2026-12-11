@@ -150,6 +150,13 @@ pub(super) async fn delete_resource(
             );
         }
     }
+    if kind == ResourceKind::SecretSources {
+        // Queued with the writers of registrations, so that none is made for it meanwhile.
+        sqlx::query("UPDATE counters SET n = n + 1 WHERE id = $1")
+            .bind(crate::source_api::service::CLIENTS)
+            .execute(&mut *tx)
+            .await?;
+    }
     if kind == ResourceKind::SecretSources
         && sqlx::query("SELECT 1 FROM source_clients WHERE source = $1")
             .bind(&name)
