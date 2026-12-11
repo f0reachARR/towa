@@ -333,7 +333,7 @@ towa-broker と towa-mcp を先に作り、その上に、マシンの中のエ�
 
 #### 2h：外の broker への約束と API
 
-- マシンの中での OAuth のログイン（Claude Code の PKCE と kanata の `Rewrite`）は、別のリポジトリの broker が受け持つ。ログインはマシンごとに持つ。towa は、その broker が頼ってよい約束と、broker が呼ぶ gRPC の API（towa-api の `Check`、`List`、`Watch`）を用意する。割り当てごとに binding を渡し、Credential の付け替えや、個人のマシンの共有への変更でログインが終わるようにする。broker は問い合わせのたびに `Check` で確かめる（[外の broker への約束と API](design/broker-api.md)。2026-12-11 に決めた）。
+- マシンの中での OAuth のログイン（Claude Code の PKCE と kanata の `Rewrite`）は、別のリポジトリの broker が受け持つ。ログインはマシンごとに持つ。towa は、その broker が頼ってよい約束と、broker が呼ぶ gRPC の API（towa-api の `Check`、`List`、`Watch`）を用意する。割り当てごとに binding を渡し、Credential の付け替えや、マシンの木の共有の一覧の変更（個人から共有へ、一覧の人の入れ替え）でログインが終わるようにする。broker は問い合わせのたびに `Check` で確かめる（[外の broker への約束と API](design/broker-api.md)。2026-12-11 に決めた）。
 - 完了条件：broker 役のテスト用のクライアントで、`Check` が割り当て、binding、状態（使える、止まっている、ない）を正しく返すこと。付け替えと共有への変更で binding が変わること。`List` と `Watch` で割り当ての変化を取りこぼさないこと。ほかの source と、登録のない証明書は見えないこと。本物の broker で確かめるまでは、proto を `v1alpha` とする。
 
 #### 2h より後

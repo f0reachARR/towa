@@ -51,7 +51,7 @@ kanata は、交換の直列化とキャッシュの破棄を、`ref` とクラ�
 外の broker は、次のことを前提にしてよい。
 
 - **クライアント名**：マシンの ID である。towa は、一度使った ID を別のマシンに使わない。
-- **一つのマシンに一つ**：towa は、一つのマシンの二つの slot に、同じ source と `ref` の Credential を結びつけることを断る。対象は型が `grpc` の secret source（broker が答えるもの）の Credential だけで、`env` や `file` の source の値は二つの slot に入れてよい。そのため、source、`ref`、クライアントの組で、割り当ては多くても一つである。この規則より前の行で二つ結びついているものは、割り当てがないものとして答える（`NOT_ASSIGNED`、`List` に出さない）。
+- **一つのマシンに一つ**：towa は、一つのマシンの二つの slot に、同じ source と `ref` の Credential を結びつけることを断る。対象は型が `grpc` の secret source（broker が答えるもの）の Credential だけで、`env` や `file` の source の値は二つの slot に入れてよい。そのため、source、`ref`、クライアントの組で、割り当ては多くても一つである。この規則より前の行で二つ結びついているものと、`env` や `file` の source で二つ結びつけたあとに source の型を `grpc` に変えたものは、割り当てがないものとして答える（`NOT_ASSIGNED`、`List` に出さない）。
 - **マシンを消したとき**：kanata がクライアントを消し、プレースホルダーが替わる。
 - **suspend と restore**：クライアントとそのアドレスは、削除まで保たれる。ログインはそのまま使える。
 - **ノードの移動や kanata の状態の作り直し**：プレースホルダーが替わるので、ログインし直しになる（安全側に倒れる）。
