@@ -19,8 +19,7 @@ DB_URL=${TOWA_DATABASE_URL:-sqlite://$V/api/towa.db?mode=rwc}
 DATA_ENDPOINT=${TOWA_DATA_ENDPOINT:-http://127.0.0.1:7441}
 # The data plane listens on the endpoint's port, so that the one address works both from the
 # host (published at the same port) and from inside the container (`docker exec ... towa exec`).
-DATA_PORT=${DATA_ENDPOINT##*:}; DATA_PORT=${DATA_PORT%%/*}
-case "$DATA_PORT" in '' | *[!0-9]*) DATA_PORT=7441 ;; esac
+DATA_PORT=${DATA_ENDPOINT#*://}; DATA_PORT=${DATA_PORT%%/*}; DATA_PORT=${DATA_PORT##*:}
 ADMIN=${TOWA_ADMIN_NAME:-admin}
 NODE=${TOWA_NODE_NAME:-n1}
 KERNEL=${TOWA_KERNEL:-/opt/towa/guest/kernel/vmlinux}
@@ -46,7 +45,7 @@ settings() {
   if [ -f "$f" ] && [ "$(head -n1 "$f")" != "$MARK" ]; then
     log "$f: kept (edited by the operator)"; return
   fi
-  printf '%s\n%s\n' "$MARK" "$body" > "$f.tmp" && mv "$f.tmp" "$f"
+  (umask 077; printf '%s\n%s\n' "$MARK" "$body" > "$f.tmp") && mv "$f.tmp" "$f"
 }
 
 # ---- the container as a host ------------------------------------------------------------------
@@ -116,10 +115,17 @@ pool_up() {
   [ "$have" -ge "$want" ] || truncate -s "$want" $data   # grows only; the pool takes the new size
   if dmsetup info "$POOL" >/dev/null 2>&1; then
     # Ours only if its metadata and data devices are loops of these files.
-    mine=$(for l in $(loops_of $meta) $(loops_of $data); do lsblk -dno MAJ:MIN "$l"; done | tr -d ' ' | sort)
-    devs=$(dmsetup table "$POOL" | awk '$3 == "thin-pool" { print $4; print $5 }' | sort)
-    [ -n "$devs" ] && [ "$devs" = "$mine" ] \
-      || die "a device-mapper device named $POOL exists on the host and is not this volume's pool: set TOWA_PREFIX (or TOWA_POOL) to a name of its own"
+    mine=" $(for l in $(loops_of $meta) $(loops_of $data); do lsblk -dno MAJ:MIN "$l"; done | tr -d ' ' | tr '\n' ' ')"
+    devs=$(dmsetup table "$POOL" | awk '$3 == "thin-pool" { print $4, $5 }')
+    [ -n "$devs" ] || die "$POOL exists on the host and is not a thin pool: set TOWA_PREFIX (or TOWA_POOL)"
+    for l in $devs; do
+      case "$mine" in *" $l "*) ;; *) die "a device-mapper device named $POOL exists on the host and is not this volume's pool: set TOWA_PREFIX (or TOWA_POOL) to a name of its own" ;; esac
+    done
+    # The volume's lock is ours, so no container runs on it; still, never take down a disk in use.
+    for l in $(thins_of "$(pool_majmin)"); do
+      [ "$(dmsetup info -c --noheadings -o open "$l" | tr -d ' ')" = 0 ] \
+        || die "$l, a disk of this volume's pool, is open: is another container running on this volume?"
+    done
     log "the pool $POOL is left from an unclean stop: setting it up again"
   fi
   POOL_OURS=1
@@ -324,12 +330,14 @@ await() {
   done
   die "$name did not come up in $secs seconds"
 }
-cli() { $BIN/towa --url "http://$API_INNER" --token "$(cat $V/admin.token)" "$@"; }
+# The token in the environment, not on the command line (which every user on the host can read).
+cli() { TOWA_TOKEN="$(cat $V/admin.token)" $BIN/towa --url "http://$API_INNER" "$@"; }
 
 STOPPING=0
 stop_all() {
   local n p
   [ $STOPPING = 1 ] && return; STOPPING=1
+  trap '' TERM INT   # a second signal must not cut the teardown short
   set +e
   log "stopping"
   for n in socat towa-mcp towa-broker towa-api towa-node; do
@@ -356,18 +364,28 @@ stop_all() {
   find /sys/fs/cgroup/$PREFIX -depth -type d -exec rmdir {} \; 2>/dev/null
   log "stopped"
 }
+# ---- start ------------------------------------------------------------------------------------
+
+# Checked before the teardown is armed: it kills the machines' cgroup and processes by name, which
+# must be this container's own.
+[ "$(id -u)" = 0 ] || die "run as root in a privileged container"
+[ "$(cat /proc/self/cgroup)" = "0::/" ] \
+  || die "the container needs a cgroup namespace of its own (cgroup v2, --cgroupns=private); /proc/self/cgroup: $(cat /proc/self/cgroup | tr '\n' ' ')"
+[ "$(cat /proc/1/comm)" = tini ] || die "the container needs a PID namespace of its own (not --pid=host), with tini as PID 1"
+case "$DATA_PORT" in '' | *[!0-9]*) die "TOWA_DATA_ENDPOINT needs an explicit port (http://HOST:PORT): $DATA_ENDPOINT" ;; esac
+mkdir -p $V; chmod 0711 $V
+# One container per volume: the lock lasts as long as this process (and its children).
+exec 9> $V/.lock
+flock -n 9 || die "$V is in use by another container"
+
 trap 'stop_all; exit 0' TERM INT
 trap 'stop_all' EXIT
 
-# ---- start ------------------------------------------------------------------------------------
-
-[ "$(id -u)" = 0 ] || die "run as root in a privileged container"
 features
 setup_cgroups
 loop_nodes
 # Left in the container's layer by a `docker restart`: no mount or process behind them now.
 rm -f /run/netns/* $RUN/kanata.sock $RUN/broker.sock 2>/dev/null || true
-mkdir -p $V; chmod 0711 $V
 pool_up
 guest_files
 keys
@@ -381,7 +399,8 @@ fi
 
 first=0
 if [ ! -s $V/admin.token ]; then
-  tok=$($BIN/towa-api bootstrap $V/etc/towa-api.toml "$ADMIN") || die "towa-api bootstrap failed"
+  tok=$($BIN/towa-api bootstrap $V/etc/towa-api.toml "$ADMIN") \
+    || die "towa-api bootstrap failed (if the database has the operator already but $V/admin.token is lost, make a token with the CLI elsewhere and write it there)"
   umask 077; printf '%s\n' "$tok" > $V/admin.token.tmp && mv $V/admin.token.tmp $V/admin.token; umask 022
   first=1
   log "the operator $ADMIN's token (also in $V/admin.token; shown once): $tok"
@@ -397,28 +416,38 @@ if [ $BROKER = 1 ]; then
 fi
 [ $MCP = 1 ] && start towa-mcp $BIN/towa-mcp $V/etc/towa-mcp.toml
 
-# Once per volume: the node, and towa-broker's secret source. Nothing is allowed: no registry,
-# ruleset nor profile.
+# The node, and towa-broker's secret source, when they are not registered yet. Nothing is
+# allowed: no registry, ruleset nor profile.
 if ! cli node show "$NODE" >/dev/null 2>&1; then
   cli node add "$NODE" http://127.0.0.1:7440 >/dev/null || die "towa node add failed"
   log "node $NODE registered"
-  if [ $BROKER = 1 ]; then
+fi
+if [ $BROKER = 1 ]; then
+  src=${TOWA_BROKER_SOURCE:-towa}
+  if ! cli egress list secret-sources | jq -e --arg n "$src" '.items | any(.name == $n)' >/dev/null; then
     echo "{\"type\": \"grpc\", \"endpoint\": \"unix:$RUN/broker.sock\"}" > $RUN/broker-source.json
-    cli egress put secret-sources "${TOWA_BROKER_SOURCE:-towa}" $RUN/broker-source.json >/dev/null \
+    cli egress put secret-sources "$src" $RUN/broker-source.json >/dev/null \
       || die "registering towa-broker's secret source failed"
-    log "secret source ${TOWA_BROKER_SOURCE:-towa} (towa-broker) registered"
+    log "secret source $src (towa-broker) registered"
   fi
 fi
 hello() { cli node show "$NODE" | jq -e '.hello != null'; }
 await towa-node 60 hello
-classes=$( [ $FIRECRACKER = 1 ] && printf 'firecracker '; [ $GVISOR = 1 ] && printf gvisor )
-log "ready: classes $classes; egress $EGRESS, broker $BROKER, mcp $MCP$( [ $first = 1 ] && echo '; first start')"
+classes=
+[ $FIRECRACKER = 0 ] || classes+="firecracker "
+[ $GVISOR = 0 ] || classes+="gvisor"
+note=; [ $first = 0 ] || note="; first start"
+log "ready: classes $classes; egress $EGRESS, broker $BROKER, mcp $MCP$note"
 
-# Any process ending ends the container.
+# Any process ending ends the container. Polled: `wait -n` misses a process that ended before
+# it was called (bash has reaped it). `wait $!` on the sleep keeps SIGTERM prompt.
 set +e
-wait -n -p who "${PIDS[@]}"
-status=$?
-for n in "${!PIDS[@]}"; do [ "${PIDS[$n]}" = "${who:-}" ] && who=$n; done
-log "${who:-a process} ended (status $status)"
+who=
+while [ -z "$who" ]; do
+  for n in "${!PIDS[@]}"; do alive "$n" || { who=$n; break; }; done
+  [ -n "$who" ] || { sleep 1 & wait $!; }
+done
+wait "${PIDS[$who]}"; status=$?
+log "$who ended (status $status)"
 stop_all
 exit 1
