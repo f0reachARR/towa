@@ -208,6 +208,45 @@ Principal とトークンの作成は、冪等キーの対象にしない。
 - **誤りの種類**：OAuth App のエンドポイントが断るか応答しないと、`502` の `UPSTREAM_FAILED`。
 - **試験**：`crates/towa-api/tests/logins.rs`、`crates/towa-broker/tests/transport.rs`。
 
+### 外の broker への API（段階 2h）
+
+[外の broker への約束と API](broker-api.md) のとおり、towa-api は、マシンの中のログインを預かる towa の外の broker に、gRPC のサービス `towa.source.v1alpha.Source`（`Check`、`List`、`Watch`）を提供する。
+どの broker がどの secret source を名乗れるかは、運用者の資源にする。
+
+| 操作 | パス | 権限 |
+| --- | --- | --- |
+| 登録を書く（全体を置き換える）、読む、消す | `PUT`、`GET`、`DELETE /v1/source-clients/{source}` | `operator` |
+
+- **本文**：`{"names": ["oauth-broker.internal"], "unix": false}`。`names` は broker のクライアント証明書の SAN の DNS 名（小文字にそろえ、重なりを除く。32 個まで）。`unix` を真にすると、Unix ソケットでつないだ broker が名乗れる。どちらもない登録は `400` で断る。
+- **source**：egress の secret source で、型が `grpc` のもの（ないと `404`、型が違うと `400`）。towa-broker の source（`[broker] source`）は、towa-broker が自分で答えるので断る（`400`）。登録のある secret source は消せない（`409`。先に登録を消す）。
+- **表と世代**：`source_clients`（source、`names` は JSON の文字列、`unix`、`generation`、作成と更新の時刻）。書くたびに（同じ内容でも）カウンターの行 `source_clients` を上げて、その値を `generation` にする。開いている `Watch` は、つないだときの世代と今の世代が違えば（行が消えても）閉じる。カウンターから取るので、消して作り直しても世代は違う。
+- **イベント**：`source_client.changed`、`source_client.deleted`（Project を持たない）。
+- **CLI**：`towa source-client put SOURCE --name N... [--unix]`、`show SOURCE`、`rm SOURCE`。
+
+gRPC の待ち受けは、HTTP の API とは別で、設定の `[source_api]` にある場合だけ開く。
+
+```toml
+[source_api]
+listen = "unix:/run/towa-api/source.sock"   # または "tcp:0.0.0.0:7443"
+# tcp: では必須。client_ca はクライアント証明書を確かめる CA。
+# [source_api.tls]
+# cert = "/etc/towa-api/source.pem"
+# key = "/etc/towa-api/source.key"         # 0600
+# client_ca = "/etc/towa-api/brokers-ca.pem"
+```
+
+- **起動の条件**：`[broker]` が要る。binding の鍵を `key_files` の最初の鍵から導くためで、ないと起動しない。`listen` が `unix:` か `tcp:` でない、`unix:` に `[source_api.tls]` がある、`tcp:` に `[source_api.tls]` がない、鍵のファイルをほかの者が読める、ソケットにすでに何かが答えている、のどれでも起動しない。
+- **Unix ソケット**：towa-broker と同じく、umask で最初から 0600 で作り、止めるときに消す。
+- **誰か**：待ち受けの種類で決める。Unix ソケットは「Unix」、TCP は TLS のクライアント証明書（rustls が `client_ca` で確かめたもの）の葉の SAN の DNS 名（小文字）。証明書のない TCP の接続は TLS で断られる。要求ごとに、その `source` の登録を DB から読み、名乗れなければ `PERMISSION_DENIED`。登録のない source と、登録はあるが名乗れない source は、同じ答えである。
+- **TLS の暗号の実装**：rustls が ring と aws-lc-rs の両方を持つので、TCP の待ち受けを開くときに、プロセスの既定を aws-lc-rs にする（すでに決まっていれば、そのまま）。
+- **Check**：マシン（egress の network で、忘れていないもの）の欄が、その source と `ref` の Credential を、その Credential の slot に結びつけているかを、towa-broker の `Resolve` と同じ関数（`broker::check`）で判定する。読むのは、マシンの行、その source と `ref` の Credential の行、持ち主の行と member の行だけである。ほかの source の Credential は読まない。答えは、使える（`ASSIGNED` と binding）、止まっている（`PAUSED`。持ち主が無効、個人の Credential かマシンのトークンの持ち主が Project にいない）、それ以外（`NOT_ASSIGNED`）。止まっている理由より、戻らない理由（取り消し、ほかの Project のもの、ほかの人のもの、共有の木の個人の Credential）を先に見る。
+- **binding**：HMAC-SHA256。鍵は、`[broker] key_files` の最初の鍵を鍵にした HMAC-SHA256 で、ラベル `towa source binding v1` から導く。値は、Credential の ID、マシンの ID、slot、木が共有されているか（`1` か `0`）を、それぞれ 8 バイトの長さを前に付けて並べたものである。`PAUSED` の割り当ても、戻ったときと同じ binding を `List` で返す（`Check` の `PAUSED` には付けない）。
+- **一つのマシンに一つ**：マシンの作成、子の作成、egress の欄の変更で、一つのマシンの二つの slot に、同じ source と `ref` の Credential を結びつけることを `400` で断る。この規則より前にできた行は移行しない。そうした行で一つのマシンに同じ source と `ref` の Credential が二つ以上結びついていると、`Check` は `NOT_ASSIGNED` を返し、`List` には出さない（どちらのログインか区別できないため）。
+- **List**：一つのトランザクションで、egress の版を読んでから、組み立てと同じ `World` を読み、その source の割り当て（`ASSIGNED` と `PAUSED`）を返す。`World` は忘れたマシンを含まない。
+- **Watch**：つないだ時点の egress の版を DB から読んで送る。以後、towa-api の中の一つの読み手が、1 秒ごとにカウンターの行（`egress` と `source_clients`）を読み、egress の版が変われば送る。変わらなくても 30 秒ごとに今の版を送り直す。`source_clients` が変わると、その source の登録の世代を読み直し、違えば `ABORTED` で閉じる。towa-api が止まるときも閉じる。
+- **DB に届かないとき**：`UNAVAILABLE`。broker は値を返さず、交換も通さない。
+- **試験**：`crates/towa-api/tests/source_api.rs`（Unix ソケットと、mTLS の TCP。どちらの DB でも）。
+
 ## Operation
 
 段階 1c の操作は、Image の取り込みと削除である。段階 1g で commit（`commit_image`）を足した。
