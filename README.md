@@ -119,6 +119,19 @@ sudo towa-node /etc/towa-node/towa-node.toml &
 
 CLI は、`TOWA_URL` と `TOWA_TOKEN` を環境変数から読みます。
 
+### Docker で動かす
+
+ここまでの手順（thin pool、鍵、設定、起動、ノードの登録）を、一つの特権コンテナの起動で済ませることもできます。
+kanata、Firecracker、gVisor、ゲストのカーネルも、同じイメージに入ります。
+試すためのもので、ホストの root と同じ権限で動きます（[docs/docker.md](docs/docker.md)）。
+
+```sh
+docker buildx build --build-context kanata=../kanata -f docker/Dockerfile -t towa:dev .
+docker run -d --name towa --privileged --cgroupns=private --stop-timeout 60 -v towa:/var/lib/towa \
+  -p 127.0.0.1:7400:7400 -p 127.0.0.1:7441:7441 -p 127.0.0.1:8090:8090 towa:dev
+docker exec towa towa node show n1
+```
+
 ## マシンを使う
 
 ```sh
