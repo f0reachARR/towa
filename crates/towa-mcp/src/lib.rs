@@ -166,6 +166,10 @@ pub struct CreateMachine {
     /// The machine's egress (profile, rulesets, credentials by slot), as towa-api takes it;
     /// omitted, the project's defaults.
     pub egress: Option<Value>,
+    /// Who else may operate it: principals (IDs or names), or "project" for everyone in the
+    /// project. Omitted or empty, it is personal (the caller's principal alone, which may
+    /// bind its own credentials). A machine made with a machine's token follows its root's.
+    pub shared_with: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -411,6 +415,9 @@ impl Towa {
         }
         if let Some(e) = p.egress {
             body["egress"] = e;
+        }
+        if let Some(l) = p.shared_with {
+            body["shared_with"] = json!(l);
         }
         let path = format!("/v1/projects/{}/machines", take!(seg(&p.project)));
         reply(

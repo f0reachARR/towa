@@ -314,6 +314,13 @@ pub enum MachineCmd {
         egress: EgressArgs,
         #[command(flatten)]
         suspend: SuspendArgs,
+        /// A principal (ID or name) who may operate it too (again for more). Without any,
+        /// nor --shared-with-project, the machine is personal.
+        #[arg(long = "shared-with")]
+        shared_with: Vec<String>,
+        /// Everyone with a role in the project may operate it.
+        #[arg(long)]
+        shared_with_project: bool,
     },
     List {
         project: String,
@@ -363,7 +370,30 @@ pub enum MachineCmd {
         #[command(flatten)]
         egress: EgressArgs,
     },
+    /// Replaces who else may operate a root machine and its descendants. With none (a
+    /// personal machine) it holds its egress principal's own Credentials; once shared, it
+    /// stays shared.
+    Share {
+        id: String,
+        /// Principals (IDs or names).
+        principals: Vec<String>,
+        /// Everyone with a role in the project.
+        #[arg(long)]
+        project: bool,
+    },
 }
+
+/// A list of who may operate a machine, as towa-api takes it.
+pub fn shared_with(principals: &[String], project: bool) -> Value {
+    let mut list: Vec<&str> = principals.iter().map(String::as_str).collect();
+    if project {
+        list.push(SHARED_WITH_PROJECT);
+    }
+    json!(list)
+}
+
+/// The list's entry for the whole project (towa-api's `sharing::PROJECT`).
+const SHARED_WITH_PROJECT: &str = "project";
 
 #[derive(clap::Args)]
 pub struct SuspendArgs {

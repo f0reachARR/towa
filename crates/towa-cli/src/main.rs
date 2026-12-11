@@ -276,10 +276,13 @@ fn machine(c: &Client, cmd: MachineCmd) -> Value {
             stopped,
             egress,
             suspend,
+            shared_with,
+            shared_with_project,
         } => {
             let mut body = json!({"template": template, "name": name,
                                   "desired_state": spelled(if stopped { Desired::Stopped } else { Desired::Running }),
-                                  "egress": egress.json()});
+                                  "egress": egress.json(),
+                                  "shared_with": args::shared_with(&shared_with, shared_with_project)});
             suspend.fill(&mut body);
             c.post(&format!("/v1/projects/{project}/machines"), body)
         }
@@ -318,6 +321,14 @@ fn machine(c: &Client, cmd: MachineCmd) -> Value {
         MachineCmd::SetEgress { id, egress } => c.put(
             &format!("/v1/machines/{id}/egress"),
             Some(egress.json().unwrap_or_else(|| json!({}))),
+        ),
+        MachineCmd::Share {
+            id,
+            principals,
+            project,
+        } => c.put(
+            &format!("/v1/machines/{id}/shared-with"),
+            Some(json!({"shared_with": args::shared_with(&principals, project)})),
         ),
     }
 }
