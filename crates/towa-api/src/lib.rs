@@ -12,3 +12,4 @@ pub mod ids;
 pub mod names;
 pub mod states;
 pub mod vault;
+pub mod webhooks;

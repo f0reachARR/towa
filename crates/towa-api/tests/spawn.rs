@@ -403,6 +403,11 @@ async fn a_machine_makes_machines_within_its_own_reach() {
                 format!("/v1/machines/{pid}/egress/grants"),
                 Some(json!({"allow": [{"hosts": ["x.test"]}]})),
             ),
+            (
+                Method::POST,
+                format!("/v1/projects/{}/webhooks", s.project),
+                Some(json!({"url": "https://hooks.example.com/"})),
+            ),
         ] {
             let (st, v) = call(m.clone(), path.clone(), body).await;
             assert_eq!(st, 403, "{name}: {m} {path}: {v}");

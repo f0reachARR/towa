@@ -174,7 +174,6 @@ CREATE TABLE events (
     holder TEXT,
     token TEXT
 );
-CREATE INDEX events_project ON events (project, seq);
 "#,
     r#"
 CREATE TABLE leases (
@@ -283,6 +282,27 @@ CREATE TABLE denial_marks (
     PRIMARY KEY (subject, mark)
 );
 CREATE INDEX events_subject ON events (subject, seq);
+"#,
+    // Stage 2e: webhooks (docs/design/webhooks.md).
+    r#"
+CREATE TABLE webhooks (
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    url TEXT NOT NULL,
+    kinds TEXT NOT NULL,
+    description TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    enabled BIGINT NOT NULL,
+    cursor BIGINT NOT NULL,
+    attempts BIGINT NOT NULL,
+    failing_since_ms BIGINT,
+    last_error TEXT,
+    next_ms BIGINT NOT NULL,
+    lease_until_ms BIGINT NOT NULL,
+    lease_owner TEXT,
+    created_ms BIGINT NOT NULL
+);
+CREATE INDEX webhooks_project ON webhooks (project);
 "#,
 ];
 

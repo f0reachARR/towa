@@ -30,6 +30,16 @@ pub const BROKER_SOURCE: &str = "towa";
 /// The slot that carries a machine's token to towa in these tests.
 pub const MACHINE_TOKEN_SLOT: &str = "towa.token";
 
+/// Webhooks in these tests: to the receivers on loopback, tried again soon, given up on soon.
+pub fn test_webhooks() -> towa_api::webhooks::Settings {
+    towa_api::webhooks::Settings {
+        allow_private: true,
+        disable_after_secs: 4,
+        timeout_secs: 2,
+        max_backoff_secs: 1,
+    }
+}
+
 /// The broker towa-api seals values for in these tests; `resolve` opens them with the same.
 pub fn test_broker() -> towa_api::broker::Broker {
     towa_api::broker::Broker {
@@ -212,8 +222,10 @@ impl TestApi {
                 env_refs: vec!["KANATA_SECRET_".into()],
                 ..Default::default()
             })
-            .with_broker(test_broker());
+            .with_broker(test_broker())
+            .with_webhooks(test_webhooks());
         self.streams = state.streams.clone();
+        let broker = state.broker.clone();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -221,6 +233,7 @@ impl TestApi {
             .unwrap();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
+            let _hooks = towa_api::webhooks::spawn(db.clone(), test_webhooks(), broker);
             let _control = control::spawn(
                 db.clone(),
                 control::Config {

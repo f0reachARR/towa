@@ -11,6 +11,7 @@ mod nodes;
 mod principals;
 mod projects;
 mod sessions;
+mod webhooks;
 
 use axum::Router;
 use axum::extract::FromRequestParts;
@@ -36,6 +37,8 @@ pub struct AppState {
     pub egress: std::sync::Arc<crate::egress::Settings>,
     /// Where Credentials with a value keep it; without it, none can be made.
     pub broker: Option<std::sync::Arc<crate::broker::Broker>>,
+    /// The operator's webhook settings (where they may go).
+    pub webhooks: std::sync::Arc<crate::webhooks::Settings>,
 }
 
 impl AppState {
@@ -46,11 +49,17 @@ impl AppState {
             signing_key: None,
             egress: Default::default(),
             broker: None,
+            webhooks: Default::default(),
         }
     }
 
     pub fn with_broker(mut self, broker: crate::broker::Broker) -> Self {
         self.broker = Some(std::sync::Arc::new(broker));
+        self
+    }
+
+    pub fn with_webhooks(mut self, settings: crate::webhooks::Settings) -> Self {
+        self.webhooks = std::sync::Arc::new(settings);
         self
     }
 
@@ -76,6 +85,7 @@ pub fn router(state: AppState) -> Router {
         .merge(events::routes())
         .merge(sessions::routes())
         .merge(egress::routes())
+        .merge(webhooks::routes())
         .fallback(|| async { ApiError::not_found("route") })
         .with_state(state)
 }

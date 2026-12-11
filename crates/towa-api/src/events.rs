@@ -71,6 +71,11 @@ crate::str_enum! {
         TemplateDeleted = "template.deleted",
         TokenCreated = "token.created",
         TokenRevoked = "token.revoked",
+        WebhookChanged = "webhook.changed",
+        WebhookCreated = "webhook.created",
+        WebhookDeleted = "webhook.deleted",
+        /// It failed for the operator's `disable_after_secs`: no more deliveries until enabled.
+        WebhookDisabled = "webhook.disabled",
     }
 }
 

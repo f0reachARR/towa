@@ -31,6 +31,9 @@ struct Config {
     egress: towa_api::egress::Settings,
     /// Where Credentials with a value keep it (ADR 6); without it, none can be made.
     broker: Option<towa_api::broker::Settings>,
+    /// Where webhooks may go, and how long they are tried (docs/design/webhooks.md).
+    #[serde(default)]
+    webhooks: towa_api::webhooks::Settings,
 }
 
 fn default_resync() -> u64 {
@@ -167,7 +170,9 @@ async fn serve(cfg: Config) {
         .await
         .unwrap_or_else(|e| fail(format!("{}: {e}", cfg.listen)));
     tracing::info!(listen = %cfg.listen, backend = ?db.backend, "towa-api started");
-    let mut state = AppState::new(db).with_egress(cfg.egress.clone());
+    let mut state = AppState::new(db.clone())
+        .with_egress(cfg.egress.clone())
+        .with_webhooks(cfg.webhooks.clone());
     match &cfg.data_signing_key_file {
         Some(p) => state = state.with_signing_key(signing_key(p)),
         None => tracing::warn!("no data_signing_key_file: machines cannot be connected to"),
@@ -175,6 +180,7 @@ async fn serve(cfg: Config) {
     if let Some(b) = &cfg.broker {
         state = state.with_broker(b.open().unwrap_or_else(|e| fail(e)));
     }
+    let hooks = towa_api::webhooks::spawn(db, cfg.webhooks.clone(), state.broker.clone());
     let app = router(state);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .unwrap_or_else(|e| fail(e));
@@ -185,4 +191,5 @@ async fn serve(cfg: Config) {
     }
     control.abort();
     expiry.abort();
+    hooks.abort();
 }

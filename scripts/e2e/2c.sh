@@ -19,12 +19,12 @@ P=twe$(( $$ % 100000 )); D=/var/tmp/towa-e2e-$P
 PA=$(( 20000 + $$ % 10000 )); PN=$(( PA + 10000 )); PD=$(( PA + 20000 ))
 # kanata's listeners and the upstream, apart for each run.
 KB=$(( 1700 + $$ % 100 )); PU=$(( 50000 + $$ % 10000 ))
-api_pid=; node_pid=; kanata_pid=; up_pid=; broker_pid=; mcp_pid=; PM=$(( PU + 1 ))
+api_pid=; node_pid=; kanata_pid=; up_pid=; broker_pid=; mcp_pid=; hook_pid=; PM=$(( PU + 1 ))
 log() { echo "[$(date +%T)] $*"; }
 
 cleanup() {
   set +e
-  for p in $api_pid $node_pid $kanata_pid $up_pid $broker_pid $mcp_pid; do kill -9 $p 2>/dev/null; done
+  for p in $api_pid $node_pid $kanata_pid $up_pid $broker_pid $mcp_pid $hook_pid; do kill -9 $p 2>/dev/null; done
   pkill -9 -f -- "[-]-id $P-m"
   for c in /sys/fs/cgroup/$P/$P-g*/; do echo 1 > $c/cgroup.kill; done 2>/dev/null
   sleep 1
@@ -61,6 +61,20 @@ socketserver.ThreadingTCPServer.allow_reuse_address = True
 socketserver.ThreadingTCPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
 setsid python3 $D/echo.py $PU >$D/echo.log 2>&1 < /dev/null & up_pid=$!
+# The upper layer's webhook receiver (stage 2e): each body on a line of its own.
+PW=$(( PU + 2 ))
+cat > $D/hook.py <<'PY'
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["content-length"]))
+        with open(sys.argv[2], "ab") as f:
+            f.write(body + b"\n")
+        self.send_response(204); self.end_headers()
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+setsid python3 $D/hook.py $PW $D/hooks.jsonl >$D/hook.log 2>&1 < /dev/null & hook_pid=$!
 
 # kanata, as the operator runs it: a service of its own, in managed mode.
 cat > $D/kanata/kanata.toml <<TOML
@@ -137,6 +151,8 @@ interception = true
 source = "towa"
 key_files = ["$D/credential.key"]
 machine_token_slot = "towa.token"
+[webhooks]
+allow_private = true
 TOML
 $BIN/towa-api credential-keygen $D/credential.key
 cat > $D/towa-broker.toml <<TOML
@@ -263,7 +279,12 @@ in_machine $parent 'cat /proc/*/environ 2>/dev/null | tr "\0" "\n"; cat /tmp/req
   && fail "a token is in the parent"
 grep -q "resolved.*machine=$parent" $D/broker.log || fail "towa-broker did not answer for the parent"
 
-log "approval: refused, seen by the agent, granted, in effect, retried, expired"
+log "approval: refused, seen by the agent and the upper layer (webhook), granted, in effect, retried, expired"
+secret=$(towa webhook create e2e http://127.0.0.1:$PW/hook --kind 'machine.egress_*' | jq -r .secret)
+case "$secret" in whsec_*) ;; *) fail "the webhook's secret: $secret";; esac
+hooked() { local i; for i in $(seq 1 60); do
+    [ -f $D/hooks.jsonl ] && jq -e -s "$2" $D/hooks.jsonl >/dev/null 2>&1 && return; sleep 1; done
+  fail "the webhook did not bring $1: $(cat $D/hooks.jsonl 2>/dev/null)"; }
 web() { in_machine $parent "curl -s -o /dev/null -w '%{http_code}' -m 10 http://blocked.test/"; }
 [ "$(web)" = 403 ] || fail "blocked.test was not refused"
 # The agent waits on what it sees through towa-mcp (egress_status), with its own token.
@@ -276,6 +297,7 @@ agent_sees() { local what=$1 filter=$2 args=$3 i r
   fail "the agent did not see $what: $r"; }
 r=$(agent_sees "its refusal" '[.events[] | select(.kind == "machine.egress_denied" and .data.host == "blocked.test" and .data.grantable)] | length >= 1' "{\"machine\": \"$parent\"}")
 cursor=$(echo "$r" | jq .cursor)
+hooked "the refusal" "[.[] | select(.type == \"machine.egress_denied\" and .data.subject == \"$parent\" and .data.data.grantable)] | length >= 1"
 towa grant create $parent --host blocked.test --port 80 --expires-in-secs 90 >/dev/null
 agent_sees "the grant in effect" '[.events[] | select(.kind == "machine.egress_grant_applied")] | length == 1' \
   "{\"machine\": \"$parent\", \"after\": $cursor}" >/dev/null
@@ -283,6 +305,7 @@ agent_sees "the grant in effect" '[.events[] | select(.kind == "machine.egress_g
 code=$(web)
 case "$code" in 4??|5??) ;; *) fail "the retry after the grant: '$code'";; esac
 [ "$code" != 403 ] || fail "the retry after the grant was refused"
+hooked "the grant in effect" '[.[] | select(.type == "machine.egress_grant_applied")] | length == 1'
 agent_sees "the grant expired" '[.events[] | select(.kind == "machine.egress_grant_expired")] | length == 1' \
   "{\"machine\": \"$parent\", \"after\": $cursor}" >/dev/null
 for i in $(seq 1 30); do [ "$(web)" = 403 ] && break; sleep 1; done

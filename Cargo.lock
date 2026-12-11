@@ -2918,6 +2918,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.23.1",
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.4",
@@ -2941,6 +2942,7 @@ dependencies = [
  "towa-node-proto",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

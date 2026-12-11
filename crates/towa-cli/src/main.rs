@@ -58,6 +58,9 @@ enum Cmd {
     /// Grants: allow rules for a machine, until they expire or the machine goes.
     #[command(subcommand)]
     Grant(GrantCmd),
+    /// Webhooks: a project's events, POSTed to a URL (a project admin's).
+    #[command(subcommand)]
+    Webhook(WebhookCmd),
     /// Runs a command in a machine; stdin, stdout and stderr are relayed.
     /// With --tty, in a terminal of its own.
     Exec {
@@ -616,6 +619,35 @@ enum CredentialCmd {
 }
 
 #[derive(Subcommand)]
+enum WebhookCmd {
+    /// Prints the signing secret once (whsec_..., Standard Webhooks).
+    Create {
+        project: String,
+        url: String,
+        /// An event kind, or a prefix ending in * (again for more; every kind without).
+        #[arg(long = "kind")]
+        kinds: Vec<String>,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    List {
+        project: String,
+    },
+    Show {
+        id: String,
+    },
+    /// Delivers again (from where it stopped) after it was turned off, or stops it.
+    Enable {
+        id: String,
+        #[arg(long)]
+        off: bool,
+    },
+    Rm {
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum GrantCmd {
     Create {
         machine: String,
@@ -911,6 +943,16 @@ fn main() {
             )
         }
         Cmd::Grant(GrantCmd::Rm { id }) => c.delete(&format!("/v1/grants/{id}"), false),
+        Cmd::Webhook(WebhookCmd::Create { project, url, kinds, description }) => c.post(
+            &format!("/v1/projects/{project}/webhooks"),
+            json!({"url": url, "kinds": kinds, "description": description}),
+        ),
+        Cmd::Webhook(WebhookCmd::List { project }) => c.get(&format!("/v1/projects/{project}/webhooks")),
+        Cmd::Webhook(WebhookCmd::Show { id }) => c.get(&format!("/v1/webhooks/{id}")),
+        Cmd::Webhook(WebhookCmd::Enable { id, off }) => {
+            c.patch(&format!("/v1/webhooks/{id}"), json!({"enabled": !off}))
+        }
+        Cmd::Webhook(WebhookCmd::Rm { id }) => c.delete(&format!("/v1/webhooks/{id}"), false),
         Cmd::Exec { machine, tty, argv } => {
             let a = c.access(&machine, &[Op::Exec]);
             runtime().block_on(data::run(a, data::start(&machine, argv, tty), tty))
