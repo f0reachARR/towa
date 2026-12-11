@@ -139,54 +139,13 @@ pub async fn exec(
 ) -> Result<ExecReport, String> {
     let mut c = client(a).await?;
     let (tx, rx) = tokio::sync::mpsc::channel(8);
-    let (mut exec_id, mut out, mut err, first, input) = match start {
-        Ok(run) => (
-            String::new(),
-            Stream::at(0),
-            Stream::at(0),
-            exec_request::Msg::Start(ExecStart {
-                machine_id: machine.to_owned(),
-                argv: run.argv,
-                env: run.env,
-                cwd: run.cwd,
-                user: run.user,
-                tty: None,
-            }),
-            Some(run.stdin),
-        ),
-        Err((id, so, se)) => (
-            id.clone(),
-            Stream::at(so),
-            Stream::at(se),
-            exec_request::Msg::Attach(ExecAttach {
-                machine_id: machine.to_owned(),
-                exec_id: id,
-                stdout_offset: so,
-                stderr_offset: se,
-                tty: None,
-            }),
-            None,
-        ),
-    };
+    let (mut exec_id, mut out, mut err, first, input) = opening(machine, start);
     tx.send(ExecRequest { msg: Some(first) }).await.ok();
     let mut responses = bounded("the exec", c.exec(authorized(a, ReceiverStream::new(rx))?))
         .await?
         .into_inner();
     // Standard input after the call is open, so that more than the channel holds still goes.
-    let feeder = tokio::spawn(async move {
-        if let Some(input) = input {
-            for chunk in input.unwrap_or_default().chunks(64 * 1024) {
-                let m = exec_request::Msg::Stdin(chunk.to_vec());
-                if tx.send(ExecRequest { msg: Some(m) }).await.is_err() {
-                    return;
-                }
-            }
-            let m = exec_request::Msg::CloseStdin(CloseStdin {});
-            tx.send(ExecRequest { msg: Some(m) }).await.ok();
-        }
-        // Holding tx keeps the stream open until the reader is done with it.
-        std::future::pending::<()>().await;
-    });
+    let feeder = tokio::spawn(feed(tx, input));
     let (mut exit_code, mut signal, mut error) = (None, None, None);
     let mut running = true;
     let mut deadline = tokio::time::Instant::now()
@@ -253,6 +212,65 @@ pub async fn exec(
         stderr: err,
         error,
     })
+}
+
+/// An exec's first message, a start or an attach, with the exec's ID if known, where each
+/// stream is read from, and for a start its standard input.
+fn opening(
+    machine: &str,
+    start: Result<Run, (String, u64, u64)>,
+) -> (
+    String,
+    Stream,
+    Stream,
+    exec_request::Msg,
+    Option<Option<Vec<u8>>>,
+) {
+    match start {
+        Ok(run) => (
+            String::new(),
+            Stream::at(0),
+            Stream::at(0),
+            exec_request::Msg::Start(ExecStart {
+                machine_id: machine.to_owned(),
+                argv: run.argv,
+                env: run.env,
+                cwd: run.cwd,
+                user: run.user,
+                tty: None,
+            }),
+            Some(run.stdin),
+        ),
+        Err((id, so, se)) => (
+            id.clone(),
+            Stream::at(so),
+            Stream::at(se),
+            exec_request::Msg::Attach(ExecAttach {
+                machine_id: machine.to_owned(),
+                exec_id: id,
+                stdout_offset: so,
+                stderr_offset: se,
+                tty: None,
+            }),
+            None,
+        ),
+    }
+}
+
+/// Sends a start's standard input, then holds the stream open.
+async fn feed(tx: tokio::sync::mpsc::Sender<ExecRequest>, input: Option<Option<Vec<u8>>>) {
+    if let Some(input) = input {
+        for chunk in input.unwrap_or_default().chunks(64 * 1024) {
+            let m = exec_request::Msg::Stdin(chunk.to_vec());
+            if tx.send(ExecRequest { msg: Some(m) }).await.is_err() {
+                return;
+            }
+        }
+        let m = exec_request::Msg::CloseStdin(CloseStdin {});
+        tx.send(ExecRequest { msg: Some(m) }).await.ok();
+    }
+    // Holding tx keeps the stream open until the reader is done with it.
+    std::future::pending::<()>().await;
 }
 
 /// Up to `limit` bytes of a file from `offset`; whether there was more.
