@@ -18,8 +18,9 @@ use crate::sharing::{FIELD, lock_root, resolve, to_text};
 const TREE: &str = "WITH RECURSIVE d(id) AS (SELECT CAST($1 AS TEXT) UNION SELECT m.id FROM machines m JOIN d ON m.parent = d.id) SELECT id FROM d";
 
 /// Replaces a root machine's list, for its whole tree. Its egress principal's (an operator's
-/// too); not through a machine's token. A list that shares the tree is refused while a
-/// machine of it binds a personal Credential: they are named, and stay bound.
+/// too); never through a machine's token (nor is the route one of a machine's token's). A
+/// list that shares the tree is refused while a machine of it binds a personal Credential:
+/// they are named, and stay bound. A shared tree is never made personal again.
 pub(super) async fn put_shared_with(
     State(s): State<AppState>,
     caller: Caller,
@@ -51,8 +52,15 @@ pub(super) async fn put_shared_with(
     // The egress version first: what kanata is given depends on the list (a personal
     // Credential of a shared tree is not), and every binding takes it first too.
     let version = crate::egress::bump(&mut tx).await?;
-    lock_root(&mut tx, &id).await?;
+    let (_, before) = lock_root(&mut tx, &id).await?;
     let list = resolve(&mut tx, &project, &principal, &asked).await?;
+    if !before.is_empty() && list.is_empty() {
+        // Whoever was in it may have left something behind in the tree (an open session, a
+        // process) that a personal Credential would serve.
+        return Err(ApiError::precondition(
+            "a tree once shared stays shared: make a new personal machine instead",
+        ));
+    }
     if !list.is_empty() {
         let bound = personal_bindings(&mut tx, &id).await?;
         if !bound.is_empty() {

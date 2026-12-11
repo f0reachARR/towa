@@ -110,9 +110,10 @@ pub fn asked(body: &Value) -> ApiResult<Option<Vec<String>>> {
     }
 }
 
-/// A list as asked for, as stored: `project`, and principals by ID, each once. A principal
-/// must be a member of the project, not disabled, and no machine's; the egress principal
-/// operates the machine anyway, and is not written.
+/// A list as asked for, as stored: principals by ID, each once, or `project` alone (which
+/// lets them all in). A principal must be a member of the project, not disabled, and no
+/// machine's; the egress principal operates the machine anyway, and is left out (kept, it
+/// would make a personal machine shared). Who leaves the project or is disabled later stays.
 pub async fn resolve(
     tx: &mut Tx<'_>,
     project: &str,
@@ -126,15 +127,12 @@ pub async fn resolve(
         } else {
             principal(tx, project, entry).await?
         };
-        if id == egress_principal {
-            return Err(ApiError::invalid(
-                FIELD,
-                format!("{entry} is the machine's egress principal, who operates it anyway"),
-            ));
-        }
-        if !out.contains(&id) {
+        if id != egress_principal && !out.contains(&id) {
             out.push(id);
         }
+    }
+    if out.iter().any(|e| e == PROJECT) {
+        out = vec![PROJECT.to_owned()];
     }
     Ok(out)
 }

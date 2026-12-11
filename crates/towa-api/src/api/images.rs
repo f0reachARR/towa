@@ -276,9 +276,24 @@ pub(crate) async fn owned(
         && !matches!(scope, Scope::MachinesRead | Scope::EgressGrant)
         && !crate::sharing::operates_row(caller, &r);
     if unlisted {
-        return Err(ApiError::not_found(table.noun()));
+        return Err(not_listed(s, caller, &r).await);
     }
     Ok(r)
+}
+
+/// The refusal of a caller a machine's list leaves out: 403 to one who may read the machine
+/// (they know it is there), 404 to anyone else (docs/design/sharing.md).
+async fn not_listed(s: &AppState, caller: &Caller, r: &sqlx::any::AnyRow) -> ApiError {
+    let project: String = r.get("project");
+    if caller
+        .require(&s.db, &project, Scope::MachinesRead)
+        .await
+        .is_ok()
+    {
+        ApiError::denied("the machine is not shared with the caller (shared_with)")
+    } else {
+        ApiError::not_found(Table::Machines.noun())
+    }
 }
 
 /// A machine to delete: as to operate, or by an admin of its project whether its list lets
@@ -289,11 +304,9 @@ pub(crate) async fn deletable(
     id: &str,
 ) -> ApiResult<sqlx::any::AnyRow> {
     let r = reach(s, caller, Table::Machines, id, Scope::MachinesWrite).await?;
-    if !crate::sharing::operates_row(caller, &r) {
-        caller
-            .require(&s.db, &r.get::<String, _>("project"), Scope::ProjectsAdmin)
-            .await
-            .map_err(|_| ApiError::not_found(Table::Machines.noun()))?;
+    let admin = || caller.require(&s.db, r.get::<&str, _>("project"), Scope::ProjectsAdmin);
+    if !crate::sharing::operates_row(caller, &r) && admin().await.is_err() {
+        return Err(not_listed(s, caller, &r).await);
     }
     Ok(r)
 }

@@ -159,16 +159,17 @@ struct Change {
     restore_policy: Option<RestorePolicy>,
     /// Some(None) turns it off.
     idle_suspend_ms: Option<Option<i64>>,
+    /// `DELETE /v1/machines/{id}` (and the children that go with what it deletes): a project
+    /// admin's too, whoever operates the machine.
+    by_delete: bool,
 }
 
 impl Change {
-    /// The machine, if the caller may make this change: a deletion alone is a project admin's
-    /// too, whoever operates it (docs/design/sharing.md).
+    /// The machine, if the caller may make this change: a DELETE is a project admin's too,
+    /// whoever operates it (docs/design/sharing.md). A PATCH to deleted, which may change more,
+    /// follows the list.
     async fn target(&self, s: &AppState, caller: &Caller, id: &str) -> ApiResult<AnyRow> {
-        let deleting_only = self.desired == Some(Desired::Deleted)
-            && self.restore_policy.is_none()
-            && self.idle_suspend_ms.is_none();
-        if deleting_only {
+        if self.by_delete {
             deletable(s, caller, id).await
         } else {
             owned(s, caller, Table::Machines, id, Scope::MachinesWrite).await
@@ -353,6 +354,7 @@ async fn change(
             .transpose()?,
         restore_policy: restore_policy(&body)?,
         idle_suspend_ms: idle_suspend(&body)?,
+        by_delete: false,
     };
     let deleting = change.desired == Some(Desired::Deleted);
     let m = apply(&s, &caller, &headers, &id, change).await?;
@@ -370,6 +372,7 @@ async fn delete(
 ) -> ApiResult<Reply> {
     let change = Change {
         desired: Some(Desired::Deleted),
+        by_delete: true,
         ..Default::default()
     };
     let m = apply(&s, &caller, &headers, &id, change).await?;
@@ -399,6 +402,7 @@ async fn delete_children(s: &AppState, caller: &Caller, id: &str) {
         for child in children {
             let change = Change {
                 desired: Some(Desired::Deleted),
+                by_delete: true,
                 ..Default::default()
             };
             if let Err(e) = apply(s, caller, &HeaderMap::new(), &child, change).await {
