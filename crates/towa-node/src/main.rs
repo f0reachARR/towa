@@ -7,7 +7,7 @@
 //! the next start adopts them.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -178,28 +178,8 @@ async fn main() {
         .with_writer(std::io::stderr)
         .init();
     raise_nofile();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let [path] = &args[..] else {
-        eprintln!("usage: towa-node CONFIG.toml");
-        std::process::exit(2);
-    };
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
-    let cfg: Config = toml::from_str(&text).unwrap_or_else(|e| fail(format!("{path}: {e}")));
-    // The node protocol has no authentication until mTLS (stage 4).
-    if !cfg.listen.ip().is_loopback() {
-        fail("listen must be a loopback address until the node protocol has mTLS");
-    }
-    let keys: Vec<_> = cfg
-        .data_public_keys
-        .iter()
-        .map(|k| {
-            towa_node_proto::data_token::parse_public_key(k)
-                .unwrap_or_else(|| fail(format!("data_public_keys: {k:?} is not a public key")))
-        })
-        .collect();
-    if keys.is_empty() {
-        fail("data_public_keys: at least one key (towa-api keygen prints one)");
-    }
+    let cfg = read_config();
+    let keys = data_keys(&cfg);
 
     if cfg.firecracker.is_none() && cfg.gvisor.is_none() {
         fail("no runtime class: configure [firecracker], [gvisor] or both");
@@ -216,57 +196,10 @@ async fn main() {
     );
     let mut runtimes: Vec<Arc<dyn Runtime>> = vec![];
     if let Some(fc) = &cfg.firecracker {
-        for d in [&fc.chroot_base, &fc.log_dir] {
-            std::fs::create_dir_all(d).unwrap_or_else(|e| fail(format!("{}: {e}", d.display())));
-        }
-        runtimes.push(Arc::new(
-            Firecracker::new(
-                firecracker::Config {
-                    class: "firecracker".into(),
-                    firecracker: fc.firecracker.clone(),
-                    jailer: fc.jailer.clone(),
-                    kernel: fc.kernel.clone(),
-                    initramfs: fc.initramfs.clone(),
-                    chroot_base: fc.chroot_base.clone(),
-                    log_dir: fc.log_dir.clone(),
-                    prefix: cfg.prefix.clone(),
-                    uid_base: fc.uid_base,
-                    max_machines: cfg.capacity.machines as u64,
-                    boot_timeout: Duration::from_secs(fc.boot_timeout_secs),
-                    stop_timeout: Duration::from_secs(fc.stop_timeout_secs),
-                    suspend_dir: fc
-                        .suspend_dir
-                        .clone()
-                        .unwrap_or_else(|| fc.chroot_base.join("suspended")),
-                    snapshot_editor: fc.snapshot_editor.clone(),
-                    snapshot_timeout: Duration::from_secs(fc.snapshot_timeout_secs),
-                },
-                pool.clone(),
-                &db,
-            )
-            .unwrap_or_else(|f| fail(f.detail.message)),
-        ));
+        runtimes.push(firecracker_runtime(&cfg, fc, &pool, &db));
     }
     if let Some(gv) = &cfg.gvisor {
-        runtimes.push(Arc::new(
-            Gvisor::new(
-                gvisor::Config {
-                    class: "gvisor".into(),
-                    runsc: gv.runsc.clone(),
-                    agent: gv.agent.clone(),
-                    base_dir: gv.base_dir.clone(),
-                    log_dir: gv.log_dir.clone(),
-                    prefix: cfg.prefix.clone(),
-                    max_machines: cfg.capacity.machines as u64,
-                    boot_timeout: Duration::from_secs(gv.boot_timeout_secs),
-                    stop_timeout: Duration::from_secs(gv.stop_timeout_secs),
-                    snapshot_timeout: Duration::from_secs(gv.snapshot_timeout_secs),
-                },
-                pool.clone(),
-                &db,
-            )
-            .unwrap_or_else(|f| fail(f.detail.message)),
-        ));
+        runtimes.push(gvisor_runtime(&cfg, gv, &pool, &db));
     }
     let images: Arc<dyn ImageBackend> = Arc::new(ThinImages::new(
         pool,
@@ -275,48 +208,157 @@ async fn main() {
     ));
     let egress = match &cfg.egress {
         None => None,
-        Some(e) => {
-            if e.link_prefix.is_empty() || e.link_prefix.len() > 11 {
-                fail("egress.link_prefix: 1 to 11 bytes");
-            }
-            let kanata: Arc<dyn towa_node::egress::Kanata> =
-                Arc::new(towa_node::egress::HttpKanata::new(e.kanata_socket.clone()));
-            let features = kanata
-                .features()
-                .await
-                .unwrap_or_else(|err| fail(format!("egress: {err}")));
-            let missing: Vec<_> = towa_node::egress::KANATA_FEATURES
-                .iter()
-                .filter(|f| !features.iter().any(|h| h == *f))
-                .collect();
-            if !missing.is_empty() {
-                fail(format!("egress: kanata lacks {missing:?}"));
-            }
-            let ca_pem = std::fs::read(&e.kanata_ca)
-                .unwrap_or_else(|err| fail(format!("{}: {err}", e.kanata_ca.display())));
-            let tables = towa_node::runtime::net::load_host_rules(
-                &e.kanata,
-                &e.kanata_settings,
-                &e.link_prefix,
-                &e.kanata_ports,
-                &format!("{}-egress", cfg.prefix),
-            )
-            .await
-            .unwrap_or_else(|err| fail(format!("egress: {err}")));
-            let own = Store::open(&cfg.state_dir.join("state.db"))
-                .unwrap_or_else(|err| fail(format!("{err:?}")));
-            let egress = towa_node::egress::Egress::open(kanata, own)
-                .unwrap_or_else(|err| fail(format!("egress: {err}")));
-            Some(node::EgressSettings {
-                egress,
-                link_prefix: e.link_prefix.clone(),
-                ca_pem,
-                internal_host: e.internal_host.clone(),
-                tables,
-            })
-        }
+        Some(e) => Some(egress_settings(&cfg, e).await),
     };
-    let node_cfg = node::Config {
+    let node = Node::start(store, runtimes, images, node_config(&cfg, egress))
+        .await
+        .unwrap_or_else(|e| fail(format!("{e:?}")));
+    tracing::info!(%node_id, listen = %cfg.listen, data = %cfg.data_listen, "towa-node started");
+    serve(&cfg, &node, keys).await;
+    node.shutdown();
+}
+
+/// The configuration named by the one argument.
+fn read_config() -> Config {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [path] = &args[..] else {
+        eprintln!("usage: towa-node CONFIG.toml");
+        std::process::exit(2);
+    };
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
+    let cfg: Config = toml::from_str(&text).unwrap_or_else(|e| fail(format!("{path}: {e}")));
+    // The node protocol has no authentication until mTLS (stage 4).
+    if !cfg.listen.ip().is_loopback() {
+        fail("listen must be a loopback address until the node protocol has mTLS");
+    }
+    cfg
+}
+
+/// towa-api's public keys for data plane tokens: at least one.
+fn data_keys(cfg: &Config) -> Vec<ed25519_dalek::VerifyingKey> {
+    let keys: Vec<_> = cfg
+        .data_public_keys
+        .iter()
+        .map(|k| {
+            towa_node_proto::data_token::parse_public_key(k)
+                .unwrap_or_else(|| fail(format!("data_public_keys: {k:?} is not a public key")))
+        })
+        .collect();
+    if keys.is_empty() {
+        fail("data_public_keys: at least one key (towa-api keygen prints one)");
+    }
+    keys
+}
+
+fn firecracker_runtime(
+    cfg: &Config,
+    fc: &FirecrackerConfig,
+    pool: &Arc<ThinPool>,
+    db: &Path,
+) -> Arc<dyn Runtime> {
+    for d in [&fc.chroot_base, &fc.log_dir] {
+        std::fs::create_dir_all(d).unwrap_or_else(|e| fail(format!("{}: {e}", d.display())));
+    }
+    Arc::new(
+        Firecracker::new(
+            firecracker::Config {
+                class: "firecracker".into(),
+                firecracker: fc.firecracker.clone(),
+                jailer: fc.jailer.clone(),
+                kernel: fc.kernel.clone(),
+                initramfs: fc.initramfs.clone(),
+                chroot_base: fc.chroot_base.clone(),
+                log_dir: fc.log_dir.clone(),
+                prefix: cfg.prefix.clone(),
+                uid_base: fc.uid_base,
+                max_machines: cfg.capacity.machines as u64,
+                boot_timeout: Duration::from_secs(fc.boot_timeout_secs),
+                stop_timeout: Duration::from_secs(fc.stop_timeout_secs),
+                suspend_dir: fc
+                    .suspend_dir
+                    .clone()
+                    .unwrap_or_else(|| fc.chroot_base.join("suspended")),
+                snapshot_editor: fc.snapshot_editor.clone(),
+                snapshot_timeout: Duration::from_secs(fc.snapshot_timeout_secs),
+            },
+            pool.clone(),
+            db,
+        )
+        .unwrap_or_else(|f| fail(f.detail.message)),
+    )
+}
+
+fn gvisor_runtime(
+    cfg: &Config,
+    gv: &GvisorConfig,
+    pool: &Arc<ThinPool>,
+    db: &Path,
+) -> Arc<dyn Runtime> {
+    Arc::new(
+        Gvisor::new(
+            gvisor::Config {
+                class: "gvisor".into(),
+                runsc: gv.runsc.clone(),
+                agent: gv.agent.clone(),
+                base_dir: gv.base_dir.clone(),
+                log_dir: gv.log_dir.clone(),
+                prefix: cfg.prefix.clone(),
+                max_machines: cfg.capacity.machines as u64,
+                boot_timeout: Duration::from_secs(gv.boot_timeout_secs),
+                stop_timeout: Duration::from_secs(gv.stop_timeout_secs),
+                snapshot_timeout: Duration::from_secs(gv.snapshot_timeout_secs),
+            },
+            pool.clone(),
+            db,
+        )
+        .unwrap_or_else(|f| fail(f.detail.message)),
+    )
+}
+
+/// kanata, checked to have what towa-node needs, and the host's rules for it loaded.
+async fn egress_settings(cfg: &Config, e: &EgressConfig) -> node::EgressSettings {
+    if e.link_prefix.is_empty() || e.link_prefix.len() > 11 {
+        fail("egress.link_prefix: 1 to 11 bytes");
+    }
+    let kanata: Arc<dyn towa_node::egress::Kanata> =
+        Arc::new(towa_node::egress::HttpKanata::new(e.kanata_socket.clone()));
+    let features = kanata
+        .features()
+        .await
+        .unwrap_or_else(|err| fail(format!("egress: {err}")));
+    let missing: Vec<_> = towa_node::egress::KANATA_FEATURES
+        .iter()
+        .filter(|f| !features.iter().any(|h| h == *f))
+        .collect();
+    if !missing.is_empty() {
+        fail(format!("egress: kanata lacks {missing:?}"));
+    }
+    let ca_pem = std::fs::read(&e.kanata_ca)
+        .unwrap_or_else(|err| fail(format!("{}: {err}", e.kanata_ca.display())));
+    let tables = towa_node::runtime::net::load_host_rules(
+        &e.kanata,
+        &e.kanata_settings,
+        &e.link_prefix,
+        &e.kanata_ports,
+        &format!("{}-egress", cfg.prefix),
+    )
+    .await
+    .unwrap_or_else(|err| fail(format!("egress: {err}")));
+    let own =
+        Store::open(&cfg.state_dir.join("state.db")).unwrap_or_else(|err| fail(format!("{err:?}")));
+    let egress = towa_node::egress::Egress::open(kanata, own)
+        .unwrap_or_else(|err| fail(format!("egress: {err}")));
+    node::EgressSettings {
+        egress,
+        link_prefix: e.link_prefix.clone(),
+        ca_pem,
+        internal_host: e.internal_host.clone(),
+        tables,
+    }
+}
+
+fn node_config(cfg: &Config, egress: Option<node::EgressSettings>) -> node::Config {
+    node::Config {
         egress,
         capacity: Capacity {
             vcpus: cfg.capacity.vcpus,
@@ -329,12 +371,12 @@ async fn main() {
             .clone()
             .unwrap_or_else(|| format!("http://{}", cfg.data_listen)),
         ..node::Config::default()
-    };
-    let node = Node::start(store, runtimes, images, node_cfg)
-        .await
-        .unwrap_or_else(|e| fail(format!("{e:?}")));
-    tracing::info!(%node_id, listen = %cfg.listen, data = %cfg.data_listen, "towa-node started");
+    }
+}
 
+/// Serves the node protocol and the data plane until either fails or towa-node is told to
+/// stop.
+async fn serve(cfg: &Config, node: &Node, keys: Vec<ed25519_dalek::VerifyingKey>) {
     let control = tokio::net::TcpListener::bind(cfg.listen)
         .await
         .unwrap_or_else(|e| fail(format!("{}: {e}", cfg.listen)));
@@ -355,5 +397,4 @@ async fn main() {
         _ = term.recv() => tracing::info!("stopping; the machines keep running"),
         _ = tokio::signal::ctrl_c() => tracing::info!("stopping; the machines keep running"),
     }
-    node.shutdown();
 }
