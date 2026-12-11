@@ -186,7 +186,7 @@ towa は、承認の依頼を資源として持たない。
 
 ### 段階 1e で作っていないもの
 
-- ADR 5 の「egress の Principal の個人の Credential を持つマシンは、egress の Principal だけが操作できる」。今は Project の権限に従う。
+- ADR 5 の「egress の Principal の個人の Credential を持つマシンは、egress の Principal だけが操作できる」。段階 2f で、マシンの共有の一覧として作った（[マシンを操作できる人](sharing.md)）。
 - Principal の無効化と Project からの脱退で割り当てが外れたときのイベント。割り当ては組み立てで外れるが、`machine.egress_changed` は出ない。
 - `GET /machines/{id}/egress` の kanata の `effective` と `reach`。今は、マシンの欄と、ノードに送る割り当て（`effective`）を返す。
 - 結びつけのときの `reach_growth` の確認（ADR 5 では Credential の持ち主が確認する）。今は、持ち主が自分で結びつけることを同意とみなし、確認を求めない。
