@@ -209,33 +209,15 @@ impl Runtime for Firecracker {
         let uid = self.cfg.uid_base + slot as u32;
 
         let boot = async {
-            self.ensure_netns(&jail).await?;
-            if let Some(n) = net {
-                super::net::attach_firecracker(&jail, &n.link_prefix, n.addr, uid).await?;
-            }
-            disk::ensure_parent_cgroup(&self.cfg.prefix)?;
-            let disk = self.pool.activate(thin_id, sectors).await?;
-            let root = self.jail_root(&jail);
-            self.fill_jail(&root, &disk, uid)?;
-            self.spawn_jailer(&jail, uid, spec)?;
-            let sock = root.join("run/firecracker.socket");
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while !sock.exists() {
-                if tokio::time::Instant::now() > deadline {
-                    return Err(internal("Firecracker's API socket did not appear"));
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            self.check_isolated(&jail)?;
+            self.make_jail(&jail, uid, net, (thin_id, sectors)).await?;
+            let sock = self.run_jailer(&jail, uid, spec).await?;
             self.configure_and_boot(&sock, spec, net.is_some()).await?;
             self.wait_for_agent(&jail, &spec.id).await
         };
         match boot.await {
             Ok(()) => Ok(()),
             Err(e) => {
-                if let Err(t) = self.kill_and_teardown(&spec.id, slot).await {
-                    tracing::warn!(machine = %spec.id, error = %t.detail.message, "cleaning up a failed start");
-                }
+                self.clean_up_failed(&spec.id, slot, "start").await;
                 Err(e)
             }
         }
@@ -370,30 +352,14 @@ impl Runtime for Firecracker {
         let dir = self.images.of(id);
 
         let load = async {
-            self.ensure_netns(&jail).await?;
-            if let Some(n) = net {
-                super::net::attach_firecracker(&jail, &n.link_prefix, n.addr, uid).await?;
-            }
-            disk::ensure_parent_cgroup(&self.cfg.prefix)?;
-            let disk = self.pool.activate(thin_id, sectors).await?;
-            let root = self.jail_root(&jail);
-            self.fill_jail(&root, &disk, uid)?;
+            let root = self.make_jail(&jail, uid, net, (thin_id, sectors)).await?;
             let io = |what: &str, e: std::io::Error| internal(format!("{what}: {e}"));
             for name in [MEMORY, VMSTATE] {
                 std::fs::hard_link(dir.join(name), root.join(name)).map_err(|e| io(name, e))?;
                 std::os::unix::fs::chown(root.join(name), Some(uid), Some(uid))
                     .map_err(|e| io(name, e))?;
             }
-            self.spawn_jailer(&jail, uid, spec)?;
-            let sock = self.sock(&jail);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while !sock.exists() {
-                if tokio::time::Instant::now() > deadline {
-                    return Err(internal("Firecracker's API socket did not appear"));
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            self.check_isolated(&jail)?;
+            let sock = self.run_jailer(&jail, uid, spec).await?;
             api_within(
                 &sock,
                 "PUT",
@@ -410,9 +376,7 @@ impl Runtime for Firecracker {
             .map(|_| ())
         };
         if let Err(e) = load.await {
-            if let Err(t) = self.kill_and_teardown(id, slot).await {
-                tracing::warn!(machine = %id, error = %t.detail.message, "cleaning up a failed restore");
-            }
+            self.clean_up_failed(id, slot, "restore").await;
             return Err(e);
         }
         // From here the disk changes: the image no longer holds.
@@ -430,9 +394,7 @@ impl Runtime for Firecracker {
         };
         if let Err(e) = run.await {
             tracing::warn!(machine = %id, error = %e.detail.message, "a restored VM did not come back; it is lost");
-            if let Err(t) = self.kill_and_teardown(id, slot).await {
-                tracing::warn!(machine = %id, error = %t.detail.message, "cleaning up a failed restore");
-            }
+            self.clean_up_failed(id, slot, "restore").await;
             self.images.remove(id)?;
             return Err(e);
         }

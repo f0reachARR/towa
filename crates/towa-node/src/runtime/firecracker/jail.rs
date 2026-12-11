@@ -1,6 +1,6 @@
 //! The jail: jailer, its netns, chroot and cgroup, found again from the host and torn down.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -38,6 +38,47 @@ pub(super) fn find_process(jail_id: &str) -> Option<i32> {
 }
 
 impl Firecracker {
+    /// Makes the jail `jail` for a VM to run in as `uid`: its netns (with `net`'s device), the
+    /// parent cgroup, the machine's disk (`volume`) active and the chroot filled. Its root.
+    pub(super) async fn make_jail(
+        &self,
+        jail: &str,
+        uid: u32,
+        net: Option<&crate::runtime::Net>,
+        (thin_id, sectors): (u64, u64),
+    ) -> Result<PathBuf> {
+        self.ensure_netns(jail).await?;
+        if let Some(n) = net {
+            crate::runtime::net::attach_firecracker(jail, &n.link_prefix, n.addr, uid).await?;
+        }
+        disk::ensure_parent_cgroup(&self.cfg.prefix)?;
+        let disk = self.pool.activate(thin_id, sectors).await?;
+        let root = self.jail_root(jail);
+        self.fill_jail(&root, &disk, uid)?;
+        Ok(root)
+    }
+
+    /// Spawns jailer in the jail made by `make_jail`, waits for Firecracker's API socket and
+    /// checks the jail is isolated. The socket.
+    pub(super) async fn run_jailer(
+        &self,
+        jail: &str,
+        uid: u32,
+        spec: &MachineSpec,
+    ) -> Result<PathBuf> {
+        self.spawn_jailer(jail, uid, spec)?;
+        let sock = self.sock(jail);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !sock.exists() {
+            if tokio::time::Instant::now() > deadline {
+                return Err(internal("Firecracker's API socket did not appear"));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.check_isolated(jail)?;
+        Ok(sock)
+    }
+
     /// No host swap beyond the memory ceiling, where the kernel has swap
     /// (without it, the cgroup has no such file and the jailer would fail).
     fn no_swap(&self) -> Vec<String> {
@@ -207,6 +248,14 @@ impl Firecracker {
             self.pool.deactivate(thin_id).await?;
         }
         disk::release_slot(&self.store, SLOT_KIND, slot)
+    }
+
+    /// Kills and tears down what a failed `what` (start, restore) left of the machine; a
+    /// failure to is only logged.
+    pub(super) async fn clean_up_failed(&self, id: &str, slot: u64, what: &str) {
+        if let Err(t) = self.kill_and_teardown(id, slot).await {
+            tracing::warn!(machine = %id, error = %t.detail.message, "cleaning up a failed {what}");
+        }
     }
 
     pub(super) async fn kill_and_teardown(&self, id: &str, slot: u64) -> Result<()> {
