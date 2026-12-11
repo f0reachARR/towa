@@ -151,26 +151,38 @@ async fn serve(cfg: Config) {
             ..Default::default()
         },
     );
-    // Idempotency keys are kept a day (docs/design/api.md).
-    let expiry = {
-        let db = db.clone();
-        tokio::spawn(async move {
-            let mut every = tokio::time::interval(Duration::from_secs(3600));
-            loop {
-                every.tick().await;
-                match towa_api::db::expire_idempotency(&db).await {
-                    Ok(n) if n > 0 => tracing::info!(n, "idempotency keys expired"),
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!(error = %e, "expiring idempotency keys"),
-                }
-            }
-        })
-    };
+    let expiry = spawn_expiry(db.clone());
     let listener = tokio::net::TcpListener::bind(cfg.listen)
         .await
         .unwrap_or_else(|e| fail(format!("{}: {e}", cfg.listen)));
     tracing::info!(listen = %cfg.listen, backend = ?db.backend, "towa-api started");
-    let mut state = AppState::new(db.clone())
+    let state = app_state(&cfg, db.clone());
+    let hooks = towa_api::webhooks::spawn(db, cfg.webhooks.clone(), state.broker.clone());
+    serve_until_stopped(listener, router(state)).await;
+    control.abort();
+    expiry.abort();
+    hooks.abort();
+}
+
+/// Idempotency keys are kept a day (docs/design/api.md).
+fn spawn_expiry(db: Db) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            every.tick().await;
+            match towa_api::db::expire_idempotency(&db).await {
+                Ok(n) if n > 0 => tracing::info!(n, "idempotency keys expired"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "expiring idempotency keys"),
+            }
+        }
+    })
+}
+
+/// The API's state from the settings: egress, webhooks, the data plane's signing key and
+/// towa-broker's keys.
+fn app_state(cfg: &Config, db: Db) -> AppState {
+    let mut state = AppState::new(db)
         .with_egress(cfg.egress.clone())
         .with_webhooks(cfg.webhooks.clone());
     match &cfg.data_signing_key_file {
@@ -180,8 +192,11 @@ async fn serve(cfg: Config) {
     if let Some(b) = &cfg.broker {
         state = state.with_broker(b.open().unwrap_or_else(|e| fail(e)));
     }
-    let hooks = towa_api::webhooks::spawn(db, cfg.webhooks.clone(), state.broker.clone());
-    let app = router(state);
+    state
+}
+
+/// Serves the API until SIGTERM or Ctrl-C.
+async fn serve_until_stopped(listener: tokio::net::TcpListener, app: axum::Router) {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .unwrap_or_else(|e| fail(e));
     tokio::select! {
@@ -189,7 +204,4 @@ async fn serve(cfg: Config) {
         _ = term.recv() => tracing::info!("stopping; the machines keep running"),
         _ = tokio::signal::ctrl_c() => tracing::info!("stopping; the machines keep running"),
     }
-    control.abort();
-    expiry.abort();
-    hooks.abort();
 }
