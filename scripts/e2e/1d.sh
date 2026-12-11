@@ -1,7 +1,7 @@
 # Stage 1d's completion, sourced by 1c.sh while its machines run (f, g):
 # a terminal session is not cut by towa-api going away, and output is read
 # on from where a client left it (detached, or cut off by towa-node dying),
-# with nothing missing and nothing twice. Then files, exec and Leases.
+# with nothing missing and nothing twice. Then files, exec, the listing of execs and Leases.
 
 # A PTY session's client: stdin from a FIFO held open on fd 7.
 client() { local name=$1; shift
@@ -71,6 +71,32 @@ pty_resume() { local m=$1 t=$2
   exec 7>&-
 }
 
+# An exec whose client went away is found again by listing the machine's execs, and attached
+# to by the listed id from the listed end.
+execs_listed() { local m=$1 t=$2
+  log "$t: execs listed, attached by the listed id"
+  # shellcheck disable=SC2016
+  towa exec $m -- sh -c 'echo listed-$((1+1)); while [ ! -e /tmp/go ]; do sleep 0.2; done; echo after; exit 4' \
+    < /dev/null > $D/$t-bg.out 2>&1 & local bg=$!
+  for _ in $(seq 150); do grep -q listed-2 $D/$t-bg.out && break; sleep 0.2; done
+  kill -9 $bg; wait $bg 2>/dev/null || true
+  local l; l=$(towa execs $m --running)
+  local pick='[.execs[] | select(.argv | join(" ") | test("listed-"))][0]'
+  local id; id=$(jq -r "$pick.exec_id" <<<"$l")
+  jq -e "$pick | .state == \"running\" and .stdout_end == 9 and .stderr_end == 0" <<<"$l" >/dev/null \
+    && jq -e '.execs | all(.state == "running")' <<<"$l" >/dev/null \
+    || { echo "FAIL: $t: execs"; echo "$l"; cat $D/$t-bg.out; exit 1; }
+  towa attach $m "$id" --offset 9 < /dev/null > $D/$t-att.out 2> $D/$t-att.err & local att=$!
+  sleep 1
+  towa file put $m /tmp/go < /dev/null > /dev/null
+  local code=0; wait $att || code=$?
+  [ $code = 4 ] && [ "$(cat $D/$t-att.out)" = after ] \
+    || { echo "FAIL: $t: attach by the listed id gave $code"; cat $D/$t-att.out $D/$t-att.err; exit 1; }
+  towa execs $m | jq -e --arg id "$id" \
+    '.execs[] | select(.exec_id == $id) | .state == "exited" and .exit_code == 4 and .stdout_end == 15' >/dev/null \
+    || { echo "FAIL: $t: the exec is not listed as exited"; towa execs $m; exit 1; }
+}
+
 files_and_exec() { local m=$1 t=$2
   log "$t: files, exec"
   head -c $((5 * 1024 * 1024 + 7)) /dev/urandom > $D/blob
@@ -82,6 +108,7 @@ files_and_exec() { local m=$1 t=$2
   out=$(towa exec $m -- sh -c 'echo out; echo err >&2; exit 7' 2>$D/exec.err) || code=$?
   [ "$out" = out ] && [ $code = 7 ] && grep -q '^err$' $D/exec.err \
     || { echo "FAIL: $t: exec gave '$out', $code"; cat $D/exec.err; exit 1; }
+  execs_listed $m $t
   local l; l=$(towa lease create $m --ttl-secs 60 --note e2e | jq -r .id)
   towa lease list $m | jq -e '.leases | length == 1' >/dev/null
   towa lease rm $l >/dev/null
