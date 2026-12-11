@@ -143,6 +143,19 @@ pub struct MachineParam {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct EgressStatus {
+    /// The machine's ID.
+    pub machine: String,
+    /// The `cursor` of an earlier answer: only what happened since. Without it, the latest.
+    pub after: Option<i64>,
+}
+
+/// The events egress_status shows: a machine's refusals, and grants made, in effect, expired
+/// or revoked (towa-api's `machine.egress_*` and `egress.denials_*` kinds).
+const EGRESS_EVENT_PREFIXES: &[&str] = &["machine.egress_", "egress.denials_"];
+const EGRESS_EVENTS: usize = 200;
+
+#[derive(Deserialize, JsonSchema)]
 pub struct CreateMachine {
     /// The project's ID or name.
     pub project: String,
@@ -335,6 +348,53 @@ impl Towa {
     ) -> Result<CallToolResult, ErrorData> {
         let path = format!("/v1/machines/{}", take!(seg(&p.machine)));
         reply(self.api.get(&bearer(&parts)?, &path).await)
+    }
+
+    #[tool(
+        description = "A machine's network egress: the grants it has (applied: in effect, so a retry passes; expired), and the latest refusals and grant events (data.grantable: a grant can let it through; ask whoever approves access for the host and port). Pass the answer's cursor as after to see only what happened since."
+    )]
+    async fn egress_status(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        Parameters(p): Parameters<EgressStatus>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let token = bearer(&parts)?;
+        let id = take!(seg(&p.machine));
+        let egress = match self
+            .api
+            .get(&token, &format!("/v1/machines/{id}/egress"))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Ok(refused(e)),
+        };
+        let mut path = format!("/v1/events?machine={id}&limit={EGRESS_EVENTS}");
+        if let Some(a) = p.after {
+            path.push_str(&format!("&after={a}"));
+        }
+        let events = match self.api.get(&token, &path).await {
+            Ok(v) => v,
+            Err(e) => return Ok(refused(e)),
+        };
+        let picked: Vec<&Value> = events["events"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter(|e| {
+                        e["kind"]
+                            .as_str()
+                            .is_some_and(|k| EGRESS_EVENT_PREFIXES.iter().any(|p| k.starts_with(p)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(json_result(&json!({
+            "network": egress["network"],
+            "grants": egress["grants"],
+            "rulesets": egress["effective"]["rulesets"],
+            "events": picked,
+            "cursor": events["cursor"],
+        })))
     }
 
     #[tool(

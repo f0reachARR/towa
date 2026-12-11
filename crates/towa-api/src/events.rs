@@ -46,6 +46,10 @@ crate::str_enum! {
         MachineEgressChanged = "machine.egress_changed",
         MachineEgressDenied = "machine.egress_denied",
         MachineEgressGrantRevoked = "machine.egress_grant_revoked",
+        /// The machine's node applied the configuration with the grant: a retry passes.
+        MachineEgressGrantApplied = "machine.egress_grant_applied",
+        /// The grant's time came; the node takes it out by itself.
+        MachineEgressGrantExpired = "machine.egress_grant_expired",
         MachineEgressGranted = "machine.egress_granted",
         MachineObserved = "machine.observed",
         MachineRejected = "machine.rejected",

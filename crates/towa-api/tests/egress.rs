@@ -224,6 +224,10 @@ async fn egress_from_the_api_to_kanata_and_back() {
         assert_eq!(denied[0]["project"], s.project.as_str(), "{name}");
         assert_eq!(denied[0]["data"]["host"], "blocked.test", "{name}");
         assert_eq!(denied[0]["data"]["reason"], "not-allowed", "{name}");
+        assert_eq!(
+            denied[0]["data"]["grantable"], true,
+            "{name}: no allow rule matched"
+        );
         kanata.lose_denials(2);
         kanata.deny("", json!({"event": "dropped", "count": 3}));
         kanata.deny("", json!({"event": "connection", "decision": "blocked", "reason": "client-unknown", "port": 443}));
@@ -234,6 +238,10 @@ async fn egress_from_the_api_to_kanata_and_back() {
         );
         let at_node = events_until(&api, "node.egress_denied", 1).await;
         assert_eq!(at_node[0]["subject"], s.node.as_str(), "{name}");
+        assert_eq!(
+            at_node[0]["data"]["grantable"], false,
+            "{name}: no grant makes a client known"
+        );
         // kanata's store made again: read from its start, nothing counted twice.
         kanata.replace_store("store-2");
         kanata.deny(
@@ -252,12 +260,38 @@ async fn egress_from_the_api_to_kanata_and_back() {
                   json!({"allow": [{"hosts": ["extra.test"], "ports": [443]}], "expires_ms": expires}))
             .await;
         let gid = g["id"].as_str().unwrap().to_owned();
+        assert_eq!(g["applied"], false, "{name}: {g}");
         kanata_until(&kanata, "the grant", |k| {
             k.clients()
                 .get(&id)
                 .is_some_and(|c| c["rulesets"].to_string().contains(&gid))
         })
         .await;
+        // Once the node applied it, the grant says so and an event tells the machine to retry.
+        let applied = events_until(&api, "machine.egress_grant_applied", 1).await;
+        assert_eq!(applied[0]["data"]["grant"], gid.as_str(), "{name}");
+        assert_eq!(applied[0]["subject"], id.as_str(), "{name}");
+        let eg = api.get(&format!("{path}/egress")).await;
+        assert_eq!(eg["grants"][0]["applied"], true, "{name}: {eg}");
+        // A short one: expired, said once.
+        let short = api
+            .post(&format!("{path}/egress/grants"), "grant-short",
+                  json!({"allow": [{"hosts": ["short.test"]}], "expires_ms": towa_api::db::now_ms() + 1500}))
+            .await;
+        let expired = events_until(&api, "machine.egress_grant_expired", 1).await;
+        assert_eq!(expired[0]["data"]["grant"], short["id"], "{name}");
+        // The machine's own events, the latest first cut to the limit.
+        let mine = api.get(&format!("/v1/events?machine={id}&limit=2")).await;
+        let mine = mine["events"].as_array().unwrap();
+        assert_eq!(mine.len(), 2, "{name}");
+        assert!(
+            mine.iter().all(|e| e["subject"] == id.as_str()),
+            "{name}: {mine:?}"
+        );
+        assert_eq!(
+            mine[1]["kind"], "machine.egress_grant_expired",
+            "{name}: the latest last: {mine:?}"
+        );
         let (st, v) = api
             .call(
                 &api.token,
@@ -320,21 +354,37 @@ async fn egress_from_the_api_to_kanata_and_back() {
             .await;
         assert_eq!(st, 200, "{name}: a binding already there may stay: {v}");
 
-        // A flood of refusals: some events, the rest counted.
+        // A guest retrying: one event a minute per destination, port and reason, the rest
+        // counted; a destination refused for the first time among them is still an event.
         node.down().await;
         for i in 0..25 {
             kanata.deny(&id, json!({"event": "request", "decision": "blocked", "reason": "not-allowed",
-                                    "host": format!("flood{i}.test"), "port": 443, "method": "GET", "path": "/"}));
+                                    "host": "flood.test", "port": 443, "method": "GET", "path": "/"}));
+            if i % 10 == 5 {
+                kanata.deny(&id, json!({"event": "request", "decision": "blocked", "reason": "not-allowed",
+                                        "host": format!("new{i}.test"), "port": 443, "method": "GET", "path": "/"}));
+            }
         }
+        // blocked.test again: within the minute of its first event.
+        kanata.deny(&id, json!({"event": "request", "decision": "blocked", "reason": "not-allowed",
+                                "host": "blocked.test", "port": 443, "method": "GET", "path": "/x"}));
         node.up().await;
         let suppressed = events_until(&api, "egress.denials_suppressed", 1).await;
-        assert_eq!(suppressed[0]["data"]["count"], 5, "{name}: {suppressed:?}");
-        assert_eq!(suppressed[0]["subject"], id.as_str(), "{name}");
         assert_eq!(
-            events(&api, "machine.egress_denied").await.len(),
-            2 + 20,
-            "{name}"
+            suppressed[0]["data"]["count"],
+            24 + 1,
+            "{name}: {suppressed:?}"
         );
+        assert_eq!(suppressed[0]["subject"], id.as_str(), "{name}");
+        let hosts: Vec<Value> = events(&api, "machine.egress_denied")
+            .await
+            .iter()
+            .map(|e| e["data"]["host"].clone())
+            .collect();
+        assert_eq!(hosts.len(), 2 + 1 + 2, "{name}: {hosts:?}");
+        for h in ["flood.test", "new5.test", "new15.test"] {
+            assert!(hosts.iter().any(|x| x == h), "{name}: {h} lost: {hosts:?}");
+        }
 
         // Revoked: the Credential leaves the client at the next version.
         let (st, _) = api

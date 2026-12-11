@@ -907,6 +907,9 @@ fn grant_json(r: &sqlx::any::AnyRow) -> Value {
         "expires_ms": r.get::<Option<i64>, _>("expires_ms"),
         "revoked": r.get::<i64, _>("revoked") != 0,
         "created_ms": r.get::<i64, _>("created_ms"),
+        // In effect on the machine's node: a retry from the machine passes.
+        "applied": r.get::<i64, _>("applied") != 0,
+        "expired": r.get::<Option<i64>, _>("expires_ms").is_some_and(|t| t <= now_ms()),
     })
 }
 
@@ -985,8 +988,8 @@ async fn create_grant(
         );
         validate(&old, &new, &egress, false)?;
         sqlx::query(
-            "INSERT INTO grants (id, machine, project, allow, expires_ms, revoked, created_ms) \
-             VALUES ($1, $2, $3, $4, $5, 0, $6)",
+            "INSERT INTO grants (id, machine, project, allow, expires_ms, revoked, created_ms, version, applied, ended) \
+             VALUES ($1, $2, $3, $4, $5, 0, $6, $7, 0, $8)",
         )
         .bind(&gid)
         .bind(&id)
@@ -994,6 +997,8 @@ async fn create_grant(
         .bind(allow.to_string())
         .bind(expires_ms)
         .bind(now_ms())
+        .bind(version)
+        .bind(flag(expires_ms.is_none()))
         .execute(&mut **tx)
         .await?;
         emit(

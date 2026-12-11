@@ -8,6 +8,8 @@
 #   it; what its policy or its own egress does not give is refused.
 # - The child's work goes on while the parent is suspended, and is read once it is back.
 # - Deleting the parent deletes the child.
+# - Stage 2d's approval flow, seen from the agent through towa-mcp: a refusal it may ask a grant
+#   for, the grant in effect, the retry passing, and the grant's expiry.
 #
 # Env: BIN (towa-api, towa-node, towa, towa-broker, towa-guest-agent, initramfs.cpio.gz, kanata),
 #      FC_BIN (firecracker, jailer, runsc), KERNEL, REF (an image in a local registry; its
@@ -260,6 +262,29 @@ log "the token is not in the guest"
 in_machine $parent 'cat /proc/*/environ 2>/dev/null | tr "\0" "\n"; cat /tmp/req.json' | grep -q 'towa_tok' \
   && fail "a token is in the parent"
 grep -q "resolved.*machine=$parent" $D/broker.log || fail "towa-broker did not answer for the parent"
+
+log "approval: refused, seen by the agent, granted, in effect, retried, expired"
+web() { in_machine $parent "curl -s -o /dev/null -w '%{http_code}' -m 10 http://blocked.test/"; }
+[ "$(web)" = 403 ] || fail "blocked.test was not refused"
+# The agent waits on what it sees through towa-mcp (egress_status), with its own token.
+agent_sees() { local what=$1 filter=$2 args=$3 i r
+  for i in $(seq 1 90); do
+    r=$(ok egress_status "$args")
+    echo "$r" | jq -e "$filter" >/dev/null && { echo "$r"; return; }
+    sleep 1
+  done
+  fail "the agent did not see $what: $r"; }
+r=$(agent_sees "its refusal" '[.events[] | select(.kind == "machine.egress_denied" and .data.host == "blocked.test" and .data.grantable)] | length >= 1' "{\"machine\": \"$parent\"}")
+cursor=$(echo "$r" | jq .cursor)
+towa grant create $parent --host blocked.test --port 80 --expires-in-secs 30 >/dev/null
+agent_sees "the grant in effect" '[.events[] | select(.kind == "machine.egress_grant_applied")] | length == 1' \
+  "{\"machine\": \"$parent\", \"after\": $cursor}" >/dev/null
+# kanata lets it through now (blocked.test has no upstream here: not a refusal of kanata's).
+[ "$(web)" != 403 ] || fail "the retry after the grant was refused"
+agent_sees "the grant expired" '[.events[] | select(.kind == "machine.egress_grant_expired")] | length == 1' \
+  "{\"machine\": \"$parent\", \"after\": $cursor}" >/dev/null
+for i in $(seq 1 30); do [ "$(web)" = 403 ] && break; sleep 1; done
+[ "$(web)" = 403 ] || fail "blocked.test passed after the grant expired"
 
 log "the child works while the parent is suspended"
 r=$(ok exec "{\"machine\": \"$child\", \"command\": \"sleep 20; echo finished\", \"wait_secs\": 1}")

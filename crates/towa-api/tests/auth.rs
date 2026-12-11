@@ -35,7 +35,8 @@ async fn tokens_narrow_delegate_and_die_with_their_parent() {
         assert_eq!(c.authority, admin);
 
         // A wrong secret, a malformed token.
-        let wrong = format!("{}x", &root.token[..root.token.len() - 1]);
+        let last = if root.token.ends_with('x') { "y" } else { "x" };
+        let wrong = format!("{}{last}", &root.token[..root.token.len() - 1]);
         assert!(authenticate(&db, &wrong).await.is_err(), "{name}");
         assert!(authenticate(&db, "towa_nonsense").await.is_err(), "{name}");
 

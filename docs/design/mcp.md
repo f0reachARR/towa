@@ -32,6 +32,7 @@ MCP のクライアントが要求ごとに送る `Authorization: Bearer` のト
 | `commit_machine` | stopped のマシンを Image にする（名前とタグを付けられる） |
 | `exec` | コマンドを実行し、終了の状態と出力を返す |
 | `exec_output` | 動き続けている exec の続きを読む |
+| `egress_status` | マシンの許可と、最近の拒否と許可のイベントを読む（段階 2d、[承認の流れ](egress.md#承認の流れ段階-2d)） |
 | `read_file`、`write_file` | ファイルを読む、まるごと置き換えて書く |
 
 towa-api が断った要求も、入力の誤りも、ツールのエラーとして返す。

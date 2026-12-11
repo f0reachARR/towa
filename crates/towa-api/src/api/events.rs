@@ -31,6 +31,9 @@ struct Params {
     after: Option<i64>,
     project: Option<String>,
     limit: Option<i64>,
+    /// Only the events of this machine (`subject`), the latest `limit` of them unless `after`
+    /// is given.
+    machine: Option<String>,
 }
 
 /// What of the event log the caller may read: the events of its projects,
@@ -179,6 +182,47 @@ async fn list(
 ) -> ApiResult<axum::Json<Value>> {
     let mut f = filter(&s.db, &caller, q.project.as_deref()).await?;
     let limit = q.limit.unwrap_or(100).clamp(1, 1000) as usize;
+    if let Some(m) = &q.machine {
+        // The machine as the caller reaches it (its project's events are then the caller's).
+        let id = super::images::owned(
+            &s,
+            &caller,
+            super::images::Table::Machines,
+            m,
+            Scope::MachinesRead,
+        )
+        .await?
+        .get::<String, _>("id");
+        let rows =
+            match q.after {
+                Some(after) => sqlx::query(
+                    "SELECT * FROM events WHERE subject = $1 AND seq > $2 ORDER BY seq LIMIT $3",
+                )
+                .bind(&id)
+                .bind(after)
+                .bind(limit as i64)
+                .fetch_all(&s.db.pool)
+                .await?,
+                None => {
+                    let mut r = sqlx::query(
+                        "SELECT * FROM events WHERE subject = $1 ORDER BY seq DESC LIMIT $2",
+                    )
+                    .bind(&id)
+                    .bind(limit as i64)
+                    .fetch_all(&s.db.pool)
+                    .await?;
+                    r.reverse();
+                    r
+                }
+            };
+        let events: Vec<Event> = rows.iter().map(from_row).filter(|e| f.allows(e)).collect();
+        let cursor = rows
+            .last()
+            .map(|r| r.get::<i64, _>("seq"))
+            .or(q.after)
+            .unwrap_or(0);
+        return Ok(axum::Json(json!({"events": events, "cursor": cursor})));
+    }
     let (events, cursor, _) = page(&s.db, &mut f, q.after.unwrap_or(0), limit, None).await?;
     Ok(axum::Json(json!({"events": events, "cursor": cursor})))
 }

@@ -353,6 +353,18 @@ async fn a_machine_makes_machines_within_its_own_reach() {
             !subjects.contains(&sibling.as_str()),
             "{name}: a sibling's events: {subjects:?}"
         );
+        let (st, v) = call(Method::GET, format!("/v1/events?machine={cid}"), None).await;
+        assert!(
+            st == 200
+                && v["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|e| e["subject"] == cid.as_str()),
+            "{name}: {v}"
+        );
+        let (st, _) = call(Method::GET, format!("/v1/events?machine={sibling}"), None).await;
+        assert_eq!(st, 404, "{name}: a sibling's events by its ID");
         for s in &subjects {
             let (st, _) = call(Method::GET, format!("/v1/machines/{s}"), None).await;
             assert_eq!(
@@ -380,6 +392,16 @@ async fn a_machine_makes_machines_within_its_own_reach() {
                 Method::POST,
                 format!("/v1/machines/{cid}/commit"),
                 Some(json!({})),
+            ),
+            (
+                Method::POST,
+                format!("/v1/machines/{cid}/egress/grants"),
+                Some(json!({"allow": [{"hosts": ["x.test"]}]})),
+            ),
+            (
+                Method::POST,
+                format!("/v1/machines/{pid}/egress/grants"),
+                Some(json!({"allow": [{"hosts": ["x.test"]}]})),
             ),
         ] {
             let (st, v) = call(m.clone(), path.clone(), body).await;

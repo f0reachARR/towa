@@ -204,6 +204,20 @@ async fn an_mcp_client_makes_and_uses_a_machine_with_its_own_token() {
         r.to_string().contains("409") || r.to_string().contains("stopped"),
         "{r}"
     );
+    // Its egress: grants and the latest egress events, with a cursor for what follows.
+    let (err, r) = call(&c, "egress_status", json!({"machine": id})).await;
+    assert!(!err, "{r}");
+    assert!(
+        r["grants"].is_array() && r["cursor"].is_i64() && r["events"].is_array(),
+        "{r}"
+    );
+    let (err, r) = call(
+        &c,
+        "egress_status",
+        json!({"machine": id, "after": r["cursor"]}),
+    )
+    .await;
+    assert!(!err && r["events"].as_array().unwrap().is_empty(), "{r}");
     // An ID spelled to reach another route once a URL parser reads it: refused.
     for bad in [
         "../projects",

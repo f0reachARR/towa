@@ -93,6 +93,9 @@ async fn idle_loop(db: Db, cfg: Config) {
         if let Err(e) = suspend_idle(&db).await {
             tracing::warn!(error = %e, "suspending idle machines");
         }
+        if let Err(e) = grants_expired(&db).await {
+            tracing::warn!(error = %e, "grants that expired");
+        }
         tokio::time::sleep(cfg.resync).await;
     }
 }
@@ -473,6 +476,7 @@ async fn egress(
             .execute(&db.pool)
             .await?;
     }
+    grants_applied(db, node, status.applied_version as i64).await?;
     // The version before the rows (crate::egress).
     let mut conn = db.pool.acquire().await?;
     let latest = crate::egress::version(&mut conn).await?;
@@ -495,6 +499,81 @@ async fn egress(
         .await?;
     view.egress_sent = latest;
     Ok(())
+}
+
+/// The grants of this node's machines that the node's applied configuration has: each gets
+/// `machine.egress_grant_applied` once (a retry from the machine passes from then on).
+async fn grants_applied(db: &Db, node: &str, applied: i64) -> anyhow::Result<()> {
+    let due = sqlx::query(
+        "SELECT g.id, g.machine, g.project, g.version FROM grants g JOIN machines m ON m.id = g.machine \
+         WHERE g.applied = 0 AND g.revoked = 0 AND g.version <= $1 AND m.node = $2",
+    )
+    .bind(applied)
+    .bind(node)
+    .fetch_all(&db.pool)
+    .await?;
+    for g in due {
+        let (id, machine, project, version): (String, String, String, i64) =
+            (g.get(0), g.get(1), g.get(2), g.get(3));
+        let mut tx = db.begin().await?;
+        // Once, whichever towa-api sees it first.
+        let n = sqlx::query("UPDATE grants SET applied = 1 WHERE id = $1 AND applied = 0")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if n > 0 {
+            emit(
+                &mut tx,
+                Some(&project),
+                EventKind::MachineEgressGrantApplied,
+                &machine,
+                json!({"grant": id, "version": version, "applied_version": applied}),
+                &Actor::default(),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        db.events.notify_waiters();
+    }
+    Ok(())
+}
+
+/// Grants whose time came: `machine.egress_grant_expired` once each. The node takes them out
+/// by itself, at their time (towa-api running or not); this only says so.
+pub async fn grants_expired(db: &Db) -> anyhow::Result<usize> {
+    let due = sqlx::query(
+        "SELECT id, machine, project, expires_ms FROM grants WHERE ended = 0 AND revoked = 0 AND expires_ms <= $1",
+    )
+    .bind(now_ms())
+    .fetch_all(&db.pool)
+    .await?;
+    let mut n = 0;
+    for g in due {
+        let (id, machine, project, expires): (String, String, String, i64) =
+            (g.get(0), g.get(1), g.get(2), g.get(3));
+        let mut tx = db.begin().await?;
+        let done = sqlx::query("UPDATE grants SET ended = 1 WHERE id = $1 AND ended = 0")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if done > 0 {
+            emit(
+                &mut tx,
+                Some(&project),
+                EventKind::MachineEgressGrantExpired,
+                &machine,
+                json!({"grant": id, "expires_ms": expires}),
+                &Actor::default(),
+            )
+            .await?;
+            n += 1;
+        }
+        tx.commit().await?;
+        db.events.notify_waiters();
+    }
+    Ok(n)
 }
 
 async fn machines(
@@ -1056,10 +1135,19 @@ async fn image_failed(
     Ok(())
 }
 
-/// Denials of one subject (a machine, or the node) written as events from one page; the rest
-/// of the page is counted in one `egress.denials_suppressed`, so a guest that keeps being
-/// refused does not grow the event log as fast as kanata refuses it.
-const DENIAL_EVENTS_PER_PAGE: usize = 20;
+/// A denial is written as an event once per subject (a machine, or the node), destination,
+/// port and reason in this time; repeats in it are counted in `egress.denials_suppressed`, so
+/// a guest that keeps retrying does not grow the event log as fast as kanata refuses it, and a
+/// destination refused for the first time is never lost among them.
+const DENIAL_WINDOW_MS: i64 = 60_000;
+
+/// The most new denials of one subject written from one page: a guest trying many
+/// destinations at once is counted past it.
+const DENIAL_EVENTS_PER_PAGE: usize = 100;
+
+/// kanata's reason for a request no allow rule matched: the one a grant (allow rules) undoes.
+/// Deny rules, internal addresses and the like decide whatever is allowed.
+const GRANTABLE_REASON: &str = "not-allowed";
 
 /// How long a read of denials waits for one: under the channel's 30 s timeout.
 const DENIALS_WAIT_SECS: u32 = 20;
@@ -1145,10 +1233,19 @@ async fn denials_session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()
 
 /// What a denial event carries of kanata's record (ADR 2): a connection's has no method or
 /// path, and may have no host.
+/// What makes two denials the same for `DENIAL_WINDOW_MS`: destination, port and reason.
+fn denial_mark(data: &Value) -> String {
+    json!([data["event"], data["host"], data["port"], data["reason"]]).to_string()
+}
+
 fn denial_data(seq: u64, at_ms: i64, record: &Value) -> Value {
     let mut out = serde_json::Map::new();
     out.insert("seq".into(), json!(seq));
     out.insert("at_ms".into(), json!(at_ms));
+    out.insert(
+        "grantable".into(),
+        json!(record["reason"] == GRANTABLE_REASON && record["host"].is_string()),
+    );
     for k in [
         "event", "host", "port", "tls", "method", "path", "reason", "ruleset", "rule",
     ] {
@@ -1254,13 +1351,31 @@ async fn ingest_denials(
     let mut written: HashMap<String, usize> = HashMap::new();
     let mut suppressed: std::collections::BTreeMap<(Option<String>, String), u64> =
         Default::default();
+    let now = now_ms();
+    sqlx::query("DELETE FROM denial_marks WHERE last_ms <= $1")
+        .bind(now - DENIAL_WINDOW_MS)
+        .execute(&mut *tx)
+        .await?;
     for (project, kind, subject, data) in events {
+        let mark = denial_mark(&data);
+        let seen = sqlx::query("SELECT last_ms FROM denial_marks WHERE subject = $1 AND mark = $2")
+            .bind(&subject)
+            .bind(&mark)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
         let n = written.entry(subject.clone()).or_default();
-        if *n >= DENIAL_EVENTS_PER_PAGE {
+        if seen || *n >= DENIAL_EVENTS_PER_PAGE {
             *suppressed.entry((project, subject)).or_default() += 1;
             continue;
         }
         *n += 1;
+        sqlx::query("INSERT INTO denial_marks (subject, mark, last_ms) VALUES ($1, $2, $3)")
+            .bind(&subject)
+            .bind(&mark)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
         emit(
             &mut tx,
             project.as_deref(),

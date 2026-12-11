@@ -270,6 +270,19 @@ ALTER TABLE machines ADD COLUMN parent TEXT;
 ALTER TABLE machines ADD COLUMN spawn TEXT;
 CREATE INDEX machines_parent ON machines (parent);
 "#,
+    // Stage 2d: the approval flow's signals (docs/design/egress.md). A grant from before has no
+    // version and counts as applied and ended (no event is written for it).
+    r#"
+ALTER TABLE grants ADD COLUMN version BIGINT;
+ALTER TABLE grants ADD COLUMN applied BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE grants ADD COLUMN ended BIGINT NOT NULL DEFAULT 1;
+CREATE TABLE denial_marks (
+    subject TEXT NOT NULL,
+    mark TEXT NOT NULL,
+    last_ms BIGINT NOT NULL,
+    PRIMARY KEY (subject, mark)
+);
+"#,
 ];
 
 pub fn now_ms() -> i64 {
