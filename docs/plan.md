@@ -316,12 +316,16 @@ towa-broker と towa-mcp を先に作り、その上に、マシンの中のエ�
 - 拒否のイベントに、許可で直るか（`grantable`）を載せる。同じマシン、宛先、ポート、理由の拒否は 1 分に一度だけイベントにし、残りは件数にまとめる。許可がノードで効いた時点（`machine.egress_grant_applied`）と期限切れ（`machine.egress_grant_expired`）をイベントにする。towa-mcp に、自分のマシンの拒否と許可を読むツールを足す。
 - 完了条件：マシンの中のエージェントが、拒否と、それが許可で直ることを towa-mcp で知り、上位層が許可すると、効いたことを知って再試行し、通ること。期限が来ると、そのことを知り、ふたたび拒否されること。
 
-#### 2d より後
+#### 2e：Webhook
 
-- 上位層の最初のアプリとして、SSH の入口を別リポジトリで作る。
-- Webhook によるイベントの配信。
-- towa-broker での利用者ごとの OAuth のトークン（kanata の `Rewrite`）。
-- assertion を受けたサービスが、マシンの egress の Principal を引ける API。
+- Project のイベントを、Project の admin が登録した URL に、Standard Webhooks の形で署名して、順に送る。届くまで送り直し、失敗が続けば止める。内部の宛先には、運用者が許さない限り送らない（[Webhook の設計](design/webhooks.md)）。
+- 完了条件：上位層が、拒否と、許可が効いたことを、Webhook で受け取れること。署名を確かめられ、受け手が止まっていても、戻れば順に届くこと。
+
+#### 2e より後
+
+- assertion を受けたサービスが、マシンの egress の Principal を引ける API（次に進める。2026-12-11 に決めた）。
+- towa-broker での利用者ごとの OAuth のトークン（kanata の `Rewrite`。その次）。
+- 上位層の最初のアプリとして、SSH の入口を別リポジトリで作る（当面は進めない）。
 
 ### 段階 3：資源を広げる
 
