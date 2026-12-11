@@ -82,21 +82,26 @@ impl ThinImages {
     /// including a filesystem mounted to be filled (its loop device goes
     /// with the mount).
     pub fn new(pool: Arc<ThinPool>, fetch: Arc<dyn Fetch>, work: PathBuf) -> Self {
-        for target in mounts_under(&work).iter().rev() {
-            match std::process::Command::new("umount").arg(target).output() {
-                Ok(o) if o.status.success() => {}
-                Ok(o) => {
-                    tracing::warn!(target, error = %String::from_utf8_lossy(&o.stderr).trim(), "unmounting a left import")
-                }
-                Err(e) => tracing::warn!(target, error = %e, "unmounting a left import"),
-            }
-        }
+        unmount_left(&work);
         if let Err(e) = std::fs::remove_dir_all(&work)
             && e.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(work = %work.display(), error = %e, "emptying the import work area");
         }
         ThinImages { pool, fetch, work }
+    }
+}
+
+/// Unmounts what imports that died left mounted under `work`, the last mounted first.
+fn unmount_left(work: &Path) {
+    for target in mounts_under(work).iter().rev() {
+        match std::process::Command::new("umount").arg(target).output() {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                tracing::warn!(target, error = %String::from_utf8_lossy(&o.stderr).trim(), "unmounting a left import")
+            }
+            Err(e) => tracing::warn!(target, error = %e, "unmounting a left import"),
+        }
     }
 }
 
