@@ -153,6 +153,7 @@ towa machine show $m            # observed.phase が running になるまで待�
 # 中で動かす
 towa exec $m -- uname -a
 towa shell $m                   # 端末。Ctrl-] で抜けても動き続ける
+towa execs $m                   # exec の一覧。ID と stdout_end を towa attach $m ID --offset N に渡して戻る
 towa file put $m /tmp/hello < hello.txt
 towa file get $m /tmp/hello
 

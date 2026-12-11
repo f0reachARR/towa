@@ -91,8 +91,10 @@ Lease は「このマシンを使っている」という期限つきの宣言�
 CLI（`towa`）は、exec、シェル、ファイルの操作で、towa-api からトークンをもらってから、ノードのデータプレーンに直接つなぐ。
 段階 1c の「API だけを呼ぶ」から変わる。
 
-- `towa exec MACHINE [--tty] -- ARGV...`、`towa shell MACHINE`（端末を raw にして PTY セッションを開く）、`towa attach MACHINE EXEC_ID --offset N [--tty]`、`towa file get|put|stat`、`towa lease create|list|renew|rm`。
-- PTY セッションでは、Ctrl-] でセッションを動かしたまま抜ける。抜けたときと、接続が切れたときは、続きから読むための `towa attach` のコマンド（exec の ID と位置）を表示する。
+- `towa exec MACHINE [--tty] -- ARGV...`、`towa shell MACHINE`（端末を raw にして PTY セッションを開く）、`towa attach MACHINE EXEC_ID --offset N [--tty]`、`towa execs MACHINE [--running]`、`towa file get|put|stat`、`towa lease create|list|renew|rm`。
+- PTY セッションでは、Ctrl-] でセッションを動かしたまま抜ける。抜けたときと、接続が切れたときは、続きから読むための `towa attach` のコマンド（exec の ID と位置）と、`towa execs` のコマンドを表示する。
+- `towa execs` は、マシンの exec の一覧（データプレーンの `ListExecs`。[プロトコル](protocols.md#マシンの中の操作はデータプレーンに分ける)）を、ほかの一覧と同じく `{"execs": [...]}` の JSON で出す。`--running` で動いているものだけにする。表示した ID と `stdout_end` を `towa attach MACHINE EXEC_ID --offset N` に渡せば、これから書かれる出力から読み直せる（`--offset 0` なら残っている出力をすべて）。
+- 一覧を `towa exec list MACHINE` にしなかったのは、`towa exec` が最初の引数をマシンとして、残りをそのままコマンドとして受け取るためである。`towa exec list M` は、今も「マシン `list` で `M` を動かす」という意味になる。`towa exec --list` も、コマンドが要る `towa exec` に要らない場合を混ぜることになるので、`towa attach` と並ぶ別のコマンドにした。
 - 終了コードは exec のものを返す（シグナルで終わったら 128 + 番号）。
 
 ## 段階 1d でやらないこと

@@ -32,6 +32,7 @@ MCP のクライアントが要求ごとに送る `Authorization: Bearer` のト
 | `commit_machine` | stopped のマシンを Image にする（名前とタグを付けられる） |
 | `exec` | コマンドを実行し、終了の状態と出力を返す |
 | `exec_output` | 動き続けている exec の続きを読む |
+| `list_execs` | マシンの exec（動いているものと、残している終わったもの）を新しいものから並べる |
 | `egress_status` | マシンの許可と、最近の拒否と許可のイベントを読む（段階 2d、[承認の流れ](egress.md#承認の流れ段階-2d)） |
 | `read_file`、`write_file` | ファイルを読む、まるごと置き換えて書く |
 
@@ -52,6 +53,7 @@ MCP のツールは一回の呼び出しで答えを返すので、端末のよ�
 - 読む途中でノードとの流れが切れたら、そこまでの出力と ID に `error` を添えて返す。
 - 求めた位置の出力がマシンのバッファから消えていたら、その分も `omitted` に数える。
 - 待ち時間のうちに終わらなければ、`running: true` と exec の ID、位置を返す。exec はマシンの中で動き続ける（データプレーンの exec は、接続が切れても続く）。`exec_output` に ID と位置を渡すと、そこから続きを読める。親のエージェントが子のマシンに長い作業を頼み、後から結果を読む使い方を想定している。
+- ID を失ったときは、`list_execs` で探す。exec ごとに ID、`argv`、状態、終了コードかシグナル、始めた時刻、出力の末尾の位置（`stdout_end`、`stderr_end`）を返す。末尾の位置を `exec_output` に渡すと、これから書かれる出力だけを読む。`running: true` で動いているものだけにする。共有したマシンでは、ほかの人が始めた exec も並ぶ（データプレーンの `ListExecs` と同じ）。
 
 ### ファイル
 
@@ -63,7 +65,7 @@ MCP のツールは一回の呼び出しで答えを返すので、端末のよ�
 
 ## 試験
 
-- `crates/towa-api/tests/mcp.rs`：試験用の towa-api と偽のノードの前に towa-mcp を置き、rmcp のクライアントから、マシンの作成、exec（終了の状態、標準入力、出力の末尾、待ち時間を超えた exec の続き）、ファイル、commit を通す。トークンのない要求の `401` と、別の Principal のトークンでは届かないことも確かめる。
+- `crates/towa-api/tests/mcp.rs`：試験用の towa-api と偽のノードの前に towa-mcp を置き、rmcp のクライアントから、マシンの作成、exec（終了の状態、標準入力、出力の末尾、待ち時間を超えた exec の続き、exec の一覧）、ファイル、commit を通す。トークンのない要求の `401` と、別の Principal のトークンでは届かないことも確かめる。
 - `scripts/e2e/2b.sh`（`TOWA_E2E=2b`）：sagit で、本物の towa-api、towa-node、towa-mcp を動かし、curl で MCP を話す。alice がサービスに委任したトークンで、Firecracker と gVisor のマシンを作り、exec とファイルと commit を行い、イベントに alice とサービスが残ることを確かめる。
 
 ## 段階 2b で作っていないもの

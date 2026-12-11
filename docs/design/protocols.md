@@ -89,6 +89,18 @@ exec の流れの約束は次のとおりである。
 - `user` が空の `start` は、Image の既定のユーザー（OCI のイメージの設定の `User`。取り込みで `Image.user` に記録する）で動かす。それも空なら root である。ユーザーは名前、`uid`、`名前:gid`、`uid:gid` で書ける。
 - `signal` は、exec のプロセスと、それが始めたもの（同じプロセスグループ）に送る。stdin を読まないプロセスに書き込みが詰まっているあいだは、同じ流れの `signal` も届かないので、別の `attach` から送る。
 
+`ListExecs` は、マシンの exec の一覧を返す。
+端末から抜けた人や接続を失った人が、exec の ID と出力の位置を知って `attach` し直すためにある。
+
+- 一覧には、動いている exec と、残している終わった exec（新しいものから 256 個まで、出力の合計が 16 MiB を超えたら古いものから忘れる）を、始めた順の新しいものから並べる。
+- それぞれに、ID、`argv`（合わせて 4 KiB まで。超えた分は切り詰め、`argv_truncated` を立てる）、`tty`、`user`、`cwd`、状態（`RUNNING` か `EXITED`）、終わったものは終了コードかシグナル、始めた時刻を持つ。
+- 始めた時刻は、マシンの中の時計による UNIX の ms である。restore で時計が合わせ直されることがあるので、並びは時刻ではなく始めた順で決める。
+- stdout と stderr の末尾の位置（`stdout_end`、`stderr_end`）も返す。これを `attach` の位置に渡すと、これから書かれる出力だけを読み、0 を渡すと残っている出力をすべて読む。
+- `EXITED` になるのは、プロセスが終わり、出力をバッファに入れ終えてからである（`exit` を送るときと同じ）。
+- 呼ぶには、exec と同じ操作（`exec`）を許すトークンが要る。新しい操作や scope は作らない。
+- 共有したマシンでは、exec を許された人には、ほかの人が始めた exec も見える。exec の ID を知っていれば誰でも `attach` できるのと同じ境界で、マシンの root としての操作の一つとして扱う。
+- 一覧は towa-guest-agent が持つ表から作るので、マシンが止まると空になる。
+
 ### ノードの実装の詳細を出さない
 
 メッセージには、Firecracker、gVisor、dm-thin、jailer、netns の言葉を出さない。
@@ -137,6 +149,7 @@ service Guest {
   rpc Configure(ConfigureRequest) returns (ConfigureResponse);             // ネットワーク、時刻、名前解決、CA、環境変数、ファイル
   rpc NotifyRestored(NotifyRestoredRequest) returns (NotifyRestoredResponse); // restore とフォークのフック
   rpc Exec(stream ExecRequest) returns (stream ExecResponse);              // 最初が start か attach
+  rpc ListExecs(ListExecsRequest) returns (ListExecsResponse);             // exec の一覧（capability "exec.list"）
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
 }
 ```
@@ -149,6 +162,7 @@ exec のメッセージはノードの `Data.Exec` と同じ形にするが、�
 - `NotifyRestored`（段階 1f）は、復元の直後に、`Configure` より前に呼ぶ。towa-guest-agent は時計をホストの時刻に合わせる（50 ms 以内ならそのまま）。gVisor のように時計を変えられないゲストでは、2 秒以内のずれなら成功にする。
 - gVisor は、ホストに bind したソケット（towa-guest-agent の待ち受け）を持つサンドボックスを checkpoint できない。そこで towa-node は runsc の `--save-restore-exec-argv` で、checkpoint の直前と restore の直後に、サンドボックスの中で `towa-guest-agent --save-restore` を動かす。これはサンドボックスの中のソケットで PID 1 のエージェントに伝え、エージェントは checkpoint の前にホストへのソケットとその接続をすべて閉じ（exec のプロセスと出力は残る）、restore のあとで開き直す。checkpoint に失敗したときは、towa-node が同じ合図を送り、届かなくてもエージェントは 60 秒で開き直す。
 - exec のプロセスは、接続が切れても動き続ける。towa-guest-agent は exec ごとに ID と出力のバッファを持ち、`attach` で出力の位置を指定して続きを読めるようにする。求めた位置がもうバッファにないときは、残っている最も古い位置から送り、受け手は位置のずれで欠けを知る。PTY セッション（段階 1d）も同じ形にする。
+- `ListExecs` は capability `exec.list` を申告したゲストだけに呼ぶ。申告していない古い towa-guest-agent（suspend から戻したマシンに残るもの）への `Data.ListExecs` は、towa-node が `UNSUPPORTED` で断る。古い towa-node に `Data.ListExecs` を呼ぶと gRPC の `UNIMPLEMENTED` が返り、CLI と towa-mcp はそれを「ノードが一覧を知らない」と伝える。新しい towa-node は `Hello` の capabilities に `data.exec.list` を申告する。
 - towa-guest-agent が報告する版や状態は、セキュリティの判断に使わない（計画のとおり）。capability は、使える機能を決めるためだけに使う。
 - `Hello` の応答には、towa-node が渡したマシンの ID と、ゲストのディスクに記録された前回のマシンの ID の両方を含める。違えば、towa-guest-agent は「このマシンの最初の起動」として machine-id などを作り直す（[ADR 4](../adr/0004-images.md)）。
 
