@@ -154,69 +154,94 @@ fn apply_layer<R: Read>(archive: R, root: &Path, budget: &mut Budget) -> IoResul
         if let Some(p) = dest.parent() {
             std::fs::create_dir_all(p)?;
         }
-        let (uid, gid) = (entry.header().uid()? as u32, entry.header().gid()? as u32);
-        let mode = entry.header().mode()? & 0o7777;
-        let attrs = xattrs(&mut entry)?;
-        let set_attrs = |dest: &Path| -> IoResult<()> {
-            for (name, value) in &attrs {
-                xattr::set(dest, name, value)
-                    .map_err(|e| io_err(format!("xattr {name} on {}: {e}", path.display())))?;
-            }
-            Ok(())
-        };
-        match kind {
-            k if k.is_dir() => {
-                if !dest.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                    remove(&dest)?;
-                    std::fs::create_dir(&dest)?;
-                }
-                std::os::unix::fs::chown(&dest, Some(uid), Some(gid)).ok();
-                std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode))?;
-                set_attrs(&dest)?;
-            }
-            k if k.is_symlink() => {
-                let Some(target) = entry.link_name()? else {
-                    return Err(io_err(format!("a link with no target: {}", path.display())));
-                };
-                remove(&dest)?;
-                std::os::unix::fs::symlink(target.as_ref(), &dest)?;
-                std::os::unix::fs::lchown(&dest, Some(uid), Some(gid)).ok();
-            }
-            k if k.is_hard_link() => {
-                let Some(target) = entry.link_name()? else {
-                    return Err(io_err(format!("a link with no target: {}", path.display())));
-                };
-                let from = inside(root, target.as_ref(), false)?;
-                remove(&dest)?;
-                std::fs::hard_link(&from, &dest)
-                    .map_err(|e| io_err(format!("linking {}: {e}", path.display())))?;
-            }
-            k if k.is_file() || k.is_gnu_sparse() => {
-                remove(&dest)?;
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&dest)?;
-                // At most what is left, plus one byte to tell it went over.
-                let n = std::io::copy(&mut (&mut entry).take(budget.bytes + 1), &mut f)?;
-                if n > budget.bytes {
-                    return Err(bad(format!(
-                        "the image unpacks to more than {} GiB",
-                        MAX_UNPACKED_BYTES >> 30
-                    )));
-                }
-                budget.bytes -= n;
-                std::os::unix::fs::chown(&dest, Some(uid), Some(gid)).ok();
-                // After the chown, which clears setuid and capabilities.
-                std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode))?;
-                set_attrs(&dest)?;
-            }
-            // Devices and pipes: the machine's /dev is mounted over whatever
-            // an image brings, and it has no business making any others.
-            _ => continue,
+        if write_entry(&mut entry, root, &path, &dest, budget)? {
+            written.insert(dest);
         }
-        written.insert(dest);
     }
+    delete_after(emptied, gone, &written)
+}
+
+/// Writes one entry of a layer at `dest`, with its owner, mode and extended attributes.
+/// Whether it was written: devices and pipes are not.
+fn write_entry<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    root: &Path,
+    path: &Path,
+    dest: &Path,
+    budget: &mut Budget,
+) -> IoResult<bool> {
+    let kind = entry.header().entry_type();
+    let (uid, gid) = (entry.header().uid()? as u32, entry.header().gid()? as u32);
+    let mode = entry.header().mode()? & 0o7777;
+    let attrs = xattrs(entry)?;
+    let set_attrs = |dest: &Path| -> IoResult<()> {
+        for (name, value) in &attrs {
+            xattr::set(dest, name, value)
+                .map_err(|e| io_err(format!("xattr {name} on {}: {e}", path.display())))?;
+        }
+        Ok(())
+    };
+    match kind {
+        k if k.is_dir() => {
+            if !dest.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                remove(dest)?;
+                std::fs::create_dir(dest)?;
+            }
+            std::os::unix::fs::chown(dest, Some(uid), Some(gid)).ok();
+            std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode))?;
+            set_attrs(dest)?;
+        }
+        k if k.is_symlink() => {
+            let Some(target) = entry.link_name()? else {
+                return Err(io_err(format!("a link with no target: {}", path.display())));
+            };
+            remove(dest)?;
+            std::os::unix::fs::symlink(target.as_ref(), dest)?;
+            std::os::unix::fs::lchown(dest, Some(uid), Some(gid)).ok();
+        }
+        k if k.is_hard_link() => {
+            let Some(target) = entry.link_name()? else {
+                return Err(io_err(format!("a link with no target: {}", path.display())));
+            };
+            let from = inside(root, target.as_ref(), false)?;
+            remove(dest)?;
+            std::fs::hard_link(&from, dest)
+                .map_err(|e| io_err(format!("linking {}: {e}", path.display())))?;
+        }
+        k if k.is_file() || k.is_gnu_sparse() => {
+            remove(dest)?;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest)?;
+            // At most what is left, plus one byte to tell it went over.
+            let n = std::io::copy(&mut (&mut *entry).take(budget.bytes + 1), &mut f)?;
+            if n > budget.bytes {
+                return Err(bad(format!(
+                    "the image unpacks to more than {} GiB",
+                    MAX_UNPACKED_BYTES >> 30
+                )));
+            }
+            budget.bytes -= n;
+            std::os::unix::fs::chown(dest, Some(uid), Some(gid)).ok();
+            // After the chown, which clears setuid and capabilities.
+            std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode))?;
+            set_attrs(dest)?;
+        }
+        // Devices and pipes: the machine's /dev is mounted over whatever
+        // an image brings, and it has no business making any others.
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// What a layer deleted, at its end: the contents of the directories it made opaque and the
+/// paths it whited out, except what it wrote itself.
+fn delete_after(
+    emptied: Vec<PathBuf>,
+    gone: Vec<PathBuf>,
+    written: &HashSet<PathBuf>,
+) -> IoResult<()> {
     for dir in emptied {
         for child in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let p = child.path();
