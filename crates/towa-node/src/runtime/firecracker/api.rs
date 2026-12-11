@@ -11,9 +11,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use towa_node_proto::v1::MachineSpec;
 
-use super::{Firecracker, MIB};
-use crate::runtime::Result;
+use super::Firecracker;
 use crate::runtime::disk::internal;
+use crate::runtime::{MIB, Result};
 
 /// Firecracker's names for its VM's states (`GET /`, `PATCH /vm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

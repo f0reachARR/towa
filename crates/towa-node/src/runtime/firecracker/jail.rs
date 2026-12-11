@@ -8,11 +8,11 @@ use serde_json::{Value, json};
 use towa_node_proto::v1::{ErrorKind, MachineSpec};
 
 use super::api::{VmState, api};
-use super::{Firecracker, MIB, VMM_OVERHEAD_MIB};
+use super::{Firecracker, VMM_OVERHEAD_MIB};
 use crate::runtime::console;
 use crate::runtime::disk::{internal, run, store_failure};
 use crate::runtime::thin;
-use crate::runtime::{Failure, Result};
+use crate::runtime::{Failure, MIB, Result};
 
 /// The pid of the jailer or Firecracker with this jail id, if one runs.
 pub(super) fn find_process(jail_id: &str) -> Option<i32> {

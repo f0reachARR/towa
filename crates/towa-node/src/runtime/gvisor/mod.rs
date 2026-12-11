@@ -45,7 +45,6 @@ pub const CLASS: &str = "gvisor";
 /// Memory for the Sentry and the gofer on top of the guest's, in the
 /// cgroup's ceiling.
 const SENTRY_OVERHEAD_MIB: u64 = 64;
-const MIB: u64 = 1024 * 1024;
 /// runsc calls that can meet a hung sandbox.
 const RUNSC_DEADLINE: Duration = Duration::from_secs(10);
 const SLOT_KIND: &str = "gvisor-slot";

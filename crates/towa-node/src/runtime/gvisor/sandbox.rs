@@ -7,11 +7,11 @@ use std::time::Duration;
 use serde_json::Value;
 use towa_node_proto::v1::{ErrorKind, MachineSpec};
 
-use super::{Gvisor, MIB, RUNSC_DEADLINE, SENTRY_OVERHEAD_MIB, SLOT_KIND};
+use super::{Gvisor, RUNSC_DEADLINE, SENTRY_OVERHEAD_MIB, SLOT_KIND};
 use crate::runtime::console;
 use crate::runtime::disk::{internal, run_within, store_failure, unmount};
 use crate::runtime::thin;
-use crate::runtime::{Failure, Result};
+use crate::runtime::{Failure, MIB, Result};
 
 impl Gvisor {
     /// The processes in the sandbox's cgroup: the Sentry and the gofer. A

@@ -22,7 +22,7 @@ mod operations;
 mod reconcile;
 mod status;
 
-pub const MIB: u64 = 1024 * 1024;
+pub use crate::runtime::MIB;
 
 pub const COND_RECONCILING: condition::Type = condition::Type::Reconciling;
 

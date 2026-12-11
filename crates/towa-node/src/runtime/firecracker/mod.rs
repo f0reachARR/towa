@@ -29,7 +29,7 @@ use towa_node_proto::v1::{ErrorKind, MachineSpec, RuntimeClass};
 use super::disk::{self, internal, store_failure};
 use super::suspend::{self, Images, Marker};
 use super::thin::{self, ThinPool};
-use super::{Failure, Observed, Result, Runtime};
+use super::{Failure, MIB, Observed, Result, Runtime};
 use crate::store::Store;
 
 /// The runtime class name, and the first part of the fingerprint.
@@ -38,7 +38,6 @@ pub const CLASS: &str = "firecracker";
 pub const AGENT_PORT: u32 = 52;
 /// Memory for the VMM on top of the guest's, in the cgroup's ceiling.
 const VMM_OVERHEAD_MIB: u64 = 64;
-const MIB: u64 = 1024 * 1024;
 
 mod api;
 mod guest;

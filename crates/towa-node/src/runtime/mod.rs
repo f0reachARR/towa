@@ -19,6 +19,9 @@ pub mod thin_images;
 use async_trait::async_trait;
 use towa_node_proto::v1::{ErrorDetail, ErrorKind, Image, MachineSpec, OciSource, RuntimeClass};
 
+/// A mebibyte, in bytes.
+pub const MIB: u64 = 1024 * 1024;
+
 /// What actually exists for a machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Observed {
