@@ -151,7 +151,7 @@ message Tick { uint64 version = 1; }
 - **待ち受け**：towa-api の設定の `[source_api]` に、towa-broker と同じ形で `listen`（`unix:PATH` か `tcp:HOST:PORT`）と `[source_api.tls]`（`cert`、`key`、`client_ca`）を書く。TCP ではクライアント証明書を必須にする。Unix ソケットは 0600 で作り、同じホストの、同じ uid の broker だけが使う。
 - **どの broker か**：運用者が、secret source ごとに、その broker のクライアント証明書の名前（SAN の DNS 名）を登録する（`PUT /v1/source-clients/{source}`、本文 `{"names": [...], "unix": false}`）。secret source の資源は kanata の設定そのものなので、そこには入れない。`unix` を真にすると、Unix ソケットでつないだ broker が、その source を名乗れる。
 - **見える範囲**：要求の `source` を、証明書の名前（か Unix ソケット）で名乗れるかを、要求ごとに確かめる。名乗れなければ `PERMISSION_DENIED`。一つの名前を複数の source に登録してよい。
-- **登録の変更**：登録を変えると（同じ内容で書き直しても、消しても）、その source の開いている `Watch` を `ABORTED` で閉じる（数秒以内）。broker はつなぎ直し、そのときに名乗れるかを確かめ直される。
+- **登録の変更**：登録を変えると（同じ内容で書き直しても、消しても）、その source の開いている `Watch` を `ABORTED` で閉じる（数秒以内）。broker はつなぎ直し、そのときに名乗れるかを確かめ直される。閉じるのは、登録が変わった、なくなったと読めたときだけで、towa-api が登録を一時的に読めないときは閉じずに、読めるまで読み直す。
 - **登録できる source**：型が `grpc` の secret source で、towa-broker の source ではないもの。登録のある secret source は、消せず、型を `grpc` からほかに変えることもできない。
 - **towa-broker との関係**：towa-broker は towa の DB を直接読むので、この API を使わない。判定は、towa-broker と同じ関数を使う（`ref` の引き方だけが違う）。
 

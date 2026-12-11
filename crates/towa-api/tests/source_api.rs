@@ -969,3 +969,77 @@ async fn a_broker_is_known_by_its_certificates_names() {
         running.stop().await;
     }
 }
+
+/// The registrations cannot be read for a while: the Watch stays open and goes on ticking;
+/// once they read again, a changed registration closes it, with no further write.
+#[tokio::test]
+async fn a_watch_outlives_registrations_it_cannot_read() {
+    for (name, db, _d) in common::dbs().await {
+        let api = TestApi::start(db).await;
+        egress_resources(&api, None).await;
+        let (st, v) = call(
+            &api,
+            Method::PUT,
+            &format!("/v1/source-clients/{OAUTH}"),
+            Some(json!({"unix": true})),
+        )
+        .await;
+        assert_eq!(st, 200, "{name}: {v}");
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("source.sock");
+        let settings = Settings {
+            listen: format!("unix:{}", socket.display()),
+            tls: None,
+        };
+        let running = start(&settings, api.db.clone(), Arc::new(test_broker()))
+            .await
+            .unwrap();
+        let mut c = unix_client(&socket).await;
+        let mut w = c
+            .watch(WatchRequest {
+                source: OAUTH.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut seen = next_tick(&mut w).await.unwrap().unwrap();
+        let exec = |q: &'static str| {
+            let pool = api.db.pool.clone();
+            async move {
+                sqlx::query(q).execute(&pool).await.unwrap();
+            }
+        };
+
+        exec("ALTER TABLE source_clients RENAME TO source_clients_away").await;
+        exec("UPDATE counters SET n = n + 1 WHERE id = 'source_clients'").await;
+        // Two polls at least, each failing to read the registrations: ticks, no ABORTED.
+        for _ in 0..2 {
+            exec("UPDATE counters SET n = n + 1 WHERE id = 'egress'").await;
+            let v = loop {
+                let v = next_tick(&mut w)
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+                    .unwrap();
+                if v > seen {
+                    break v;
+                }
+            };
+            seen = v;
+        }
+
+        // Changed while unreadable, the counter not bumped again: closed once read.
+        exec("UPDATE source_clients_away SET generation = generation + 1000").await;
+        exec("ALTER TABLE source_clients_away RENAME TO source_clients").await;
+        let closed = loop {
+            match next_tick(&mut w).await {
+                Ok(Some(_)) => continue,
+                end => break end,
+            }
+        };
+        assert!(
+            matches!(&closed, Err(e) if e.code() == tonic::Code::Aborted),
+            "{name}: {closed:?}"
+        );
+        running.stop().await;
+    }
+}

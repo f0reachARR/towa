@@ -1,6 +1,7 @@
 //! The `Source` service (docs/design/broker-api.md, "API"): `Check`, `List` and `Watch`, each
 //! request authorized for its `source` first.
 
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +12,7 @@ use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::assign::{Verdict, check_one, list};
-use super::identity::{Identity, Transport, authorize, registration};
+use super::identity::{Identity, Transport, authorize};
 use super::proto::source_server::{Source, SourceServer};
 use super::proto::{CheckRequest, CheckResponse, ListRequest, ListResponse, Tick, WatchRequest};
 use super::unavailable;
@@ -26,13 +27,27 @@ pub const POLL: Duration = Duration::from_secs(1);
 /// nothing for longer may take the stream as lost.
 pub const HEARTBEAT: Duration = Duration::from_secs(30);
 
-/// The counters a `Watch` follows, as last read.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What the `Watch` streams follow, as last read: the counters, and each registration's
+/// generation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
     /// The egress version.
     pub egress: i64,
-    /// Bumped at every write of a registration (`source_clients.generation`).
+    /// Bumped at every write of a registration (`source_clients.generation` is its value), as
+    /// read before `generations`: every registration written with a generation up to it is in
+    /// them (it was committed before the counter could be read so).
     pub clients: i64,
+    /// Each registered source's generation, read again only when `clients` changes.
+    pub generations: Arc<BTreeMap<String, i64>>,
+}
+
+impl Counters {
+    /// Whether the registration a `Watch` was opened under (`source` at `generation`) is
+    /// changed or gone, as these counters say: only once they were read after it was
+    /// written. Read before, they say nothing about it yet.
+    fn registration_changed(&self, source: &str, generation: i64) -> bool {
+        self.clients >= generation && self.generations.get(source) != Some(&generation)
+    }
 }
 
 /// What the services on every listener share: the database, the binding key, and one reader of
@@ -66,8 +81,9 @@ impl Shared {
     }
 }
 
-async fn read_counters(db: &Db) -> Result<Counters, sqlx::Error> {
-    let mut c = Counters::default();
+/// The egress version and the registrations' counter, in one statement.
+async fn read_counters(db: &Db) -> Result<(i64, i64), sqlx::Error> {
+    let (mut egress, mut clients) = (0, 0);
     for r in sqlx::query("SELECT id, n FROM counters WHERE id = $1 OR id = $2")
         .bind(EGRESS)
         .bind(CLIENTS)
@@ -75,25 +91,55 @@ async fn read_counters(db: &Db) -> Result<Counters, sqlx::Error> {
         .await?
     {
         match r.get::<String, _>(0).as_str() {
-            EGRESS => c.egress = r.get(1),
-            _ => c.clients = r.get(1),
+            EGRESS => egress = r.get(1),
+            _ => clients = r.get(1),
         }
     }
-    Ok(c)
+    Ok((egress, clients))
+}
+
+async fn read_generations(db: &Db) -> Result<BTreeMap<String, i64>, sqlx::Error> {
+    Ok(sqlx::query("SELECT source, generation FROM source_clients")
+        .fetch_all(&db.pool)
+        .await?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect())
 }
 
 /// The counters' rows.
 const EGRESS: &str = "egress";
 pub(crate) const CLIENTS: &str = "source_clients";
 
+/// One reader for every `Watch`. What it cannot read stays as last read, and is read again at
+/// the next poll: no stream closes on a failure to read (only on a registration read to be
+/// changed or gone).
 async fn poll(db: Db, tx: watch::Sender<Counters>) {
     let mut every = tokio::time::interval(POLL);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         every.tick().await;
+        let mut now = tx.borrow().clone();
         match read_counters(&db).await {
-            Ok(c) => {
-                tx.send_if_modified(|old| std::mem::replace(old, c) != c);
+            Ok((egress, clients)) => {
+                now.egress = egress;
+                if clients != now.clients {
+                    match read_generations(&db).await {
+                        Ok(g) => {
+                            now.clients = clients;
+                            now.generations = Arc::new(g);
+                        }
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            "the source API reading the registrations (again at the next poll)"
+                        ),
+                    }
+                }
+                tx.send_if_modified(|old| {
+                    let changed = *old != now;
+                    *old = now;
+                    changed
+                });
             }
             Err(e) => tracing::warn!(error = %e, "the source API reading the egress version"),
         }
@@ -193,7 +239,8 @@ impl Source for Service {
 }
 
 /// One `Watch`: the version it opened at, then each new one and again every `HEARTBEAT`;
-/// closed when the source's registration changes, or when the service stops.
+/// closed when the source's registration is read to be changed or gone (`ABORTED`), or when
+/// the service stops.
 async fn follow(
     shared: Arc<Shared>,
     source: String,
@@ -206,11 +253,13 @@ async fn follow(
         return;
     }
     let mut counters = shared.counters.clone();
-    let mut clients = counters.borrow_and_update().clients;
-    // A write between the check at opening and the counters read here is not a change of
-    // them any more: the registration is read once again.
-    if registration_changed(&shared.db, &source, generation).await {
-        let _ = tx.send(Err(registration_changed_status())).await;
+    // A write between the check at opening and now is already in them, if they were read
+    // after it.
+    if counters
+        .borrow_and_update()
+        .registration_changed(&source, generation)
+    {
+        let _ = tx.send(Err(registration_changed())).await;
         return;
     }
     let mut heartbeat =
@@ -221,13 +270,10 @@ async fn follow(
                 if changed.is_err() {
                     return;
                 }
-                let now = *counters.borrow_and_update();
-                if now.clients != clients {
-                    clients = now.clients;
-                    if registration_changed(&shared.db, &source, generation).await {
-                        let _ = tx.send(Err(registration_changed_status())).await;
-                        return;
-                    }
+                let now = counters.borrow_and_update().clone();
+                if now.registration_changed(&source, generation) {
+                    let _ = tx.send(Err(registration_changed())).await;
+                    return;
                 }
                 // Only newer: a poll that began before the Watch opened may end after it.
                 if now.egress > sent {
@@ -247,18 +293,6 @@ async fn follow(
     }
 }
 
-fn registration_changed_status() -> tonic::Status {
+fn registration_changed() -> tonic::Status {
     tonic::Status::aborted("the source's registration changed: connect again")
-}
-
-/// Whether `source`'s registration is no longer the one of `generation` (changed or gone). One
-/// that cannot be read now counts as changed: the broker connects again and is checked anew.
-async fn registration_changed(db: &Db, source: &str, generation: i64) -> bool {
-    let Ok(mut conn) = db.pool.acquire().await else {
-        return true;
-    };
-    match registration(&mut conn, source).await {
-        Ok(Some(r)) => r.generation != generation,
-        _ => true,
-    }
 }
