@@ -105,13 +105,7 @@ impl Denied {
 /// Whether machine `client` (`m`) may use Credential `id` (`c`) now: bound in its slot of the
 /// machine's egress field, and usable as the assembly has it (`w` holds at least the owner's
 /// standing: `owner_world`).
-pub fn check(
-    w: &World,
-    id: &str,
-    c: &Credential,
-    client: &str,
-    m: &Machine,
-) -> Result<(), Denied> {
+pub fn check(w: &World, id: &str, c: &Credential, client: &str, m: &Machine) -> Result<(), Denied> {
     if m.fields.credentials.get(&c.slot).map(String::as_str) != Some(id)
         || c.machine.as_ref().is_some_and(|own| own != client)
     {

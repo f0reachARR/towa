@@ -1,0 +1,62 @@
+// 外の broker への API：towa-api と、マシンの中のログインを預かる towa の外の broker のあいだ。
+// 設計は docs/design/broker-api.md。
+//
+// 約束：
+// - 外の broker のリポジトリが使い始めるまでは v1alpha とし、互換を保たずに変えてよい。
+// - 呼ぶ broker は、要求の source を名乗れなければならない（名乗れなければ PERMISSION_DENIED）。
+syntax = "proto3";
+
+package towa.source.v1alpha;
+
+service Source {
+  // Whether a Credential of `source` with `ref` is assigned to the client now, and its binding.
+  rpc Check(CheckRequest) returns (CheckResponse);
+  // Every assignment of `source`, at an egress version.
+  rpc List(ListRequest) returns (ListResponse);
+  // The egress version, now and each time it changes (then List again).
+  rpc Watch(WatchRequest) returns (stream Tick);
+}
+
+message CheckRequest {
+  string source = 1;
+  string ref = 2;
+  // The kanata client's name: the machine's ID.
+  string client = 3;
+}
+
+message CheckResponse {
+  Status status = 1;
+  // Only with STATUS_ASSIGNED.
+  bytes binding = 2;
+}
+
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  // Assigned now: the value may be given, with this binding.
+  STATUS_ASSIGNED = 1;
+  // Not now, but may be again (the owner disabled, or out of the project): refuse, keep the login.
+  STATUS_PAUSED = 2;
+  // Not assigned (no Credential of this source and ref bound, revoked, unbound, the machine
+  // gone): refuse and forget the login.
+  STATUS_NOT_ASSIGNED = 3;
+}
+
+message ListRequest { string source = 1; }
+
+message ListResponse {
+  // towa's egress version this list was read at.
+  uint64 version = 1;
+  repeated Assignment assignments = 2;
+}
+
+message Assignment {
+  string ref = 1;
+  string client = 2;
+  bytes binding = 3;
+  // STATUS_ASSIGNED or STATUS_PAUSED.
+  Status status = 4;
+}
+
+message WatchRequest { string source = 1; }
+
+message Tick { uint64 version = 1; }

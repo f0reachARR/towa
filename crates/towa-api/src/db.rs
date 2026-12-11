@@ -383,6 +383,20 @@ CREATE INDEX credential_logins_due ON credential_logins (state, refresh_ms);
     r#"
 ALTER TABLE credential_logins ADD COLUMN failing_ms BIGINT;
 "#,
+    // Stage 2h: which outside brokers may name a secret source on the source API
+    // (docs/design/broker-api.md). `generation` is taken from its counter at every write of
+    // the row: a Watch opened under one generation closes once the row has another (or none).
+    r#"
+CREATE TABLE source_clients (
+    source TEXT PRIMARY KEY,
+    names TEXT NOT NULL,
+    unix BIGINT NOT NULL,
+    generation BIGINT NOT NULL,
+    created_ms BIGINT NOT NULL,
+    updated_ms BIGINT NOT NULL
+);
+INSERT INTO counters (id, n) VALUES ('source_clients', 0);
+"#,
 ];
 
 pub fn now_ms() -> i64 {

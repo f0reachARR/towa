@@ -38,6 +38,9 @@ struct Config {
     /// (docs/design/logins.md).
     #[serde(default)]
     logins: towa_api::logins::Settings,
+    /// The gRPC API for brokers outside towa (docs/design/broker-api.md); without it, no
+    /// listener. It needs `[broker]`: the bindings come from its first key.
+    source_api: Option<towa_api::source_api::Settings>,
 }
 
 fn default_resync() -> u64 {
@@ -162,8 +165,9 @@ async fn serve(cfg: Config) {
     tracing::info!(listen = %cfg.listen, backend = ?db.backend, "towa-api started");
     let state = app_state(&cfg, db.clone());
     let hooks = towa_api::webhooks::spawn(db.clone(), cfg.webhooks.clone(), state.broker.clone());
-    let logins = towa_api::logins::spawn(db, cfg.logins.clone(), state.broker.clone());
-    serve_until_stopped(listener, router(state)).await;
+    let logins = towa_api::logins::spawn(db.clone(), cfg.logins.clone(), state.broker.clone());
+    let source_api = start_source_api(&cfg, db, &state).await;
+    serve_until_stopped(listener, router(state), source_api).await;
     control.abort();
     expiry.abort();
     hooks.abort();
@@ -203,13 +207,44 @@ fn app_state(cfg: &Config, db: Db) -> AppState {
     state
 }
 
-/// Serves the API until SIGTERM or Ctrl-C.
-async fn serve_until_stopped(listener: tokio::net::TcpListener, app: axum::Router) {
+/// The source API's listener, if `[source_api]` asks for one.
+async fn start_source_api(
+    cfg: &Config,
+    db: Db,
+    state: &AppState,
+) -> Option<towa_api::source_api::Running> {
+    let settings = cfg.source_api.as_ref()?;
+    let Some(broker) = state.broker.clone() else {
+        fail("[source_api] needs [broker]: its bindings come from the first of broker.key_files");
+    };
+    Some(
+        towa_api::source_api::start(settings, db, broker)
+            .await
+            .unwrap_or_else(|e| fail(format!("[source_api]: {e}"))),
+    )
+}
+
+/// Serves the API (and the source API) until SIGTERM or Ctrl-C.
+async fn serve_until_stopped(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    mut source_api: Option<towa_api::source_api::Running>,
+) {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .unwrap_or_else(|e| fail(e));
+    let source_failed = async {
+        match &mut source_api {
+            Some(s) => s.failed().await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         r = axum::serve(listener, app) => if let Err(e) = r { fail(e) },
+        e = source_failed => fail(format!("the source API: {e}")),
         _ = term.recv() => tracing::info!("stopping; the machines keep running"),
         _ = tokio::signal::ctrl_c() => tracing::info!("stopping; the machines keep running"),
+    }
+    if let Some(s) = source_api {
+        s.stop().await;
     }
 }

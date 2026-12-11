@@ -18,3 +18,14 @@ dns_mode = "fake-ip"        # kanata's dns.mode: off, fake-ip or resolve
 interception = true         # kanata's listen.interception is set (redirect or tproxy)
 env_refs = ["KANATA_SECRET_"]  # kanata's secrets.env_refs
 file_refs = []              # kanata's secrets.file_refs
+
+# The source API (stage 2h, docs/design/broker-api.md): gRPC for brokers outside towa that keep
+# logins made inside machines. Without this table, no listener. It needs [broker]: the
+# bindings come from the first of broker.key_files. Which broker may name which secret source
+# is an API resource (towa source-client put SOURCE --name NAME [--unix]).
+# [source_api]
+# listen = "unix:/run/towa-api/source.sock"   # 0600; or "tcp:0.0.0.0:7443" with [source_api.tls]
+# [source_api.tls]
+# cert = "/etc/towa-api/source.pem"
+# key = "/etc/towa-api/source.key"            # chmod 600
+# client_ca = "/etc/towa-api/brokers-ca.pem"  # the CA of the brokers' client certificates

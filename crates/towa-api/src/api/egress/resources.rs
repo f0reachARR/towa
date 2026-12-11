@@ -150,6 +150,17 @@ pub(super) async fn delete_resource(
             );
         }
     }
+    if kind == ResourceKind::SecretSources
+        && sqlx::query("SELECT 1 FROM source_clients WHERE source = $1")
+            .bind(&name)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some()
+    {
+        return Err(ApiError::precondition(
+            "an outside broker is registered for it (delete /v1/source-clients/{source} first)",
+        ));
+    }
     let credential_column = match kind {
         ResourceKind::SecretSources => Some(("source", name.clone())),
         ResourceKind::Rulesets => Some(("slot", format!("{name}.%"))),

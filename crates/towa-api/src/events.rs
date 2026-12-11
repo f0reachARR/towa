@@ -84,6 +84,10 @@ crate::str_enum! {
         ProjectMemberSet = "project.member_set",
         RegistryAllowed = "registry.allowed",
         RegistryDisallowed = "registry.disallowed",
+        /// An operator registered or changed which outside brokers may name a secret source on
+        /// the source API (stage 2h).
+        SourceClientChanged = "source_client.changed",
+        SourceClientDeleted = "source_client.deleted",
         TemplateCreated = "template.created",
         TemplateDeleted = "template.deleted",
         TokenCreated = "token.created",

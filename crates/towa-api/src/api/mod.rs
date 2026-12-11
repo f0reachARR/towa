@@ -13,6 +13,7 @@ mod oauth_apps;
 mod principals;
 mod projects;
 mod sessions;
+mod source_clients;
 mod webhooks;
 
 use axum::Router;
@@ -98,6 +99,7 @@ pub fn router(state: AppState) -> Router {
         .merge(webhooks::routes())
         .merge(oauth_apps::routes())
         .merge(logins::routes())
+        .merge(source_clients::routes())
         .fallback(|| async { ApiError::not_found("route") })
         .with_state(state)
 }

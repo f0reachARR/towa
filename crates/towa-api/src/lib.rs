@@ -12,6 +12,7 @@ pub mod ids;
 pub mod logins;
 pub mod names;
 pub mod sharing;
+pub mod source_api;
 pub mod states;
 pub mod vault;
 pub mod webhooks;
