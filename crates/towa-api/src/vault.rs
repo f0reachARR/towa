@@ -17,7 +17,13 @@ pub struct Vault {
     keys: Vec<(String, LessSafeKey)>,
     /// Fingerprints of values (`fingerprint`), from the first key.
     marks: hmac::Key,
+    /// The source API's bindings (`binding`), from the first key.
+    bindings: hmac::Key,
 }
+
+/// What the key of the source API's bindings is derived with (docs/design/broker-api.md):
+/// another label, another binding for every assignment.
+const BINDING_LABEL: &[u8] = b"towa source binding v1";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum OpenError {
@@ -62,9 +68,12 @@ impl Vault {
         let derived = Sha256::new_with_prefix(b"towa fingerprint\0")
             .chain_update(keys_first(raw))
             .finalize();
+        let first = hmac::Key::new(hmac::HMAC_SHA256, &keys_first(raw));
+        let bindings = hmac::sign(&first, BINDING_LABEL);
         Ok(Vault {
             keys,
             marks: hmac::Key::new(hmac::HMAC_SHA256, &derived),
+            bindings: hmac::Key::new(hmac::HMAC_SHA256, bindings.as_ref()),
         })
     }
 
@@ -93,6 +102,17 @@ impl Vault {
     /// anyone who reads the database but holds no key test guesses of it (idempotency).
     pub fn fingerprint(&self, data: &[u8]) -> String {
         hex::encode(hmac::sign(&self.marks, data).as_ref())
+    }
+
+    /// An opaque value that changes when any of `parts` does (the source API's binding):
+    /// each part length-prefixed, so that no two lists of parts run together.
+    pub fn binding(&self, parts: &[&[u8]]) -> Vec<u8> {
+        let mut ctx = hmac::Context::with_key(&self.bindings);
+        for p in parts {
+            ctx.update(&(p.len() as u64).to_be_bytes());
+            ctx.update(p);
+        }
+        ctx.sign().as_ref().to_vec()
     }
 
     pub fn seal(&self, aad: &str, plaintext: &[u8]) -> String {
@@ -193,6 +213,26 @@ mod tests {
         let w = Vault::from_keys(&[key(2)]).unwrap();
         assert_ne!(v.fingerprint(b"x"), w.fingerprint(b"x"));
         assert_ne!(v.fingerprint(b"x"), hex::encode(Sha256::digest(b"x")));
+    }
+
+    #[test]
+    fn bindings_change_with_any_part_and_the_key() {
+        let v = Vault::from_keys(&[key(1)]).unwrap();
+        let b = v.binding(&[b"crd_a", b"mch_1", b"web.token", b"0"]);
+        assert_eq!(b, v.binding(&[b"crd_a", b"mch_1", b"web.token", b"0"]));
+        assert_eq!(b.len(), 32);
+        for other in [
+            [&b"crd_b"[..], b"mch_1", b"web.token", b"0"],
+            [b"crd_a", b"mch_2", b"web.token", b"0"],
+            [b"crd_a", b"mch_1", b"web.other", b"0"],
+            [b"crd_a", b"mch_1", b"web.token", b"1"],
+            [b"crd_am", b"ch_1", b"web.token", b"0"],
+        ] {
+            assert_ne!(b, v.binding(&other), "{other:?}");
+        }
+        let w = Vault::from_keys(&[key(2), key(1)]).unwrap();
+        assert_ne!(b, w.binding(&[b"crd_a", b"mch_1", b"web.token", b"0"]));
+        assert_ne!(v.binding(&[b"x"]), hex::decode(v.fingerprint(b"x")).unwrap());
     }
 
     #[test]
