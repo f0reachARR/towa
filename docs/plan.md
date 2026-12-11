@@ -337,6 +337,7 @@ towa-broker と towa-mcp を先に作り、その上に、マシンの中のエ�
 
 #### 2h より後
 
+- GitHub 以外の device flow の相手（2026-12-11 に後に回した）。OAuth App に `scope` と追加のパラメーター（`audience` など）を足し、`verification_uri_complete` を利用者に渡す。client secret を要する相手（Google）は、運用者が秘密を預ける仕組みと合わせて考える。
 - assertion を受けたサービスが、マシンの egress の Principal を引ける API（使い手のサービスが決まるまで後に回す。スコープの届く範囲と返す内容は、その使い手に合わせて決める。2026-12-11 に決めた）。
 - 上位層の最初のアプリとして、SSH の入口を別リポジトリで作る（当面は進めない）。
 
