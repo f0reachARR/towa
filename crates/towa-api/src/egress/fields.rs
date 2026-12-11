@@ -1,6 +1,6 @@
 //! A machine's egress field: as asked for, and checked against the binding rules (ADR 5).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -122,6 +122,27 @@ pub(crate) fn check_fields(w: &World, m: &Machine) -> ApiResult<()> {
                 "egress.credentials",
                 format!(
                     "{slot}: the ruleset {ruleset} is neither in the profile nor in the machine's rulesets"
+                ),
+            ));
+        }
+    }
+    // After the checks above, so that it names only Credentials the machine may use.
+    one_per_ref(w, f)
+}
+
+/// One Credential of a source and `ref` per machine (docs/design/broker-api.md): an outside
+/// broker keeps one login per source, `ref` and client.
+fn one_per_ref(w: &World, f: &Fields) -> ApiResult<()> {
+    let mut refs = HashMap::new();
+    for (slot, cid) in &f.credentials {
+        if let Some(c) = w.credentials.get(cid)
+            && let Some(other) = refs.insert((&c.source, &c.reference), slot)
+        {
+            return Err(ApiError::invalid(
+                "egress.credentials",
+                format!(
+                    "{other} and {slot}: Credentials of the same source ({}) and ref ({}): a machine has one",
+                    c.source, c.reference
                 ),
             ));
         }
