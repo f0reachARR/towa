@@ -232,7 +232,10 @@ mod tests {
         }
         let w = Vault::from_keys(&[key(2), key(1)]).unwrap();
         assert_ne!(b, w.binding(&[b"crd_a", b"mch_1", b"web.token", b"0"]));
-        assert_ne!(v.binding(&[b"x"]), hex::decode(v.fingerprint(b"x")).unwrap());
+        assert_ne!(
+            v.binding(&[b"x"]),
+            hex::decode(v.fingerprint(b"x")).unwrap()
+        );
     }
 
     #[test]
