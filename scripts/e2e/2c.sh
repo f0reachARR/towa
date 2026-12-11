@@ -276,11 +276,13 @@ agent_sees() { local what=$1 filter=$2 args=$3 i r
   fail "the agent did not see $what: $r"; }
 r=$(agent_sees "its refusal" '[.events[] | select(.kind == "machine.egress_denied" and .data.host == "blocked.test" and .data.grantable)] | length >= 1' "{\"machine\": \"$parent\"}")
 cursor=$(echo "$r" | jq .cursor)
-towa grant create $parent --host blocked.test --port 80 --expires-in-secs 30 >/dev/null
+towa grant create $parent --host blocked.test --port 80 --expires-in-secs 90 >/dev/null
 agent_sees "the grant in effect" '[.events[] | select(.kind == "machine.egress_grant_applied")] | length == 1' \
   "{\"machine\": \"$parent\", \"after\": $cursor}" >/dev/null
 # kanata lets it through now (blocked.test has no upstream here: not a refusal of kanata's).
-[ "$(web)" != 403 ] || fail "the retry after the grant was refused"
+code=$(web)
+case "$code" in 4??|5??) ;; *) fail "the retry after the grant: '$code'";; esac
+[ "$code" != 403 ] || fail "the retry after the grant was refused"
 agent_sees "the grant expired" '[.events[] | select(.kind == "machine.egress_grant_expired")] | length == 1' \
   "{\"machine\": \"$parent\", \"after\": $cursor}" >/dev/null
 for i in $(seq 1 30); do [ "$(web)" = 403 ] && break; sleep 1; done

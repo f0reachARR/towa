@@ -282,6 +282,7 @@ CREATE TABLE denial_marks (
     last_ms BIGINT NOT NULL,
     PRIMARY KEY (subject, mark)
 );
+CREATE INDEX events_subject ON events (subject, seq);
 "#,
 ];
 

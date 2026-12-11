@@ -506,22 +506,29 @@ async fn egress(
 async fn grants_applied(db: &Db, node: &str, applied: i64) -> anyhow::Result<()> {
     let due = sqlx::query(
         "SELECT g.id, g.machine, g.project, g.version FROM grants g JOIN machines m ON m.id = g.machine \
-         WHERE g.applied = 0 AND g.revoked = 0 AND g.version <= $1 AND m.node = $2",
+         WHERE g.applied = 0 AND g.revoked = 0 AND g.version <= $1 AND m.node = $2 \
+         AND m.forgotten = 0 AND (g.expires_ms IS NULL OR g.expires_ms > $3)",
     )
     .bind(applied)
     .bind(node)
+    .bind(now_ms())
     .fetch_all(&db.pool)
     .await?;
     for g in due {
         let (id, machine, project, version): (String, String, String, i64) =
             (g.get(0), g.get(1), g.get(2), g.get(3));
         let mut tx = db.begin().await?;
-        // Once, whichever towa-api sees it first.
-        let n = sqlx::query("UPDATE grants SET applied = 1 WHERE id = $1 AND applied = 0")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+        // Once, whichever towa-api sees it first; never for one revoked or expired meanwhile
+        // (the configuration the node applied left it out).
+        let n = sqlx::query(
+            "UPDATE grants SET applied = 1 WHERE id = $1 AND applied = 0 AND revoked = 0 \
+             AND (expires_ms IS NULL OR expires_ms > $2)",
+        )
+        .bind(&id)
+        .bind(now_ms())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         if n > 0 {
             emit(
                 &mut tx,
@@ -553,11 +560,12 @@ pub async fn grants_expired(db: &Db) -> anyhow::Result<usize> {
         let (id, machine, project, expires): (String, String, String, i64) =
             (g.get(0), g.get(1), g.get(2), g.get(3));
         let mut tx = db.begin().await?;
-        let done = sqlx::query("UPDATE grants SET ended = 1 WHERE id = $1 AND ended = 0")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+        let done =
+            sqlx::query("UPDATE grants SET ended = 1 WHERE id = $1 AND ended = 0 AND revoked = 0")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
         if done > 0 {
             emit(
                 &mut tx,

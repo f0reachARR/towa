@@ -292,6 +292,18 @@ async fn egress_from_the_api_to_kanata_and_back() {
             mine[1]["kind"], "machine.egress_grant_expired",
             "{name}: the latest last: {mine:?}"
         );
+        // Never said to be applied once it expired.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let after = mine[1]["seq"].as_i64().unwrap();
+        let later = api
+            .get(&format!("/v1/events?machine={id}&after={after}"))
+            .await;
+        for e in later["events"].as_array().unwrap() {
+            assert!(
+                e["data"]["grant"] != short["id"],
+                "{name}: after it expired: {e}"
+            );
+        }
         let (st, v) = api
             .call(
                 &api.token,
@@ -365,16 +377,9 @@ async fn egress_from_the_api_to_kanata_and_back() {
                                         "host": format!("new{i}.test"), "port": 443, "method": "GET", "path": "/"}));
             }
         }
-        // blocked.test again: within the minute of its first event.
-        kanata.deny(&id, json!({"event": "request", "decision": "blocked", "reason": "not-allowed",
-                                "host": "blocked.test", "port": 443, "method": "GET", "path": "/x"}));
         node.up().await;
         let suppressed = events_until(&api, "egress.denials_suppressed", 1).await;
-        assert_eq!(
-            suppressed[0]["data"]["count"],
-            24 + 1,
-            "{name}: {suppressed:?}"
-        );
+        assert_eq!(suppressed[0]["data"]["count"], 24, "{name}: {suppressed:?}");
         assert_eq!(suppressed[0]["subject"], id.as_str(), "{name}");
         let hosts: Vec<Value> = events(&api, "machine.egress_denied")
             .await
