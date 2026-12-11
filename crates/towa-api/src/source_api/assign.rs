@@ -30,10 +30,16 @@ impl Verdict {
 }
 
 /// The binding of Credential `id` to machine `client`: it changes when the slot holds another
-/// Credential (a rebind), or when the machine's tree becomes shared.
+/// Credential (a rebind), or when the list of the machine's tree changes in any way (personal
+/// to shared, or who is in it). The slot bound to the same Credential again, on a tree with
+/// the same list again, gives the same binding back.
 fn binding(vault: &Vault, id: &str, client: &str, c: &Credential, m: &Machine) -> Vec<u8> {
-    let shared: &[u8] = if m.shared { b"1" } else { b"0" };
-    vault.binding(&[id.as_bytes(), client.as_bytes(), c.slot.as_bytes(), shared])
+    vault.binding(&[
+        id.as_bytes(),
+        client.as_bytes(),
+        c.slot.as_bytes(),
+        &m.shared_with,
+    ])
 }
 
 /// The assignment to machine `client` (`m`), given the Credentials of one source and `ref`

@@ -147,6 +147,9 @@ pub struct Machine {
     pub principal: String,
     /// Its tree's list is not empty (crate::sharing): it may use no personal Credential.
     pub shared: bool,
+    /// Its tree's list in one form (crate::sharing::canonical): part of the source API's
+    /// bindings, which change with the list.
+    pub shared_with: Vec<u8>,
     pub fields: Fields,
 }
 
@@ -255,6 +258,7 @@ impl World {
                     project: r.get(2),
                     principal: r.get(3),
                     shared: crate::sharing::shared(&r.get::<String, _>(5)),
+                    shared_with: crate::sharing::canonical(&r.get::<String, _>(5)),
                     fields,
                 },
             );
@@ -582,6 +586,7 @@ mod tests {
                 project: "prj_1".into(),
                 principal: "prn_a".into(),
                 shared: false,
+                shared_with: vec![],
                 fields: Fields {
                     profile: "web".into(),
                     rulesets: vec![],

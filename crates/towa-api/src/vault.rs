@@ -218,20 +218,28 @@ mod tests {
     #[test]
     fn bindings_change_with_any_part_and_the_key() {
         let v = Vault::from_keys(&[key(1)]).unwrap();
-        let b = v.binding(&[b"crd_a", b"mch_1", b"web.token", b"0"]);
-        assert_eq!(b, v.binding(&[b"crd_a", b"mch_1", b"web.token", b"0"]));
+        // The last part: the tree's list in its form (crate::sharing::canonical), empty when
+        // personal.
+        let b = v.binding(&[b"crd_a", b"mch_1", b"web.token", b""]);
+        assert_eq!(b, v.binding(&[b"crd_a", b"mch_1", b"web.token", b""]));
         assert_eq!(b.len(), 32);
+        let bob = crate::sharing::canonical_list(&["prn_bob".into()]);
+        let carol = crate::sharing::canonical_list(&["prn_carol".into()]);
         for other in [
-            [&b"crd_b"[..], b"mch_1", b"web.token", b"0"],
-            [b"crd_a", b"mch_2", b"web.token", b"0"],
-            [b"crd_a", b"mch_1", b"web.other", b"0"],
-            [b"crd_a", b"mch_1", b"web.token", b"1"],
-            [b"crd_am", b"ch_1", b"web.token", b"0"],
+            [&b"crd_b"[..], b"mch_1", b"web.token", b""],
+            [b"crd_a", b"mch_2", b"web.token", b""],
+            [b"crd_a", b"mch_1", b"web.other", b""],
+            [b"crd_a", b"mch_1", b"web.token", &bob],
+            [b"crd_am", b"ch_1", b"web.token", b""],
         ] {
             assert_ne!(b, v.binding(&other), "{other:?}");
         }
+        assert_ne!(
+            v.binding(&[b"crd_a", b"mch_1", b"web.token", &bob]),
+            v.binding(&[b"crd_a", b"mch_1", b"web.token", &carol])
+        );
         let w = Vault::from_keys(&[key(2), key(1)]).unwrap();
-        assert_ne!(b, w.binding(&[b"crd_a", b"mch_1", b"web.token", b"0"]));
+        assert_ne!(b, w.binding(&[b"crd_a", b"mch_1", b"web.token", b""]));
         assert_ne!(
             v.binding(&[b"x"]),
             hex::decode(v.fingerprint(b"x")).unwrap()

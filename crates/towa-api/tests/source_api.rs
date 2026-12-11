@@ -23,6 +23,8 @@ use towa_api::source_api::{Settings, Tls, start};
 
 const OAUTH: &str = "oauth";
 const OTHER: &str = "other";
+/// An env source: no broker answers for it.
+const PLAIN: &str = "plain";
 const BROKER_NAME: &str = "oauth-broker.internal";
 
 async fn unix_client(socket: &Path) -> SourceClient<Channel> {
@@ -70,6 +72,10 @@ async fn list(c: &mut SourceClient<Channel>, source: &str) -> Result<ListRespons
     .map(tonic::Response::into_inner)
 }
 
+async fn list_of(c: &mut SourceClient<Channel>) -> ListResponse {
+    list(c, OAUTH).await.unwrap()
+}
+
 fn find<'a>(l: &'a ListResponse, reference: &str, client: &str) -> Option<&'a Assignment> {
     l.assignments
         .iter()
@@ -91,6 +97,10 @@ async fn egress_resources(api: &TestApi, project: Option<&str>) {
         (
             format!("/v1/egress/secret-sources/{OTHER}"),
             json!({"type": "grpc", "endpoint": "unix:/run/other-broker.sock"}),
+        ),
+        (
+            format!("/v1/egress/secret-sources/{PLAIN}"),
+            json!({"type": "env"}),
         ),
         (
             "/v1/egress/rulesets/claude".into(),
@@ -192,6 +202,7 @@ async fn a_broker_learns_which_logins_it_may_use() {
         egress_resources(&api, Some(&p)).await;
         let (alice, alice_token) = member(&api, &p, "alice").await;
         let (_bob, _) = member(&api, &p, "bob").await;
+        let (_carol, _) = member(&api, &p, "carol").await;
         let as_alice = |method: Method, path: String, key: Option<&'static str>, body: Value| {
             let (api, t) = (&api, alice_token.clone());
             async move { api.call(&t, method, &path, key, Some(body)).await }
@@ -237,6 +248,23 @@ async fn a_broker_learns_which_logins_it_may_use() {
         )
         .await;
         assert_eq!(st, 409, "{name}: {v}");
+        // Nor does it become another type; written again as grpc, it may.
+        let source_path = format!("/v1/egress/secret-sources/{OAUTH}");
+        for (body, want) in [
+            (json!({"type": "env"}), 409),
+            (
+                json!({"type": "grpc", "endpoint": "unix:/run/oauth-broker.sock"}),
+                200,
+            ),
+        ] {
+            let (st, v) = call(&api, Method::PUT, &source_path, Some(body.clone())).await;
+            assert_eq!(st, want, "{name}: {body}: {v}");
+        }
+        assert_eq!(
+            api.get(&source_path).await["body"]["type"],
+            "grpc",
+            "{name}"
+        );
 
         // The listener: a socket only this uid reaches, not taken over while it answers.
         let dir = tempfile::tempdir().unwrap();
@@ -364,6 +392,36 @@ async fn a_broker_learns_which_logins_it_may_use() {
         )
         .await;
         assert_eq!(st, 400, "{name}: {v}");
+        // Only for a grpc source: an env source's value may fill two slots.
+        let plain = credential(
+            &api,
+            "c8",
+            "admin",
+            Some(&p),
+            PLAIN,
+            "KANATA_SECRET_SAME",
+            "claude.session",
+        )
+        .await;
+        let plain2 = credential(
+            &api,
+            "c9",
+            "admin",
+            Some(&p),
+            PLAIN,
+            "KANATA_SECRET_SAME",
+            "claude.extra",
+        )
+        .await;
+        let (st, v) = as_alice(
+            Method::POST,
+            format!("/v1/projects/{p}/machines"),
+            Some("m-plain"),
+            json!({"name": "m-plain", "template": "net",
+                   "egress": {"credentials": {"claude.session": plain, "claude.extra": plain2}}}),
+        )
+        .await;
+        assert_eq!(st, 201, "{name}: {v}");
 
         // Bound to another Credential of the same ref: still assigned, another binding.
         let (st, v) = as_alice(
@@ -377,6 +435,22 @@ async fn a_broker_learns_which_logins_it_may_use() {
         let (st, b2) = status(&mut c, "claude", &m1).await;
         assert_eq!(st, Status::Assigned, "{name}");
         assert_ne!(b1, b2, "{name}: a rebind changes the binding");
+        // Bound back: the first binding again (no history: the same assignment's login).
+        for (cred, want) in [(&team, &b1), (&team2, &b2)] {
+            let (st, v) = as_alice(
+                Method::PUT,
+                format!("/v1/machines/{m1}/egress"),
+                None,
+                json!({"credentials": {"claude.session": cred, "claude.personal": mine}}),
+            )
+            .await;
+            assert_eq!(st, 200, "{name}: {v}");
+            assert_eq!(
+                &status(&mut c, "claude", &m1).await,
+                &(Status::Assigned, want.clone()),
+                "{name}"
+            );
+        }
 
         // Watch and List: the version, then each change, even one that writes no
         // Credential's event.
@@ -476,6 +550,30 @@ async fn a_broker_learns_which_logins_it_may_use() {
             "{name}: List as Check"
         );
         assert!(find(&l, "claude-me", &m1).is_none(), "{name}");
+        // Any change of the list, not only personal to shared: another binding, in Check and
+        // in List alike, so that a login made under the old list ends.
+        let mut seen = vec![b2.clone(), b3.clone()];
+        for list in [json!(["carol"]), json!(["project"])] {
+            let (st, v) = as_alice(
+                Method::PUT,
+                format!("/v1/machines/{m1}/shared-with"),
+                None,
+                json!({"shared_with": list}),
+            )
+            .await;
+            assert_eq!(st, 200, "{name}: {list}: {v}");
+            let (st, b) = status(&mut c, "claude", &m1).await;
+            assert_eq!(st, Status::Assigned, "{name}: {list}");
+            assert!(!seen.contains(&b), "{name}: {list}: a new binding");
+            let l = list_of(&mut c).await;
+            assert_eq!(
+                find(&l, "claude", &m1).unwrap().binding,
+                b,
+                "{name}: {list}: List as Check"
+            );
+            seen.push(b);
+        }
+        let b3 = seen.pop().unwrap();
 
         // Rows from before the rule, with two Credentials of one source and ref in a machine:
         // no assignment, in Check and in List alike.

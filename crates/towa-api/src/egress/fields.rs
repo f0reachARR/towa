@@ -131,11 +131,16 @@ pub(crate) fn check_fields(w: &World, m: &Machine) -> ApiResult<()> {
 }
 
 /// One Credential of a source and `ref` per machine (docs/design/broker-api.md): an outside
-/// broker keeps one login per source, `ref` and client.
+/// broker keeps one login per source, `ref` and client. Only for sources of kanata's `grpc`
+/// type, which a broker answers for: an `env` or `file` source's value may fill two slots.
 fn one_per_ref(w: &World, f: &Fields) -> ApiResult<()> {
+    let sources = w.of(ResourceKind::SecretSources);
     let mut refs = HashMap::new();
     for (slot, cid) in &f.credentials {
         if let Some(c) = w.credentials.get(cid)
+            && sources
+                .get(&c.source)
+                .is_some_and(|b| b["type"] == crate::broker::SOURCE_TYPE)
             && let Some(other) = refs.insert((&c.source, &c.reference), slot)
         {
             return Err(ApiError::invalid(

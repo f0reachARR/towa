@@ -36,12 +36,14 @@ kanata は、交換の直列化とキャッシュの破棄を、`ref` とクラ�
 
 そこで、towa は割り当てごとに **binding**（不透明な値）を渡す。
 
-- **作り方**：Credential の ID、マシンの ID、slot、マシンの木が共有されているかから、towa の鍵による HMAC で作る。towa は binding を保存しない。鍵は towa-broker の鍵（`[broker]`）から導くので、鍵を替えると binding が変わり、ログインし直しになる。
-- **変わるとき**：Credential が別のものに付け替わったとき、マシンの木が個人から共有に変わったとき。取り消しや結びつけが外れたときは、割り当てそのものがなくなる。
-- **値の形**：HMAC-SHA256 の 32 バイト。鍵は towa-broker の最初の鍵からラベル `towa source binding v1` で導き、Credential の ID、マシンの ID、slot、木が共有されているかを、長さを前に付けて並べる（[towa-api の設計](api.md#外の-broker-への-api段階-2h)）。`[broker]` のない towa-api は、この API を開かない。
+- **作り方**：Credential の ID、マシンの ID、slot、マシンの木の共有の一覧から、towa の鍵による HMAC で作る。towa は binding を保存しない。鍵は towa-broker の鍵（`[broker]`）から導くので、鍵を替えると binding が変わり、ログインし直しになる。
+- **変わるとき**：Credential が別のものに付け替わったとき、マシンの木の共有の一覧が変わったとき（個人から共有への変化だけでなく、一覧の人の入れ替え、たとえば bob から carol への変更や、`project` への変更も含む）。取り消しや結びつけが外れたときは、割り当てそのものがなくなる。
+- **元に戻したとき**：slot の Credential を A から B に、また A に付け替えると、A のときの binding に戻る。一覧も同じで、前と同じ一覧に戻すと前の binding に戻る。binding は、その時点の割り当て（どの Credential を、どのマシンの、どの slot に、どの一覧の木で）だけから決まり、履歴を持たないためである。同じマシンの同じ Credential のログインがまた使えることは、意図したものである。そのログインは、同じ割り当てで行われたものだからである。
+- **値の形**：HMAC-SHA256 の 32 バイト。鍵は towa-broker の最初の鍵からラベル `towa source binding v1` で導き、Credential の ID、マシンの ID、slot、木の共有の一覧（並べ替えて重なりを除き、項目ごとに長さを前に付けたもの。個人の木では空）を、長さを前に付けて並べる（[towa-api の設計](api.md#外の-broker-への-api段階-2h)）。`[broker]` のない towa-api は、この API を開かない。
 - **broker の使い方**：ログインを保存するときに binding も一緒に保存し、値を返す前に今の binding と照らし合わせる。違えば、ログインしていないものとして扱う。kanata がプレースホルダーに求めるのと同じ形である。
 
 これで、個人のマシンを共有に変えると、その木のログインはすべて終わる。
+共有の一覧の人を入れ替えたときも同じで、前の一覧のときのログインは終わる。
 共有のマシンで誰かが行ったログインは、一覧の人みなで使うことになる（[防がないこと](#防がないこと)）。
 
 ## towa が約束すること
@@ -49,7 +51,7 @@ kanata は、交換の直列化とキャッシュの破棄を、`ref` とクラ�
 外の broker は、次のことを前提にしてよい。
 
 - **クライアント名**：マシンの ID である。towa は、一度使った ID を別のマシンに使わない。
-- **一つのマシンに一つ**：towa は、一つのマシンの二つの slot に、同じ source と `ref` の Credential を結びつけることを断る。そのため、source、`ref`、クライアントの組で、割り当ては多くても一つである。この規則より前の行で二つ結びついているものは、割り当てがないものとして答える（`NOT_ASSIGNED`、`List` に出さない）。
+- **一つのマシンに一つ**：towa は、一つのマシンの二つの slot に、同じ source と `ref` の Credential を結びつけることを断る。対象は型が `grpc` の secret source（broker が答えるもの）の Credential だけで、`env` や `file` の source の値は二つの slot に入れてよい。そのため、source、`ref`、クライアントの組で、割り当ては多くても一つである。この規則より前の行で二つ結びついているものは、割り当てがないものとして答える（`NOT_ASSIGNED`、`List` に出さない）。
 - **マシンを消したとき**：kanata がクライアントを消し、プレースホルダーが替わる。
 - **suspend と restore**：クライアントとそのアドレスは、削除まで保たれる。ログインはそのまま使える。
 - **ノードの移動や kanata の状態の作り直し**：プレースホルダーが替わるので、ログインし直しになる（安全側に倒れる）。
@@ -150,7 +152,7 @@ message Tick { uint64 version = 1; }
 - **どの broker か**：運用者が、secret source ごとに、その broker のクライアント証明書の名前（SAN の DNS 名）を登録する（`PUT /v1/source-clients/{source}`、本文 `{"names": [...], "unix": false}`）。secret source の資源は kanata の設定そのものなので、そこには入れない。`unix` を真にすると、Unix ソケットでつないだ broker が、その source を名乗れる。
 - **見える範囲**：要求の `source` を、証明書の名前（か Unix ソケット）で名乗れるかを、要求ごとに確かめる。名乗れなければ `PERMISSION_DENIED`。一つの名前を複数の source に登録してよい。
 - **登録の変更**：登録を変えると（同じ内容で書き直しても、消しても）、その source の開いている `Watch` を `ABORTED` で閉じる（数秒以内）。broker はつなぎ直し、そのときに名乗れるかを確かめ直される。
-- **登録できる source**：型が `grpc` の secret source で、towa-broker の source ではないもの。登録のある secret source は消せない。
+- **登録できる source**：型が `grpc` の secret source で、towa-broker の source ではないもの。登録のある secret source は、消せず、型を `grpc` からほかに変えることもできない。
 - **towa-broker との関係**：towa-broker は towa の DB を直接読むので、この API を使わない。判定は、towa-broker と同じ関数を使う（`ref` の引き方だけが違う）。
 
 ## 使い方の型

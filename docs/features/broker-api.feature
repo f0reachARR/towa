@@ -27,6 +27,21 @@
     もし alice が "m-1" の shared_with を [bob] にする
     ならば Check の binding は前と違う
 
+  シナリオ: 共有の一覧の人を入れ替えても、binding が変わる
+    前提 "m-1" の shared_with が [bob] で、broker が "m-1" の binding を覚えている
+    もし alice が "m-1" の shared_with を <一覧> にする
+    ならば Check の binding は前と違い、List の binding も同じ値になる
+
+    例:
+      | 一覧        |
+      | [carol]     |
+      | ["project"] |
+
+  シナリオ: 付け替えて元に戻すと、元の binding に戻る
+    前提 broker が "m-1" の binding を覚えている
+    もし alice が "m-1" の "claude.session" を "claude-team-2" に付け替え、また "claude-team" に戻す
+    ならば Check の binding は最初と同じになる（同じ割り当てのログインは、また使える）
+
   シナリオ: 取り消し、結びつけが外れたこと、マシンの削除
     もし <変更> が起きる
     ならば Check の状態は NOT_ASSIGNED になる
@@ -75,3 +90,12 @@
   シナリオ: 一つのマシンに同じ source と ref は一つだけ
     もし alice が "m-1" の別の slot にも ref "claude" の Credential を結びつけようとする
     ならば 400 で断られる
+
+  シナリオ: env の source の値は、二つの slot に入れてよい
+    前提 型が env の secret source "plain" に、同じ ref の Credential が二つある
+    もし alice が一つのマシンの二つの slot にその二つを結びつける
+    ならば マシンは作られる
+
+  シナリオ: 登録のある secret source は、型を変えられない
+    もし 運用者が secret source "oauth" の型を env に変えようとする
+    ならば 409 で断られる

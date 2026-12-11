@@ -139,6 +139,7 @@ pub(super) async fn create(
                 // The egress principal (ADR 5).
                 principal: caller.authority.clone(),
                 shared: !m.shared_with.is_empty(),
+                shared_with: crate::sharing::canonical_list(&m.shared_with),
                 fields: fields.clone(),
             };
             check_egress(tx, &settings, &id, em).await?;

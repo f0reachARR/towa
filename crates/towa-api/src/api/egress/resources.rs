@@ -8,7 +8,7 @@ use sqlx::Row;
 
 use crate::api::{AppState, check_name};
 use crate::auth::Caller;
-use crate::db::now_ms;
+use crate::db::{Tx, now_ms};
 use crate::egress::{ResourceKind, World, bump, validate};
 use crate::error::{ApiError, ApiResult};
 use crate::events::{EventKind, emit};
@@ -93,6 +93,9 @@ pub(super) async fn put_resource(
     }
     let mut tx = s.db.begin().await?;
     let version = bump(&mut tx).await?;
+    if kind == ResourceKind::SecretSources && body["type"] != crate::broker::SOURCE_TYPE {
+        stays_grpc(&mut tx, &name).await?;
+    }
     let old = World::load(&mut tx).await?;
     let mut new = old.clone();
     let created = new
@@ -129,6 +132,28 @@ pub(super) async fn put_resource(
     ))
 }
 
+/// A secret source an outside broker is registered for stays, and stays of kanata's `grpc`
+/// type (`409`): its broker answers for it. Queued with the writers of registrations (their
+/// counter's row first), so that none is made for it meanwhile.
+async fn stays_grpc(tx: &mut Tx<'_>, name: &str) -> ApiResult<()> {
+    sqlx::query("UPDATE counters SET n = n + 1 WHERE id = $1")
+        .bind(crate::source_api::service::CLIENTS)
+        .execute(&mut **tx)
+        .await?;
+    let registered = sqlx::query("SELECT 1 FROM source_clients WHERE source = $1")
+        .bind(name)
+        .fetch_optional(&mut **tx)
+        .await?
+        .is_some();
+    if registered {
+        return Err(ApiError::precondition(format!(
+            "an outside broker is registered for it: it stays a {} source (delete /v1/source-clients/{{source}} first)",
+            crate::broker::SOURCE_TYPE
+        )));
+    }
+    Ok(())
+}
+
 pub(super) async fn delete_resource(
     State(s): State<AppState>,
     caller: Caller,
@@ -151,22 +176,7 @@ pub(super) async fn delete_resource(
         }
     }
     if kind == ResourceKind::SecretSources {
-        // Queued with the writers of registrations, so that none is made for it meanwhile.
-        sqlx::query("UPDATE counters SET n = n + 1 WHERE id = $1")
-            .bind(crate::source_api::service::CLIENTS)
-            .execute(&mut *tx)
-            .await?;
-    }
-    if kind == ResourceKind::SecretSources
-        && sqlx::query("SELECT 1 FROM source_clients WHERE source = $1")
-            .bind(&name)
-            .fetch_optional(&mut *tx)
-            .await?
-            .is_some()
-    {
-        return Err(ApiError::precondition(
-            "an outside broker is registered for it (delete /v1/source-clients/{source} first)",
-        ));
+        stays_grpc(&mut tx, &name).await?;
     }
     let credential_column = match kind {
         ResourceKind::SecretSources => Some(("source", name.clone())),

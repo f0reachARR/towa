@@ -167,6 +167,7 @@ pub(crate) async fn machine(
         project: m.get(1),
         principal: m.get(2),
         shared: crate::sharing::shared(&m.get::<String, _>(4)),
+        shared_with: crate::sharing::canonical(&m.get::<String, _>(4)),
         fields,
     }))
 }

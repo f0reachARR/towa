@@ -38,6 +38,33 @@ pub fn shared(text: &str) -> bool {
     serde_json::from_str::<Vec<String>>(text).map_or(true, |l| !l.is_empty())
 }
 
+/// A stored list in one form, for the source API's bindings (crate::source_api::assign): a
+/// binding changes whenever the list does. Each entry once, sorted, each with its length (8
+/// bytes) before it; nothing for a personal tree. An unreadable list (shared, in `shared`) has
+/// a form no list has.
+pub fn canonical(text: &str) -> Vec<u8> {
+    match serde_json::from_str::<Vec<String>>(text) {
+        Ok(list) => canonical_list(&list),
+        Err(_) => UNREADABLE.to_vec(),
+    }
+}
+
+/// `canonical` of a list already read.
+pub fn canonical_list(list: &[String]) -> Vec<u8> {
+    let mut list: Vec<&str> = list.iter().map(String::as_str).collect();
+    list.sort_unstable();
+    list.dedup();
+    let mut out = vec![];
+    for e in list {
+        out.extend_from_slice(&(e.len() as u64).to_be_bytes());
+        out.extend_from_slice(e.as_bytes());
+    }
+    out
+}
+
+/// Shorter than any entry's length: no list's form.
+const UNREADABLE: &[u8] = b"?";
+
 pub fn to_text(list: &[String]) -> String {
     serde_json::to_string(list).expect("JSON")
 }
@@ -175,4 +202,34 @@ async fn principal(tx: &mut Tx<'_>, project: &str, entry: &str) -> ApiResult<Str
         return Err(unfit("not a member of the machine's project"));
     }
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lists_form_changes_with_its_members_only() {
+        let form = |l: &[&str]| {
+            canonical(&to_text(
+                &l.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            ))
+        };
+        assert!(form(&[]).is_empty());
+        assert_eq!(
+            form(&["prn_b", "prn_c"]),
+            form(&["prn_c", "prn_b", "prn_b"])
+        );
+        for (a, b) in [
+            (&["prn_b"][..], &["prn_c"][..]),
+            (&["prn_b"], &[PROJECT]),
+            (&["prn_b"], &["prn_b", "prn_c"]),
+            (&["prn_bp", "rn_c"], &["prn_b", "prn_c"]),
+            (&[], &["prn_b"]),
+        ] {
+            assert_ne!(form(a), form(b), "{a:?} {b:?}");
+        }
+        assert_ne!(canonical("not json"), form(&[]));
+        assert!(shared("not json"));
+    }
 }
