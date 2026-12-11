@@ -1,0 +1,9 @@
+# What docker/Dockerfile does not need from the towa checkout.
+.git
+target
+build
+poc
+docs
+**/*.md
+!README.md
+.claude
