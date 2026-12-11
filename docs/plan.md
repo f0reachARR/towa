@@ -321,9 +321,22 @@ towa-broker と towa-mcp を先に作り、その上に、マシンの中のエ�
 - Project のイベントを、Project の admin が登録した URL に、Standard Webhooks の形で署名して、順に送る。届くまで送り直し、失敗が続けば止める。内部の宛先には、運用者が許さない限り送らない（[Webhook の設計](design/webhooks.md)）。
 - 完了条件：上位層が、拒否と、許可が効いたことを、Webhook で受け取れること。署名を確かめられ、受け手が止まっていても、戻れば順に届くこと。
 
-#### 2e より後
+#### 2f：マシンを操作できる人
 
-- towa-broker での利用者ごとの OAuth のトークン（kanata の `Rewrite`。次に進める）。
+- マシンごとの共有の一覧（`shared_with`）。一覧が空なら個人のマシンで、egress の Principal 本人だけが操作でき、本人の Credential を結びつけられる。一覧に Principal か `project` があれば共有のマシンで、結びつけられるのは Project の共有の Credential だけになる。子孫は根のマシンの一覧に従う（[マシンを操作できる人](design/sharing.md)。2026-12-11 に決めた）。
+- 完了条件：個人のマシンに、同じ Project の別の人が exec できないこと。個人の Credential を持つマシンの木に人を足そうとすると断られ、Credential を外せば足せること。共有のマシンには、個人の Credential を結びつけられないこと。
+
+#### 2g：GitHub のログイン
+
+- towa がマシンの外で GitHub App の device flow を行い、得たトークンを towa-broker が持ち、期限の前に自分で更新する。マシンの中では、アクセストークンのプレースホルダーを使う。device flow をマシンの中で行うと、本物の `device_code` がゲストに入るため、外で行う（2026-12-11 に決めた）。
+- 完了条件：利用者がブラウザでコードを入れるとログインが終わり、マシンの中の `gh` が本物のトークンを持たずに GitHub を使えること。期限が来る前に更新され、使い続けられること。
+
+#### 2h：マシンの中での OAuth のログイン
+
+- kanata の `Rewrite`（交換）に答える towa-broker。マシンの中で Claude Code が PKCE のログインと更新を行い、towa-broker が本物のトークンとプレースホルダーを入れ替える。ログインは、個人のマシンなら本人の、共有のマシンなら Project の共有の Credential に入る。
+
+#### 2h より後
+
 - assertion を受けたサービスが、マシンの egress の Principal を引ける API（使い手のサービスが決まるまで後に回す。スコープの届く範囲と返す内容は、その使い手に合わせて決める。2026-12-11 に決めた）。
 - 上位層の最初のアプリとして、SSH の入口を別リポジトリで作る（当面は進めない）。
 
