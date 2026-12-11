@@ -18,8 +18,10 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::Server;
+use tonic::transport::server::Router;
 use towa_guest_agent::exec::{Config, Execs};
 use towa_guest_agent::init::{self, Machine};
 use towa_guest_agent::say;
@@ -152,25 +154,29 @@ async fn serve(role: Role) {
     }
     let router = Server::builder().add_service(service.into_server());
     let result = match role.listen {
-        Listen::Vsock(port) => {
-            let addr = tokio_vsock::VsockAddr::new(tokio_vsock::VMADDR_CID_ANY, port);
-            let listener = tokio_vsock::VsockListener::bind(addr).expect("bind vsock");
-            tracing::info!(port, "listening on vsock");
-            router.serve_with_incoming(listener.incoming()).await
-        }
-        Listen::Unix(path) => {
-            let _ = std::fs::remove_file(&path);
-            let listener = tokio::net::UnixListener::bind(&path).expect("bind the unix socket");
-            tracing::info!(path, "listening on a unix socket");
-            router
-                .serve_with_incoming(UnixListenerStream::new(listener))
-                .await
-        }
+        Listen::Vsock(port) => serve_vsock(router, port).await,
+        Listen::Unix(path) => serve_unix(router, path).await,
     };
     if let Err(e) = result {
         tracing::error!(error = %e, "the server stopped");
         std::process::exit(1);
     }
+}
+
+async fn serve_vsock(router: Router, port: u32) -> Result<(), tonic::transport::Error> {
+    let addr = tokio_vsock::VsockAddr::new(tokio_vsock::VMADDR_CID_ANY, port);
+    let listener = tokio_vsock::VsockListener::bind(addr).expect("bind vsock");
+    tracing::info!(port, "listening on vsock");
+    router.serve_with_incoming(listener.incoming()).await
+}
+
+async fn serve_unix(router: Router, path: String) -> Result<(), tonic::transport::Error> {
+    let _ = std::fs::remove_file(&path);
+    let listener = tokio::net::UnixListener::bind(&path).expect("bind the unix socket");
+    tracing::info!(path, "listening on a unix socket");
+    router
+        .serve_with_incoming(UnixListenerStream::new(listener))
+        .await
 }
 
 /// What the control socket asks of the server loop, with where to answer.
@@ -179,24 +185,16 @@ enum Control {
     Restore(oneshot::Sender<()>),
 }
 
+/// A sandbox's server, serving until it stops.
+type Serving = JoinHandle<Result<(), tonic::transport::Error>>;
+
 /// A sandbox's server: serves on `path` until told `save`, then lets go of the socket (and of
 /// every connection through it) until told `restore`, or for `SAVE_TIMEOUT`.
 async fn serve_sandbox(service: Arc<GuestService>, path: String) {
     let (tx, mut rx) = mpsc::channel::<Control>(4);
     tokio::spawn(control(tx));
     loop {
-        let _ = std::fs::remove_file(&path);
-        // Not given up on: as PID 1, the agent ending would end the machine.
-        let listener = loop {
-            match tokio::net::UnixListener::bind(&path) {
-                Ok(l) => break l,
-                Err(e) => {
-                    tracing::error!(error = %e, path, "binding the unix socket; trying again");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        };
+        let listener = bind(&path).await;
         tracing::info!(path, "listening on a unix socket");
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let router = Server::builder().add_service(service.shared_server());
@@ -207,42 +205,75 @@ async fn serve_sandbox(service: Arc<GuestService>, path: String) {
             },
         ));
         // Serving until `save`.
-        let done = loop {
-            tokio::select! {
-                r = &mut server => {
-                    tracing::error!(result = ?r, "the server stopped");
-                    std::process::exit(1);
-                }
-                c = rx.recv() => match c {
-                    Some(Control::Save(done)) => break done,
-                    Some(Control::Restore(done)) => { let _ = done.send(()); }
-                    None => std::process::exit(1),
-                },
-            }
-        };
-        service.cutter().send_modify(|n| *n += 1);
-        let _ = stop_tx.send(());
-        if tokio::time::timeout(DRAIN, &mut server).await.is_err() {
-            server.abort();
-            let _ = server.await;
-        }
-        let _ = std::fs::remove_file(&path);
-        tracing::info!("let go of the socket for a checkpoint");
+        let done = until_save(&mut server, &mut rx).await;
+        let_go(&service, stop_tx, server, &path).await;
         let _ = done.send(());
         // Until `restore` (or a checkpoint that failed).
-        let wait = async {
-            loop {
-                match rx.recv().await {
-                    Some(Control::Restore(done)) => return Some(done),
-                    Some(Control::Save(done)) => {
-                        let _ = done.send(());
-                    }
-                    None => std::process::exit(1),
-                }
-            }
-        };
-        if let Ok(Some(done)) = tokio::time::timeout(SAVE_TIMEOUT, wait).await {
+        if let Ok(Some(done)) = tokio::time::timeout(SAVE_TIMEOUT, until_restore(&mut rx)).await {
             let _ = done.send(());
+        }
+    }
+}
+
+/// The unix socket at `path`, bound afresh.
+async fn bind(path: &str) -> tokio::net::UnixListener {
+    let _ = std::fs::remove_file(path);
+    // Not given up on: as PID 1, the agent ending would end the machine.
+    loop {
+        match tokio::net::UnixListener::bind(path) {
+            Ok(l) => break l,
+            Err(e) => {
+                tracing::error!(error = %e, path, "binding the unix socket; trying again");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// Serves until `save`, answering a `restore` meanwhile at once; where to answer the `save`.
+async fn until_save(server: &mut Serving, rx: &mut mpsc::Receiver<Control>) -> oneshot::Sender<()> {
+    loop {
+        tokio::select! {
+            r = &mut *server => {
+                tracing::error!(result = ?r, "the server stopped");
+                std::process::exit(1);
+            }
+            c = rx.recv() => match c {
+                Some(Control::Save(done)) => break done,
+                Some(Control::Restore(done)) => { let _ = done.send(()); }
+                None => std::process::exit(1),
+            },
+        }
+    }
+}
+
+/// Cuts the open connections, stops the server (after `DRAIN` at most) and removes its socket.
+async fn let_go(
+    service: &GuestService,
+    stop_tx: oneshot::Sender<()>,
+    mut server: Serving,
+    path: &str,
+) {
+    service.cutter().send_modify(|n| *n += 1);
+    let _ = stop_tx.send(());
+    if tokio::time::timeout(DRAIN, &mut server).await.is_err() {
+        server.abort();
+        let _ = server.await;
+    }
+    let _ = std::fs::remove_file(path);
+    tracing::info!("let go of the socket for a checkpoint");
+}
+
+/// Waits for `restore`, answering a `save` meanwhile at once; where to answer it.
+async fn until_restore(rx: &mut mpsc::Receiver<Control>) -> Option<oneshot::Sender<()>> {
+    loop {
+        match rx.recv().await {
+            Some(Control::Restore(done)) => return Some(done),
+            Some(Control::Save(done)) => {
+                let _ = done.send(());
+            }
+            None => std::process::exit(1),
         }
     }
 }
