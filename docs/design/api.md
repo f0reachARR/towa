@@ -238,14 +238,15 @@ listen = "unix:/run/towa-api/source.sock"   # または "tcp:0.0.0.0:7443"
 - **起動の条件**：`[broker]` が要る。binding の鍵を `key_files` の最初の鍵から導くためで、ないと起動しない。`listen` が `unix:` か `tcp:` でない、`unix:` に `[source_api.tls]` がある、`tcp:` に `[source_api.tls]` がない、鍵のファイルをほかの者が読める、ソケットにすでに何かが答えている、のどれでも起動しない。
 - **Unix ソケット**：towa-broker と同じく、umask で最初から 0600 で作り、止めるときに消す。
 - **誰か**：待ち受けの種類で決める。Unix ソケットは「Unix」、TCP は TLS のクライアント証明書（rustls が `client_ca` で確かめたもの）の葉の SAN の DNS 名（小文字）。証明書のない TCP の接続は TLS で断られる。要求ごとに、その `source` の登録を DB から読み、名乗れなければ `PERMISSION_DENIED`。登録のない source と、登録はあるが名乗れない source は、同じ答えである。
-- **TLS の暗号の実装**：rustls が ring と aws-lc-rs の両方を持つので、TCP の待ち受けを開くときに、プロセスの既定を aws-lc-rs にする（すでに決まっていれば、そのまま）。
+- **TLS の暗号の実装**：rustls が ring と aws-lc-rs の両方を持ち、既定がないと TLS の設定を作るところで panic するので、TCP の待ち受けを開くときに、プロセスの既定を aws-lc-rs にする（すでに決まっていれば、そのまま）。towa-broker の `tcp:` の待ち受けも同じ関数（`towa_api::tls::server_config`）を通る。
+- **TLS のハンドシェイクの期限**：10 秒（`tls::HANDSHAKE`、tonic の `ServerTlsConfig::timeout`）。終わらない接続は閉じる。ハンドシェイクは接続ごとに並んで進むので、一つが止まってもほかの接続を待たせない。towa-broker の `tcp:` も同じ。
 - **Check**：マシン（egress の network で、忘れていないもの）の欄が、その source と `ref` の Credential を、その Credential の slot に結びつけているかを、towa-broker の `Resolve` と同じ関数（`broker::check`）で判定する。読むのは、マシンの行、その source と `ref` の Credential の行、持ち主の行と member の行だけである。ほかの source の Credential は読まない。答えは、使える（`ASSIGNED` と binding）、止まっている（`PAUSED`。持ち主が無効、個人の Credential かマシンのトークンの持ち主が Project にいない）、それ以外（`NOT_ASSIGNED`）。止まっている理由より、戻らない理由（取り消し、ほかの Project のもの、ほかの人のもの、共有の木の個人の Credential）を先に見る。
 - **binding**：HMAC-SHA256。鍵は、`[broker] key_files` の最初の鍵を鍵にした HMAC-SHA256 で、ラベル `towa source binding v1` から導く。値は、Credential の ID、マシンの ID、slot、木の共有の一覧を、それぞれ 8 バイトの長さを前に付けて並べたものである。一覧は、マシンの行の `shared_with`（principal の ID と `project`）を並べ替えて重なりを除き、項目ごとに 8 バイトの長さを前に付けたもの（個人の木では空、読めない一覧は `?` の 1 バイト。どの一覧の形とも重ならない）で、`sharing::canonical` が作る。一覧のどんな変更でも binding が変わり、前と同じ一覧に戻すと前の binding に戻る。`PAUSED` の割り当ても、戻ったときと同じ binding を `List` で返す（`Check` の `PAUSED` には付けない）。
 - **一つのマシンに一つ**：マシンの作成、子の作成、egress の欄の変更で、一つのマシンの二つの slot に、同じ source と `ref` の Credential を結びつけることを `400` で断る。型が `grpc` の secret source の Credential だけが対象で、`env` や `file` の source のものは二つの slot に結びつけてよい。この規則より前にできた行は移行しない。そうした行で一つのマシンに同じ source と `ref` の Credential が二つ以上結びついていると、`Check` は `NOT_ASSIGNED` を返し、`List` には出さない（どちらのログインか区別できないため）。
 - **List**：一つのトランザクションで、egress の版を読んでから、組み立てと同じ `World` を読み、その source の割り当て（`ASSIGNED` と `PAUSED`）を返す。`World` は忘れたマシンを含まない。
 - **Watch**：つないだ時点の egress の版を DB から読んで送る。以後、towa-api の中の一つの読み手が、1 秒ごとにカウンターの行（`egress` と `source_clients`）を読み、egress の版が変われば送る。変わらなくても 30 秒ごとに今の版を送り直す。`source_clients` が変わると、その source の登録の世代を読み直し、違えば `ABORTED` で閉じる。towa-api が止まるときも閉じる。
 - **DB に届かないとき**：`UNAVAILABLE`。broker は値を返さず、交換も通さない。
-- **試験**：`crates/towa-api/tests/source_api.rs`（Unix ソケットと、mTLS の TCP。どちらの DB でも）。
+- **試験**：`crates/towa-api/tests/source_api.rs`（Unix ソケットと、mTLS の TCP。どちらの DB でも）、`crates/towa-broker/tests/transport.rs`（towa-broker の実行ファイルを `tcp:` と mTLS で起動して、`Resolve` を一つ呼ぶ）。
 
 ## Operation
 

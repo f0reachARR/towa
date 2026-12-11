@@ -883,6 +883,20 @@ async fn a_broker_is_known_by_its_certificates_names() {
         .await
         .unwrap();
 
+        // A connection that never finishes its handshake is closed (tls::HANDSHAKE).
+        if name == "sqlite" {
+            use tokio::io::AsyncReadExt;
+            let mut idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut buf = [0u8; 16];
+            let read = tokio::time::timeout(
+                towa_api::tls::HANDSHAKE + Duration::from_secs(5),
+                idle.read(&mut buf),
+            )
+            .await
+            .expect("closed within the handshake's time");
+            assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+        }
+
         let known = pki.issue(&["other.example", BROKER_NAME], ClientAuth);
         let mut c = tls_client(addr, &pki.ca_pem, Some(&known)).await.unwrap();
         let l = list(&mut c, OAUTH).await.unwrap();

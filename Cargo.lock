@@ -3167,6 +3167,7 @@ dependencies = [
  "libc",
  "prost",
  "prost-types",
+ "rcgen",
  "serde",
  "serde_json",
  "sqlx",

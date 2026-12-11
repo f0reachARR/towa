@@ -124,10 +124,11 @@ pub async fn start(
                 "a tcp: listener takes [source_api.tls] with client_ca: a client certificate says which broker calls"
             );
         };
-        // tonic's TLS takes the process's provider: with both ring and aws-lc-rs built in,
-        // rustls cannot choose one by itself. One already installed stays.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        server = server.tls_config(tls_config(tls)?)?;
+        server = server.tls_config(crate::tls::server_config(
+            &tls.cert,
+            &tls.key,
+            &tls.client_ca,
+        )?)?;
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| anyhow::anyhow!("{addr}: {e}"))?;
@@ -148,32 +149,6 @@ pub async fn start(
         stop,
         socket,
     })
-}
-
-fn tls_config(tls: &Tls) -> anyhow::Result<tonic::transport::ServerTlsConfig> {
-    use tonic::transport::{Certificate, Identity, ServerTlsConfig};
-    Ok(ServerTlsConfig::new()
-        .identity(Identity::from_pem(
-            read(&tls.cert)?,
-            read_private(&tls.key)?,
-        ))
-        .client_ca_root(Certificate::from_pem(read(&tls.client_ca)?)))
-}
-
-fn read(p: &PathBuf) -> anyhow::Result<Vec<u8>> {
-    std::fs::read(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))
-}
-
-/// A private key's file: readable by its owner only, like the credential keys.
-fn read_private(p: &PathBuf) -> anyhow::Result<Vec<u8>> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
-    anyhow::ensure!(
-        meta.permissions().mode() & 0o077 == 0,
-        "{}: readable by others (chmod 600)",
-        p.display()
-    );
-    read(p)
 }
 
 /// A socket only this uid can reach, made so from the start (not chmodded after a window in

@@ -45,16 +45,6 @@ fn fail(what: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
-/// A private key's file: readable by its owner only, like the credential keys.
-fn read_private(p: &PathBuf) -> Vec<u8> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(p).unwrap_or_else(|e| fail(format!("{}: {e}", p.display())));
-    if meta.permissions().mode() & 0o077 != 0 {
-        fail(format!("{}: readable by others (chmod 600)", p.display()));
-    }
-    read(p)
-}
-
 /// A socket only this uid can reach, made so from the start (not chmodded after a window in
 /// which others could connect). A socket a live towa-broker answers on is not taken over.
 fn bind_private(socket: &str) -> tokio::net::UnixListener {
@@ -69,10 +59,6 @@ fn bind_private(socket: &str) -> tokio::net::UnixListener {
     let l = bound.unwrap_or_else(|e| fail(format!("{socket}: {e}")));
     l.set_nonblocking(true).unwrap_or_else(|e| fail(e));
     tokio::net::UnixListener::from_std(l).unwrap_or_else(|e| fail(e))
-}
-
-fn read(p: &PathBuf) -> Vec<u8> {
-    std::fs::read(p).unwrap_or_else(|e| fail(format!("{}: {e}", p.display())))
 }
 
 #[tokio::main]
@@ -111,14 +97,11 @@ async fn main() {
         let Some(tls) = &cfg.tls else {
             fail("a tcp: listener takes [tls] with client_ca: an answer is a value");
         };
-        use tonic::transport::{Certificate, Identity, ServerTlsConfig};
-        server = server
-            .tls_config(
-                ServerTlsConfig::new()
-                    .identity(Identity::from_pem(read(&tls.cert), read_private(&tls.key)))
-                    .client_ca_root(Certificate::from_pem(read(&tls.client_ca))),
-            )
+        // Installs the process's rustls provider before tonic builds the configuration
+        // (towa_api::tls::install_provider), and bounds the handshake.
+        let config = towa_api::tls::server_config(&tls.cert, &tls.key, &tls.client_ca)
             .unwrap_or_else(|e| fail(e));
+        server = server.tls_config(config).unwrap_or_else(|e| fail(e));
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .unwrap_or_else(|e| fail(format!("{addr}: {e}")));
