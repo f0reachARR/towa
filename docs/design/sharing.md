@@ -90,7 +90,7 @@ alice が親に bob を足そうとすると、`409` で断られる。
 共有の木で一覧の人が仕込んだファイルは、commit で Project の Image に残る。
 egress の Principal がその Image から新しい個人のマシンを作ると、仕込まれたものが、個人の Credential と同じマシンに入る。
 commit は Project の member なら誰でもできる操作で、Image を作れること自体は 2f の前と変わらない。
-個人の Credential を使うマシンは、信頼できる Image から作る（マシンの中でログインする段階 2h で、改めて扱う）。
+個人の Credential を使うマシンは、信頼できる Image から作る（マシンの中でのログインについては、[外の broker への約束と API](broker-api.md#防がないこと) に書いた）。
 
 ## 作らないもの
 

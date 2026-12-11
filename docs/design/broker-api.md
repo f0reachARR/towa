@@ -15,101 +15,160 @@ towa は、その broker が頼ってよい約束と、broker が呼ぶ gRPC の
 kanata の broker の取り決め（kanata の `docs/design/broker-v2.md`）に従う部品なので、kanata を towa なしで使う場合にも使える。
 そこで、別のリポジトリに置く。
 
-towa の役割は、どのマシンに、どの secret source の、どの `ref` を割り当てるかを決め、kanata の設定に組み立てることである。
-これは段階 1e からある（運用者が secret source と `ref` で登録する Credential を、マシンに結びつける）。
-足すのは、broker がログインを忘れるべき時を知る手段と、割り当てを確かめ直す手段だけである。
+towa の役割は、どのマシンに、どの Credential（secret source と `ref`）を割り当てるかを決め、kanata の設定に組み立てることである。
+これは段階 1e からある。
+足すのは、broker がその割り当てを確かめる手段と、割り当ての変化を知る手段である。
 
-## ログインの単位
+## ログインの単位と、割り当ての識別
 
-マシンの中でのログインは、`ref` とクライアント名（マシンの ID）の組ごとに持つ。
+マシンの中でのログインは、マシンごとに持つ。
+一つのログインを複数のマシンで共有しない。
+kanata は、交換の直列化とキャッシュの破棄を、`ref` とクライアントの組ごとに行う。
+二台が同時に更新すると、替わる refresh token を取り合って片方が失敗するためである。
 
-- そのマシンの中で行ったログインなので、ほかのマシンや、ほかの人の値は混ざらない。
-- 誰がログインできるかは、そのマシンを操作できる人で決まる（[マシンを操作できる人](sharing.md)）。broker は、誰がログインしたかを知らなくてよい。
-- 一つのログインを複数のマシンで共有しない。kanata は、交換の直列化とキャッシュの破棄を、`ref` とクライアントの組ごとに行う。二台が同時に更新すると、替わる refresh token を取り合って片方が失敗するためである。
+ただし、`ref` とクライアント名（マシンの ID）の組は、割り当ての識別にならない。
+外の broker の `ref` は運用者が決める文字列で、相手のアプリごとに一つ（例：`claude`）にするのが自然である。
+同じ `ref` を持つ Credential は、いくつもありうる。
+`ref` とマシンの組で識別すると、次のことが起きる。
+
+- **付け替え**：マシンの slot の Credential を、同じ `ref` の別の Credential に付け替えても、kanata のプレースホルダーは変わらない（slot とクライアントが同じため）。前の Credential のときのログインが、そのまま使われ続ける。
+- **2f の穴**：alice の個人のマシンで、alice が自分の個人のアカウントでログインする。そのあと alice が bob を一覧に足すと、bob が alice のアカウントを使える。Project の共有の Credential は個人のマシンにも結びつけられ、共有を止めるのは個人の Credential だけだからである。
+
+そこで、towa は割り当てごとに **binding**（不透明な値）を渡す。
+
+- **作り方**：Credential の ID、マシンの ID、slot、マシンの木が共有されているかから、towa の鍵による HMAC で作る。towa は binding を保存しない。鍵は towa-broker の鍵（`[broker]`）から導くので、鍵を替えると binding が変わり、ログインし直しになる。
+- **変わるとき**：Credential が別のものに付け替わったとき、マシンの木が個人から共有に変わったとき。取り消しや結びつけが外れたときは、割り当てそのものがなくなる。
+- **broker の使い方**：ログインを保存するときに binding も一緒に保存し、値を返す前に今の binding と照らし合わせる。違えば、ログインしていないものとして扱う。kanata がプレースホルダーに求めるのと同じ形である。
+
+これで、個人のマシンを共有に変えると、その木のログインはすべて終わる。
+共有のマシンで誰かが行ったログインは、一覧の人みなで使うことになる（[防がないこと](#防がないこと)）。
 
 ## towa が約束すること
 
 外の broker は、次のことを前提にしてよい。
 
-- **割り当て**：kanata が broker に `ref` とクライアントで問い合わせるのは、towa がそのマシンにその Credential を割り当てたときだけである。towa は、結びつけの決まり（ADR 5）と、個人と共有の決まり（段階 2f）を満たす Credential だけを割り当てる。
 - **クライアント名**：マシンの ID である。towa は、一度使った ID を別のマシンに使わない。
-- **マシンを消したとき**：kanata がクライアントを消し、プレースホルダーが替わる。broker が kanata の取り決めどおりにプレースホルダーを照らし合わせていれば、合図を受け取り損ねても、古いログインは使われない。
-- **合図**：取り消し、結びつけが外れたこと、マシンの削除を、下の `Watch` で順に流す。
+- **一つのマシンに一つ**：towa は、一つのマシンの二つの slot に、同じ source と `ref` の Credential を結びつけることを断る。そのため、source、`ref`、クライアントの組で、割り当ては多くても一つである。
+- **マシンを消したとき**：kanata がクライアントを消し、プレースホルダーが替わる。
+- **suspend と restore**：クライアントとそのアドレスは、削除まで保たれる。ログインはそのまま使える。
+- **ノードの移動や kanata の状態の作り直し**：プレースホルダーが替わるので、ログインし直しになる（安全側に倒れる）。
+
+次のことは前提にできない。
+
+- **kanata の設定がいつも最新であること**：towa が割り当てを外しても、ノードがその設定を受け取るまでのあいだ（ノードが止まっている、つながらないなど）、kanata は古い設定のまま broker に問い合わせる。持ち主の無効化や Project からの脱退のように、イベントを出さずに割り当てが止まる変更もある。そのため、broker は問い合わせのたびに towa に確かめる（下の `Check`）。towa-broker も、同じ理由で `Resolve` のたびに DB を確かめている。
 
 broker に求めること：
 
-- ログインを `ref` とクライアントの組ごとに持ち、kanata の取り決めどおりプレースホルダーと一緒に保存し、照らし合わせる。
-- `Watch` の合図を受けたら、該当するログインを忘れる。
-- 値を返す前に、`Check` で割り当てを確かめ直してよい（推奨。短くキャッシュしてよい）。
+- **MUST**：`Rewrite` の要求の段階と応答の段階のそれぞれの前に、`Check` で割り当てと binding を確かめる。
+- **MUST**：`Resolve` で値を返す前にも `Check` で確かめる。答えは、towa-broker の `ttl_secs` と同じ程度（既定 60 秒）までキャッシュしてよい。
+- **MUST**：`Check` に答えが得られないとき（towa-api に届かないなど）は、値を返さず、交換も通さない。ログインと更新は、towa-api が動いていることに依存する。
+- **MUST**：ログインを、`ref`、クライアント、binding、kanata のプレースホルダーと一緒に保存し、どれかが違えば使わない。
+- **SHOULD**：`List` と `Watch` で、なくなった割り当てのログインを消す。掃除のためで、消さなくても、上の確かめで使われることはない。
 
 ## API
 
-towa-api が、broker 向けの gRPC のサービスを提供する（`proto/towa/source/v1/source.proto`、パッケージ `towa.source.v1`、サービス `Source`）。
-上位層向けの HTTP の API とは別の待ち受けである。
+towa-api が、broker 向けの gRPC のサービスを提供する（`proto/towa/source/v1alpha/source.proto`、パッケージ `towa.source.v1alpha`、サービス `Source`）。
+外の broker のリポジトリが使い始めるまでは `v1alpha` とし、互換を保たずに変えてよいものとする。
 
 ```proto
 service Source {
-  // The changes that make the broker forget logins, from `cursor` on, then as they happen.
-  rpc Watch(WatchRequest) returns (stream Change);
-  // Whether `ref` is assigned to the client now, and why not.
+  // Whether a Credential of `source` with `ref` is assigned to the client now, and its binding.
   rpc Check(CheckRequest) returns (CheckResponse);
+  // Every assignment of `source`, at an egress version.
+  rpc List(ListRequest) returns (ListResponse);
+  // The egress version, now and each time it changes (then List again).
+  rpc Watch(WatchRequest) returns (stream Tick);
 }
 
-message WatchRequest {
-  // The last change seen; 0 for the first. Absent: from now on.
-  optional uint64 cursor = 1;
+message CheckRequest {
+  string source = 1;
+  string ref = 2;
+  // The kanata client's name: the machine's ID.
+  string client = 3;
 }
 
-message Change {
-  uint64 cursor = 1;
-  oneof change {
-    // Forget every login of the ref.
-    Revoked revoked = 2;
-    // Forget the login of the ref for this client.
-    Unbound unbound = 3;
-    // Forget every login for this client.
-    ClientGone client_gone = 4;
-  }
-}
-
-message Revoked { string ref = 1; }
-message Unbound { string ref = 1; string client = 2; }
-message ClientGone { string client = 1; }
-
-message CheckRequest { string ref = 1; string client = 2; }
 message CheckResponse {
-  bool assigned = 1;
-  // Why not, when not (the same reasons as towa-broker's).
-  string reason = 2;
+  Status status = 1;
+  // Only with STATUS_ASSIGNED.
+  bytes binding = 2;
 }
+
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  // Assigned now: the value may be given, with this binding.
+  STATUS_ASSIGNED = 1;
+  // Not now, but may be again (the owner disabled, or out of the project): refuse, keep the login.
+  STATUS_PAUSED = 2;
+  // Not assigned (no Credential of this source and ref bound, revoked, unbound, the machine
+  // gone): refuse and forget the login.
+  STATUS_NOT_ASSIGNED = 3;
+}
+
+message ListRequest { string source = 1; }
+
+message ListResponse {
+  // towa's egress version this list was read at.
+  uint64 version = 1;
+  repeated Assignment assignments = 2;
+}
+
+message Assignment {
+  string ref = 1;
+  string client = 2;
+  bytes binding = 3;
+  // STATUS_ASSIGNED or STATUS_PAUSED.
+  Status status = 4;
+}
+
+message WatchRequest { string source = 1; }
+
+message Tick { uint64 version = 1; }
 ```
-
-### Watch
-
-- **流すもの**：その broker の secret source の `ref` に関わる変更だけである。
-  - `Revoked`：Credential の取り消し。
-  - `Unbound`：マシンの egress の欄の変更や取り消しで、結びつけが外れたこと。
-  - `ClientGone`：その source の `ref` を結びつけていたマシンの削除。
-- **元**：towa のイベントの表から選び、型に直して流す。カーソルはイベントの番号である。新しい変更のログは持たない。
-- **順序と届き方**：番号の順に流し、少なくとも一度は届く。broker は、最後に処理したカーソルを覚え、つなぎ直したときにそこから読む。同じ変更が二度届いてもよいように扱う。
-- **結びつけが外れたことの記録**：今の `machine.egress_changed` は新しい欄だけを持つ。外れた Credential を `Watch` で流せるよう、イベントに外れた Credential（`unbound`）を足す。
-- **つながりの保ち方**：変更がないあいだも、一定の間隔で空の知らせを送る（gRPC の keepalive でもよい）。
 
 ### Check
 
-- 今の towa-broker が `Resolve` のたびに行う確かめと同じことを、値を返さずに行う。Credential がその source のもので、取り消されておらず、そのマシンの欄のその slot に今結びつき、組み立てと同じ条件で使えるか（持ち主が無効でない、個人のものなら持ち主が Project にいて、マシンの木が共有されていない）。
-- 答えは、使えるかどうかと理由だけである。値も、マシンや持ち主の詳しいことも返さない。
+- **判定**：towa-broker の `Resolve` と同じ条件を、`ref` を Credential の ID ではなく source と `ref` として見る。そのマシンの欄のいずれかの slot に、その source と `ref` の Credential が今結びつき、組み立てと同じ条件で使えるか（取り消されていない、持ち主が無効でない、個人のものなら持ち主が Project にいて、マシンの木が共有されていない）。
+- **答え**：状態と binding だけを返す。値も、Credential の ID も、持ち主も返さない。
+- **ほかの source**：broker が名乗れない source を指すと `PERMISSION_DENIED` になる。名乗れる source の要求では、ほかの source の Credential は見ない。ほかの source に同じ `ref` があっても、それを漏らす答えはない。
+- **状態の区別**：
+  - `STATUS_PAUSED`：持ち主が無効になった、個人の Credential の持ち主が Project を抜けた。どちらも戻りうる。
+  - `STATUS_NOT_ASSIGNED`：それ以外。broker はログインを忘れる。
+  - 知らない状態の値を受け取った broker は、`STATUS_NOT_ASSIGNED` と同じに扱う。
+
+### List と Watch
+
+- **List**：その source の割り当てをすべて返す。元は、kanata の設定を組み立てるときと同じ計算で、egress の版と同じトランザクションで読む。忘れられたマシンの割り当ては含めない。
+- **Watch**：つないだ時点の egress の版を送り、以後、版が変わるたびに送る。broker は版が変わったら `List` し直し、なくなった割り当てや binding の変わったログインを消す。
+- **イベントから作らない理由**：変更の種類ごとに合図を作ると、イベントを出さない変更（持ち主の無効化、Project からの脱退）、古いイベントの形、カーソルの扱い（DB を戻したときの巻き戻りなど）を、それぞれ扱う必要がある。egress の版は、kanata の設定を変えるすべての書き込みが最初に上げる。そのため、ノードのプロトコル（状態の取得と変化の購読）と同じ形で、取りこぼしなく扱える。
+- **費用**：どの Project の egress の変更でも、全 broker が `List` し直す。大きさはその source の割り当ての数である。版の上がり方から、towa 全体の egress の書き込みの頻度が分かる。
 
 ### 待ち受けと認証
 
-- **待ち受け**：towa-api の設定の `[source_api]` に、`listen`（`tcp:HOST:PORT`）、`cert`、`key`、`client_ca` を書く。クライアント証明書なしでは待ち受けない。
-- **どの broker か**：運用者が、secret source ごとに、その broker のクライアント証明書の名前（SAN の DNS 名）を登録する（`PUT /v1/source-clients/{source}`、本文 `{"names": [...]}`）。secret source の資源は kanata の設定そのものなので、そこには入れない。
-- **見える範囲**：towa は、証明書の名前から secret source を引き、その source の `ref` についてだけ答え、流す。ほかの source の Credential も、towa のほかのイベントも見えない。登録のない証明書は断る（`PERMISSION_DENIED`）。
-- **towa-broker との関係**：towa-broker は towa の DB を直接読むので、この API を使わない。
+- **待ち受け**：towa-api の設定の `[source_api]` に、towa-broker と同じ形で `listen`（`unix:PATH` か `tcp:HOST:PORT`）と `[source_api.tls]`（`cert`、`key`、`client_ca`）を書く。TCP ではクライアント証明書を必須にする。Unix ソケットは 0600 で作り、同じホストの、同じ uid の broker だけが使う。
+- **どの broker か**：運用者が、secret source ごとに、その broker のクライアント証明書の名前（SAN の DNS 名）を登録する（`PUT /v1/source-clients/{source}`、本文 `{"names": [...], "unix": false}`）。secret source の資源は kanata の設定そのものなので、そこには入れない。`unix` を真にすると、Unix ソケットでつないだ broker が、その source を名乗れる。
+- **見える範囲**：要求の `source` を、証明書の名前（か Unix ソケット）で名乗れるかを、要求ごとに確かめる。名乗れなければ `PERMISSION_DENIED`。一つの名前を複数の source に登録してよい。
+- **登録の変更**：登録を変えると、その source の開いている `Watch` を閉じる。
+- **towa-broker との関係**：towa-broker は towa の DB を直接読むので、この API を使わない。判定は、towa-broker と同じ関数を使う（`ref` の引き方だけが違う）。
+
+## 使い方の型
+
+マシンの中でのログインに使う Credential は、相手のアプリごとに一つ、Project の共有の Credential として運用者が登録する（source は外の broker、`ref` はアプリの名前）。
+
+- ログインはマシンごとなので、Credential を個人ごとに分ける必要はない。誰がログインできるかは、マシンの共有の一覧で決まる。
+- 個人の Credential を使ってもよいが、得るものはない。
+- `ref` を指定して Credential を登録できるのは、今までどおり運用者だけである。
+
+## 防がないこと
+
+- **共有のマシンでのログイン**：一覧の誰かが自分のアカウントでログインすると、一覧の人みなが、そのアカウントを使える。共有のマシンでは、共有のアカウントでログインする。
+- **共有の木の commit から作った個人のマシン**：共有の木で一覧の人が仕込んだファイルは、commit で Image に残る。その Image から作った個人のマシンでログインすると、仕込まれたものがログインを使える。towa には、Image の中身を信頼できるかを判断する手段がない（[マシンを操作できる人](sharing.md#防がないこと)）。
+- **公開クライアントの認可コード**：PKCE の公開クライアントでは、認可コードと verifier はマシンの中にある。マシンの中のプログラムがこれを外に持ち出せば、外でトークンを受け取れる。kanata の取り決めでも守れない範囲である。
 
 ## 作らないもの
 
-- **broker から towa への書き込み**：ログインした、更新に失敗した、といったことは、broker が自分で上位層に出す。towa のイベントに取り込む口は作らない。必要になったら、Credential ごとの状態を報告する狭い API を考える。
+- **broker から towa への書き込み**：ログインした、更新に失敗した、といったことは、broker が自分で上位層に出す。必要になったら、Credential ごとの状態を報告する狭い API を考える。
 - **`ref` の持ち主の仕組み**：マシンの外でのログイン（段階 2g の形）を外の broker に移すには、どの `ref` に誰がログインしてよいかを broker が知る手段が要る。broker が利用者の委任で Credential を作る口（`Claim`）か、持ち主を引く口（`Owner`）を、移すときに足す。
-- **OAuth の broker そのもの**：別のリポジトリで作る。towa のこの段階では作らない。
-- **運用者全体の Webhook**：broker は `Watch` を使うので要らない。
+- **OAuth の broker そのもの**：別のリポジトリで作る。towa は `Rewrite` を作らない（towa-broker は `UNIMPLEMENTED` のまま）。
+- **ほかの形として考えたもの**：
+  - towa-broker を外の broker の前に置き、問い合わせのたびに確かめる形。確かめは確実になるが、`Rewrite` の本文が towa-broker を通り、一段増える。
+  - 今のイベントの SSE を、source に絞ったトークンで読ませる形。変更の種類ごとの合図を扱う必要が残る（上の「イベントから作らない理由」）。

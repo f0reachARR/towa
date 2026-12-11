@@ -1,58 +1,77 @@
 # language: ja
-# 段階 2h：外の broker への約束と API。broker は secret source ごとに登録した証明書でつなぎ、
-# 自分の source の ref に関わる変更だけを Watch で受け取り、Check で割り当てを確かめる
-# （docs/design/broker-api.md）。
+# 段階 2h：外の broker への約束と API。broker は問い合わせのたびに Check で割り当てと binding を
+# 確かめ、List と Watch で割り当ての変化を知る（docs/design/broker-api.md）。
 
-機能: 外の broker が、ログインを忘れるべき時を知る
+機能: 外の broker が、マシンの中のログインを使ってよいかを知る
   マシンの中でのログインを預かる外の broker として
-  取り消しや削除で使えなくなったログインを、確実に忘れたい
+  使えなくなったログインを、決して使わないようにしたい
 
   背景:
     前提 運用者が secret source "oauth" を外の broker に向けて登録している
-    かつ 運用者が "oauth" の broker の証明書の名前 "oauth-broker.internal" を登録している
-    かつ "oauth" の ref を持つ Credential "claude-team" が、マシン "m-1" と "m-2" に結びついている
+    かつ 運用者が "oauth" を名乗れる証明書の名前 "oauth-broker.internal" を登録している
+    かつ Project "team" に、source "oauth"、ref "claude" の共有の Credential "claude-team" がある
+    かつ alice の個人のマシン "m-1" の slot "claude.session" に "claude-team" が結びついている
 
-  シナリオ: 取り消しを受け取る
-    前提 broker が Watch でつないでいる
-    もし "claude-team" が取り消される
-    ならば broker は "claude-team" の Revoked を受け取る
+  シナリオ: 結びついていれば、binding と一緒に使えると答える
+    もし broker が source "oauth"、ref "claude"、クライアント "m-1" で Check を呼ぶ
+    ならば 状態は ASSIGNED で、binding が返る
 
-  シナリオ: 結びつけが外れたことを受け取る
-    前提 broker が Watch でつないでいる
-    もし "m-1" の egress の欄から "claude-team" が外される
-    ならば broker は "claude-team" と "m-1" の Unbound を受け取る
-    かつ "m-2" については何も受け取らない
+  シナリオ: 同じ ref の別の Credential に付け替えると、binding が変わる
+    前提 broker が "m-1" の binding を覚えている
+    かつ Project "team" に、同じ ref "claude" の Credential "claude-team-2" がある
+    もし alice が "m-1" の "claude.session" を "claude-team-2" に付け替える
+    ならば Check の状態は ASSIGNED だが、binding は前と違う
 
-  シナリオ: マシンの削除を受け取る
-    前提 broker が Watch でつないでいる
-    もし "m-2" が消される
-    ならば broker は "m-2" の ClientGone を受け取る
+  シナリオ: 個人のマシンを共有に変えると、binding が変わる
+    前提 broker が "m-1" の binding を覚えている
+    もし alice が "m-1" の shared_with を [bob] にする
+    ならば Check の binding は前と違う
 
-  シナリオ: つなぎ直したら、続きから受け取る
-    前提 broker が カーソル 41 まで処理して切れた
-    かつ 切れているあいだに "m-1" が消された
-    もし broker がカーソル 41 を渡してつなぎ直す
-    ならば broker は "m-1" の ClientGone を受け取る
-
-  シナリオ: ほかの source の変更は見えない
-    前提 broker が Watch でつないでいる
-    もし towa-broker の source の Credential が取り消される
-    ならば broker は何も受け取らない
-
-  シナリオ: 登録のない証明書は断られる
-    もし 登録のない名前の証明書で Watch を呼ぶ
-    ならば PERMISSION_DENIED で断られる
-
-  シナリオアウトライン: 割り当てを確かめる
-    もし broker が "claude-team" と <マシン> で Check を呼ぶ
-    ならば assigned は <結果> で、理由は <理由> である
+  シナリオ: 取り消し、結びつけが外れたこと、マシンの削除
+    もし <変更> が起きる
+    ならば Check の状態は NOT_ASSIGNED になる
 
     例:
-      | マシン                       | 結果 | 理由                 |
-      | "m-1"                        | 真   | なし                 |
-      | 結びつけていないマシン       | 偽   | 結びついていない     |
-      | 消されて忘れられたマシン     | 偽   | マシンがない         |
+      | 変更                                 |
+      | "claude-team" の取り消し             |
+      | "m-1" の egress の欄から外すこと     |
+      | "m-1" の削除と、ノードからの忘却     |
 
-  シナリオ: ほかの source の ref は確かめられない
-    もし broker が towa-broker の source の ref で Check を呼ぶ
-    ならば その ref はないものとして答えられる
+  シナリオ: 個人の Credential の持ち主が抜けると、止まる
+    前提 "m-1" の slot に、alice の個人の Credential "claude-alice"（source "oauth"、ref "claude-me"）が結びついている
+    もし alice が Project "team" から抜ける
+    ならば ref "claude-me" の Check の状態は PAUSED になる
+    もし alice が Project "team" に戻る
+    ならば 状態は ASSIGNED に戻る
+
+  シナリオ: 割り当ての変化を、版の知らせで取りこぼさない
+    前提 broker が "oauth" の Watch でつなぎ、List で版と割り当てを読んだ
+    もし alice が Project から抜ける（イベントの出ない変更）
+    ならば broker は新しい版を受け取る
+    かつ List し直すと、"claude-alice" の割り当ての状態が PAUSED になっている
+
+  シナリオ: 忘れられたマシンは List に出ない
+    もし "m-1" が消され、ノードから忘れられる
+    ならば "oauth" の List に "m-1" は出ない
+
+  シナリオ: ほかの source は名乗れない
+    もし "oauth-broker.internal" の証明書で、source "towa-broker" の Check を呼ぶ
+    ならば PERMISSION_DENIED で断られる
+
+  シナリオ: 名乗れる source でも、ほかの source の Credential は見ない
+    前提 source "other" にも ref "claude" の Credential があり、"m-2" に結びついている
+    もし broker が source "oauth"、ref "claude"、クライアント "m-2" で Check を呼ぶ
+    ならば 状態は NOT_ASSIGNED である
+
+  シナリオ: 登録のない証明書は断られる
+    もし 登録のない名前の証明書で List を呼ぶ
+    ならば PERMISSION_DENIED で断られる
+
+  シナリオ: 登録を変えると、開いている Watch が閉じる
+    前提 broker が "oauth" の Watch でつないでいる
+    もし 運用者が "oauth" の名前の登録から "oauth-broker.internal" を外す
+    ならば その Watch は閉じられ、つなぎ直すと PERMISSION_DENIED で断られる
+
+  シナリオ: 一つのマシンに同じ source と ref は一つだけ
+    もし alice が "m-1" の別の slot にも ref "claude" の Credential を結びつけようとする
+    ならば 400 で断られる

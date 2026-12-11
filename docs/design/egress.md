@@ -181,7 +181,7 @@ towa は、承認の依頼を資源として持たない。
 - 運用者が ruleset の slot の `fields` を後から変えたときの確かめ。持っている値の field の名前は古いままになり、kanata は値を得られない。
 - kanata の broker rule（`broker`）に渡す slot の値。今の towa-broker は inject rule の field だけを返す。
 - towa-broker が、問い合わせてきた kanata のノードと、マシンのノードが同じかを確かめること。ノードごとのクライアント証明書から、ノードを引けるようにしてから足す（段階 4 の mTLS と合わせる）。
-- OAuth のトークンの交換（kanata の `Rewrite`）。今は `UNIMPLEMENTED` を返す。
+- OAuth のトークンの交換（kanata の `Rewrite`）。towa-broker では作らず、`UNIMPLEMENTED` のままにする。マシンの中でのログインは、towa の外の broker が受け持つ（[外の broker への約束と API](broker-api.md)）。
 - 鍵が共通鍵なので、towa-api を乗っ取られると値を読まれる（ADR 6）。
 
 ### 段階 1e で作っていないもの

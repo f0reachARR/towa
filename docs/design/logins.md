@@ -180,6 +180,6 @@ sagit の `scripts/e2e/2c.sh` は、偽の GitHub に向けた OAuth App で `to
 ## 作らないもの
 
 - client secret を要するログイン（web application flow）。
-- マシンの中でのログイン（段階 2h）。
+- マシンの中でのログイン。towa の外の broker が受け持つ（[外の broker への約束と API](broker-api.md)）。
 - GitHub 以外の device flow の相手。形は一般の device flow（RFC 8628）に合わせるが、確かめるのは GitHub だけである。
 - refresh token の取り消し（GitHub への revoke）。Credential を取り消すと、towa の持つ値を消すだけである。
