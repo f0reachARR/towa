@@ -96,9 +96,8 @@ const IMAGE_NEW: &str = "image.new";
 /// runsc runs this in the sandbox before a checkpoint and after a restore (see the agent).
 const SAVE_RESTORE_ARGV: &str = "/run/towa/agent --save-restore";
 
-/// Whether something is mounted on `path`: it is on another filesystem than
-/// its parent. (Comparing with the kernel's mount table would miss a path
-/// with a link or an escaped character in it.)
+/// The SHA-256 of the file at `path`, in hex: the name of the directory the
+/// guest agent is installed in.
 fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(Sha256::digest(std::fs::read(path)?)))
 }
