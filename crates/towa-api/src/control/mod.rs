@@ -1,0 +1,440 @@
+//! The control loop: one task per node brings the node to what the database
+//! wants (docs/design/api.md, "制御ループ"; ADR 3).
+//!
+//! Nothing is kept in memory between steps but the node's last report: each
+//! step reads the database and acts on the difference. Only this module
+//! calls nodes; API handlers write the database and wake the loop.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use sqlx::Row;
+use tonic::transport::{Channel, Endpoint};
+use towa_node_proto::v1::node_client::NodeClient;
+use towa_node_proto::v1::{
+    ErrorDetail, ErrorKind, GetStateRequest, HelloRequest, Image, MachineStatus, NodeState,
+    NodeStatus, Operation, WatchRequest, event,
+};
+
+use crate::db::{Db, now_ms};
+use crate::events::{Actor, EventKind, emit};
+use crate::states;
+
+mod denials;
+mod egress;
+mod images;
+mod machines;
+
+pub use egress::grants_expired;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Steps are taken again this often without any change.
+    pub resync: Duration,
+    pub connect_timeout: Duration,
+    pub max_backoff: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            resync: Duration::from_secs(10),
+            connect_timeout: Duration::from_secs(5),
+            max_backoff: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Starts a loop for every node, now and as nodes are added. Ends with the
+/// returned handle's abort.
+pub fn spawn(db: Db, cfg: Config) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        // Aborting this task aborts the node loops too.
+        let mut loops = Loops(HashMap::new());
+        let loops = &mut loops.0;
+        loop {
+            match sqlx::query("SELECT id FROM nodes")
+                .fetch_all(&db.pool)
+                .await
+            {
+                Ok(rows) => {
+                    for r in rows {
+                        let id: String = r.get(0);
+                        let alive = loops.get(&id).is_some_and(|h| !h.is_finished());
+                        if !alive {
+                            let (db, cfg, node) = (db.clone(), cfg.clone(), id.clone());
+                            loops.insert(id.clone(), tokio::spawn(node_loop(db, cfg, node)));
+                        }
+                        // kanata's denials, read apart from the session (a long poll).
+                        let key = format!("{id}/denials");
+                        let alive = loops.get(&key).is_some_and(|h| !h.is_finished());
+                        if !alive {
+                            let (db, cfg) = (db.clone(), cfg.clone());
+                            loops.insert(key, tokio::spawn(denials::denials_loop(db, cfg, id)));
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "listing nodes"),
+            }
+            let idle_alive = loops.get("idle").is_some_and(|h| !h.is_finished());
+            if !idle_alive {
+                let (db, cfg) = (db.clone(), cfg.clone());
+                loops.insert("idle".into(), tokio::spawn(idle_loop(db, cfg)));
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+}
+
+/// Suspends machines left idle (ADR 3): running, with `idle_suspend_secs`, no lease running,
+/// and nothing for that long since the later of the last start, connect or lease release
+/// (`active_ms`) and the last lease's end. Each in its own transaction, under the same
+/// conditions it was picked by: a lease taken or a change made meanwhile wins.
+async fn idle_loop(db: Db, cfg: Config) {
+    loop {
+        if let Err(e) = suspend_idle(&db).await {
+            tracing::warn!(error = %e, "suspending idle machines");
+        }
+        if let Err(e) = grants_expired(&db).await {
+            tracing::warn!(error = %e, "grants that expired");
+        }
+        tokio::time::sleep(cfg.resync).await;
+    }
+}
+
+/// The idle condition on `machines` at `$1` (now), with `$2` the desired state and `$3` the
+/// phase `running`, as a literal for `concat!`. On the row itself, not through a subquery of
+/// `machines`: PostgreSQL checks the row's columns again when another transaction changed it
+/// meanwhile, and everything that holds a machine off (a lease, a connect, a PATCH) changes the
+/// row (`active_ms`, `idle_suspend_ms`, `desired`).
+macro_rules! idle {
+    () => {
+        "machines.desired = $2 AND machines.phase = $3 AND machines.forgotten = 0 \
+         AND machines.idle_suspend_ms IS NOT NULL AND machines.active_ms + machines.idle_suspend_ms <= $1 \
+         AND COALESCE((SELECT MAX(l.expires_ms) FROM leases l WHERE l.machine = machines.id), 0) \
+         + machines.idle_suspend_ms <= $1"
+    };
+}
+
+pub async fn suspend_idle(db: &Db) -> anyhow::Result<usize> {
+    let now = now_ms();
+    let rows = sqlx::query(concat!(
+        "SELECT machines.id, machines.project, machines.generation, machines.idle_suspend_ms FROM machines WHERE ",
+        idle!()
+    ))
+    .bind(now)
+    .bind(states::Desired::Running.as_str())
+    .bind(states::Phase::Running.as_str())
+    .fetch_all(&db.pool)
+    .await?;
+    let mut done = 0;
+    for r in rows {
+        let (id, project, generation, idle): (String, String, i64, i64) =
+            (r.get(0), r.get(1), r.get(2), r.get(3));
+        let mut tx = db.begin().await?;
+        let n = sqlx::query(concat!(
+            "UPDATE machines SET desired = $4, generation = generation + 1, updated_ms = $1 \
+             WHERE id = $5 AND generation = $6 AND ",
+            idle!()
+        ))
+        .bind(now)
+        .bind(states::Desired::Running.as_str())
+        .bind(states::Phase::Running.as_str())
+        .bind(states::Desired::Suspended.as_str())
+        .bind(&id)
+        .bind(generation)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if n == 0 {
+            continue;
+        }
+        emit(
+            &mut tx,
+            Some(&project),
+            EventKind::MachineAutoSuspended,
+            &id,
+            json!({"generation": generation + 1, "idle_suspend_ms": idle}),
+            &Actor::default(),
+        )
+        .await?;
+        emit(
+            &mut tx,
+            Some(&project),
+            EventKind::MachineDesired,
+            &id,
+            json!({"desired_state": states::Desired::Suspended, "generation": generation + 1}),
+            &Actor::default(),
+        )
+        .await?;
+        tx.commit().await?;
+        db.events.notify_waiters();
+        done += 1;
+    }
+    Ok(done)
+}
+
+struct Loops(HashMap<String, tokio::task::JoinHandle<()>>);
+
+impl Drop for Loops {
+    fn drop(&mut self) {
+        for h in self.0.values() {
+            h.abort();
+        }
+    }
+}
+
+async fn node_loop(db: Db, cfg: Config, node: String) {
+    let mut backoff = Duration::from_millis(500);
+    loop {
+        let started = tokio::time::Instant::now();
+        // Every end is logged the same way, a clean one included.
+        match session(&db, &cfg, &node).await {
+            Err(e) => tracing::warn!(node, error = %e, "node session ended"),
+            Ok(()) => tracing::warn!(node, error = "the stream closed", "node session ended"),
+        }
+        if started.elapsed() > Duration::from_secs(30) {
+            backoff = Duration::from_millis(500);
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(cfg.max_backoff);
+    }
+}
+
+/// What the node last reported.
+#[derive(Default)]
+struct View {
+    revision: u64,
+    node: Option<NodeStatus>,
+    /// The egress version this session sent last.
+    egress_sent: i64,
+    machines: HashMap<String, MachineStatus>,
+    images: HashMap<String, Image>,
+    operations: HashMap<String, Operation>,
+}
+
+impl View {
+    fn from_state(s: NodeState) -> View {
+        View {
+            revision: s.revision,
+            node: s.node,
+            egress_sent: 0,
+            machines: s.machines.into_iter().map(|m| (m.id.clone(), m)).collect(),
+            images: s.images.into_iter().map(|i| (i.id.clone(), i)).collect(),
+            operations: s
+                .operations
+                .into_iter()
+                .map(|o| (o.id.clone(), o))
+                .collect(),
+        }
+    }
+
+    fn apply(&mut self, e: towa_node_proto::v1::Event) {
+        self.revision = self.revision.max(e.revision);
+        match e.object {
+            Some(event::Object::Machine(m)) => {
+                self.machines.insert(m.id.clone(), m);
+            }
+            Some(event::Object::MachineRemoved(id)) => {
+                self.machines.remove(&id);
+            }
+            Some(event::Object::Image(i)) => {
+                self.images.insert(i.id.clone(), i);
+            }
+            Some(event::Object::ImageRemoved(id)) => {
+                self.images.remove(&id);
+            }
+            Some(event::Object::Operation(o)) => {
+                self.operations.insert(o.id.clone(), o);
+            }
+            Some(event::Object::Node(n)) => self.node = Some(n),
+            None => {}
+        }
+    }
+}
+
+async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
+    let row = sqlx::query("SELECT endpoint, node_id FROM nodes WHERE id = $1")
+        .bind(node)
+        .fetch_optional(&db.pool)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the node was removed"))?;
+    let (endpoint, recorded): (String, Option<String>) = (row.get(0), row.get(1));
+    let channel = Endpoint::from_shared(endpoint)?
+        .connect_timeout(cfg.connect_timeout)
+        .timeout(Duration::from_secs(30))
+        // A node that vanished without closing the connection (power, network)
+        // is noticed, and the session starts again.
+        .http2_keep_alive_interval(Duration::from_secs(10))
+        .keep_alive_timeout(Duration::from_secs(5))
+        .keep_alive_while_idle(true)
+        .connect()
+        .await?;
+    let mut client = NodeClient::new(channel.clone());
+    let hello = client
+        .hello(HelloRequest {
+            capabilities: vec![],
+        })
+        .await?
+        .into_inner();
+
+    // The node behind the address must be the one recorded: a mistyped
+    // address must not make every machine anew on another node.
+    match &recorded {
+        Some(id) if *id != hello.node_id => {
+            let mut tx = db.begin().await?;
+            emit(
+                &mut tx,
+                None,
+                EventKind::NodeMismatch,
+                node,
+                json!({"expected": id, "answered": hello.node_id}),
+                &Actor::default(),
+            )
+            .await?;
+            tx.commit().await?;
+            db.events.notify_waiters();
+            // Not again at once.
+            tokio::time::sleep(cfg.max_backoff).await;
+            anyhow::bail!("node {node} answered as {}, not {id}", hello.node_id);
+        }
+        _ => {}
+    }
+    let hello_json = json!({
+        "node_id": hello.node_id,
+        "version": hello.node_version,
+        "capabilities": hello.capabilities,
+        "runtime_classes": hello.runtime_classes.iter()
+            .map(|c| json!({"name": c.name, "capabilities": c.capabilities}))
+            .collect::<Vec<_>>(),
+        "data_endpoint": hello.data_endpoint,
+        "capacity": hello.capacity.map(|c| json!({
+            "vcpus": c.vcpus, "memory_bytes": c.memory_bytes, "disk_bytes": c.disk_bytes, "machines": c.machines,
+        })),
+    });
+    let mut tx = db.begin().await?;
+    sqlx::query("UPDATE nodes SET node_id = $1, hello = $2 WHERE id = $3 AND (node_id IS NULL OR node_id = $1)")
+        .bind(&hello.node_id)
+        .bind(hello_json.to_string())
+        .bind(node)
+        .execute(&mut *tx)
+        .await?;
+    if recorded.is_none() {
+        emit(
+            &mut tx,
+            None,
+            EventKind::NodeRegistered,
+            node,
+            json!({"node_id": hello.node_id}),
+            &Actor::default(),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    db.events.notify_waiters();
+
+    let state = client.get_state(GetStateRequest {}).await?.into_inner();
+    let mut view = View::from_state(state);
+    report_unknown(db, node, &view).await?;
+    step(db, node, &mut client, &mut view).await?;
+
+    let mut stream = client
+        .watch(WatchRequest {
+            from_revision: view.revision,
+        })
+        .await?
+        .into_inner();
+    let mut tick = tokio::time::interval(cfg.resync);
+    tick.tick().await;
+    // Registered before each step, so a commit during the step wakes the
+    // next one (notify_waiters keeps no permit).
+    let mut woken = std::pin::pin!(db.events.notified());
+    woken.as_mut().enable();
+    loop {
+        tokio::select! {
+            m = stream.message() => {
+                match m? {
+                    Some(e) => view.apply(e),
+                    None => anyhow::bail!("the node ended the watch"),
+                }
+                // Take everything already there before acting.
+                while let Some(Some(e)) = futures_util::FutureExt::now_or_never(stream.message()).transpose()? {
+                    view.apply(e);
+                }
+            }
+            _ = tick.tick() => {}
+            _ = woken.as_mut() => {}
+        }
+        woken.set(db.events.notified());
+        woken.as_mut().enable();
+        step(db, node, &mut client, &mut view).await?;
+    }
+}
+
+/// Machines the node has and the database does not: told, never removed
+/// (adopt, do not kill to match).
+async fn report_unknown(db: &Db, node: &str, view: &View) -> anyhow::Result<()> {
+    let known: HashSet<String> = sqlx::query("SELECT id FROM machines WHERE node = $1")
+        .bind(node)
+        .fetch_all(&db.pool)
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let unknown: Vec<&String> = view
+        .machines
+        .keys()
+        .filter(|id| !known.contains(*id))
+        .collect();
+    if !unknown.is_empty() {
+        let mut tx = db.begin().await?;
+        for id in unknown {
+            emit(
+                &mut tx,
+                None,
+                EventKind::NodeUnknownMachine,
+                id,
+                json!({"node": node}),
+                &Actor::default(),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        db.events.notify_waiters();
+    }
+    Ok(())
+}
+
+fn error_json(e: &ErrorDetail) -> Value {
+    json!({
+        "kind": e.kind().as_str_name().trim_start_matches("ERROR_KIND_"),
+        "message": e.message,
+        "metadata": e.metadata,
+    })
+}
+
+/// Errors that sending the same declaration again will not fix.
+fn permanent(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::InvalidSpec
+            | ErrorKind::AlreadyExists
+            | ErrorKind::Unsupported
+            | ErrorKind::ImageNotFound
+            | ErrorKind::StaleGeneration
+    )
+}
+
+/// One step: everything the database wants of this node, against `view`. Egress first: a
+/// machine with egress waits on the node until its configuration names it.
+async fn step(
+    db: &Db,
+    node: &str,
+    client: &mut NodeClient<Channel>,
+    view: &mut View,
+) -> anyhow::Result<()> {
+    egress::sync(db, node, client, view).await?;
+    machines::sync(db, node, client, view).await?;
+    images::sync(db, node, client, view).await
+}

@@ -1,0 +1,159 @@
+//! The nodes' egress configuration and the grants it carries.
+
+use serde_json::{Value, json};
+use sqlx::Row;
+use tonic::transport::Channel;
+use towa_node_proto::v1::node_client::NodeClient;
+use towa_node_proto::v1::{EgressConfig, EgressStatus, PutEgressRequest};
+
+use super::View;
+use crate::db::{Db, now_ms};
+use crate::events::{Actor, EventKind, emit};
+
+fn egress_status_json(e: &EgressStatus) -> Value {
+    json!({"version": e.version, "applied_version": e.applied_version,
+           "error": (!e.error.is_empty()).then_some(&e.error)})
+}
+
+/// Sends the node its egress configuration when it has an older version than the database,
+/// and keeps what it reports of applying it.
+pub(super) async fn sync(
+    db: &Db,
+    node: &str,
+    client: &mut NodeClient<Channel>,
+    view: &mut View,
+) -> anyhow::Result<()> {
+    let row = sqlx::query("SELECT hello, egress_status FROM nodes WHERE id = $1")
+        .bind(node)
+        .fetch_one(&db.pool)
+        .await?;
+    let hello: Value = row
+        .get::<Option<String>, _>(0)
+        .and_then(|h| serde_json::from_str(&h).ok())
+        .unwrap_or(Value::Null);
+    let has_egress = hello["capabilities"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|c| c == towa_node_proto::capability::EGRESS));
+    if !has_egress {
+        return Ok(());
+    }
+    let status = view
+        .node
+        .as_ref()
+        .and_then(|n| n.egress.clone())
+        .unwrap_or_default();
+    let status_json = egress_status_json(&status).to_string();
+    if row.get::<Option<String>, _>(1).as_deref() != Some(status_json.as_str()) {
+        sqlx::query("UPDATE nodes SET egress_status = $1 WHERE id = $2")
+            .bind(&status_json)
+            .bind(node)
+            .execute(&db.pool)
+            .await?;
+    }
+    grants_applied(db, node, status.applied_version as i64).await?;
+    // The version before the rows (crate::egress).
+    let mut conn = db.pool.acquire().await?;
+    let latest = crate::egress::version(&mut conn).await?;
+    if (status.version as i64) >= latest || view.egress_sent >= latest {
+        return Ok(());
+    }
+    let world = crate::egress::World::load(&mut conn)
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+    drop(conn);
+    let a = world.assemble(Some(node));
+    client
+        .put_egress(PutEgressRequest {
+            config: Some(EgressConfig {
+                version: latest as u64,
+                shared_json: Value::Object(a.shared).to_string(),
+                machines: a.machines.into_iter().collect(),
+            }),
+        })
+        .await?;
+    view.egress_sent = latest;
+    Ok(())
+}
+
+/// The grants of this node's machines that the node's applied configuration has: each gets
+/// `machine.egress_grant_applied` once (a retry from the machine passes from then on).
+async fn grants_applied(db: &Db, node: &str, applied: i64) -> anyhow::Result<()> {
+    let due = sqlx::query(
+        "SELECT g.id, g.machine, g.project, g.version FROM grants g JOIN machines m ON m.id = g.machine \
+         WHERE g.applied = 0 AND g.revoked = 0 AND g.version <= $1 AND m.node = $2 \
+         AND m.forgotten = 0 AND (g.expires_ms IS NULL OR g.expires_ms > $3)",
+    )
+    .bind(applied)
+    .bind(node)
+    .bind(now_ms())
+    .fetch_all(&db.pool)
+    .await?;
+    for g in due {
+        let (id, machine, project, version): (String, String, String, i64) =
+            (g.get(0), g.get(1), g.get(2), g.get(3));
+        let mut tx = db.begin().await?;
+        // Once, whichever towa-api sees it first; never for one revoked or expired meanwhile
+        // (the configuration the node applied left it out).
+        let n = sqlx::query(
+            "UPDATE grants SET applied = 1 WHERE id = $1 AND applied = 0 AND revoked = 0 \
+             AND (expires_ms IS NULL OR expires_ms > $2)",
+        )
+        .bind(&id)
+        .bind(now_ms())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if n > 0 {
+            emit(
+                &mut tx,
+                Some(&project),
+                EventKind::MachineEgressGrantApplied,
+                &machine,
+                json!({"grant": id, "version": version, "applied_version": applied}),
+                &Actor::default(),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        db.events.notify_waiters();
+    }
+    Ok(())
+}
+
+/// Grants whose time came: `machine.egress_grant_expired` once each. The node takes them out
+/// by itself, at their time (towa-api running or not); this only says so.
+pub async fn grants_expired(db: &Db) -> anyhow::Result<usize> {
+    let due = sqlx::query(
+        "SELECT id, machine, project, expires_ms FROM grants WHERE ended = 0 AND revoked = 0 AND expires_ms <= $1",
+    )
+    .bind(now_ms())
+    .fetch_all(&db.pool)
+    .await?;
+    let mut n = 0;
+    for g in due {
+        let (id, machine, project, expires): (String, String, String, i64) =
+            (g.get(0), g.get(1), g.get(2), g.get(3));
+        let mut tx = db.begin().await?;
+        let done =
+            sqlx::query("UPDATE grants SET ended = 1 WHERE id = $1 AND ended = 0 AND revoked = 0")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        if done > 0 {
+            emit(
+                &mut tx,
+                Some(&project),
+                EventKind::MachineEgressGrantExpired,
+                &machine,
+                json!({"grant": id, "expires_ms": expires}),
+                &Actor::default(),
+            )
+            .await?;
+            n += 1;
+        }
+        tx.commit().await?;
+        db.events.notify_waiters();
+    }
+    Ok(n)
+}
