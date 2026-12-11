@@ -1,5 +1,6 @@
 //! What the stage 1c review found, each held by a test on SQLite and
 //! PostgreSQL.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
 

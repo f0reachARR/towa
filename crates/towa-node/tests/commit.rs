@@ -1,5 +1,6 @@
 //! Commits on the fake runtime (stage 1g): an image from a stopped machine's disk, what the
 //! node refuses, a machine that waits while its disk is committed, and images a guest wrote.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
 use common::*;

@@ -1,5 +1,6 @@
 //! Stage 2c: a machine makes machines with its own token (ADR 6). The token reaches only the
 //! machines it made; they never get more than it has; they go with it.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
 

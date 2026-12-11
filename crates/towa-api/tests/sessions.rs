@@ -1,6 +1,7 @@
 //! Into a machine through towa-api: a token for the node's data plane, used
 //! there directly (towa-api is not in the stream, so its restart does not
 //! cut it); Leases. On SQLite and PostgreSQL.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
 

@@ -15,6 +15,7 @@
 //! Each run makes its own small thin pool on loop devices and its own
 //! names (prefix `twt<pid>`), and removes all of it at the end, also when
 //! a check fails.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
 

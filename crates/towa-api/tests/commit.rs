@@ -1,6 +1,7 @@
 //! Commits and tags through towa-api (stage 1g) on the fake stack: an image from a stopped
 //! machine, what is refused, a machine held while its disk is committed, a tag moved by a
 //! commit, and templates that follow a tag. On SQLite and PostgreSQL.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
 

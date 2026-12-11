@@ -1,5 +1,6 @@
 //! Stage 2b: towa-mcp in front of towa-api and a node, through an MCP client: the client's own
 //! token decides what it may do; a machine is made, used (exec, files) and committed.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
 

@@ -1,5 +1,6 @@
 //! Contract tests of the node protocol, over gRPC, with the fake runtime.
 //! They need no KVM. The same checks run against real runtime classes later.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
 

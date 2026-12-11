@@ -1,5 +1,6 @@
 //! towa-broker over a Unix socket, as a node's kanata reaches it. What it answers is tested
 //! with towa-api (crates/towa-api/tests/broker.rs); here, that kanata's interface works.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 use std::time::Duration;
 

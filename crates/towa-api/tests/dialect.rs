@@ -1,6 +1,7 @@
 //! What towa-api relies on from sqlx's Any driver, on SQLite and PostgreSQL
 //! alike: types round-trip, concurrent read-then-write transactions, an
 //! event sequence readers never skip, unique violations told apart.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 use std::sync::Arc;
 

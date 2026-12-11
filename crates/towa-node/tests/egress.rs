@@ -1,6 +1,7 @@
 //! Egress on the node (docs/design/egress.md), with kanata in memory: the configuration from
 //! towa-api, the machines' addresses and clients, grants that expire on the node, the check
 //! from inside the guest, and denials read by cursor.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
 

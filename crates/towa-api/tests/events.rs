@@ -1,5 +1,6 @@
 //! The event stream (SSE): resumed by Last-Event-ID with nothing lost and
 //! nothing twice, across a towa-api restart; ended when the token is revoked.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
 

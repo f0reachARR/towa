@@ -1,0 +1,3 @@
+# Bounds checked on every clippy run (see [workspace.lints.clippy] and scripts/lint.sh).
+too-many-lines-threshold = 100
+cognitive-complexity-threshold = 25

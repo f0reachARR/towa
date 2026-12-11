@@ -1,6 +1,7 @@
 //! towa-api with a towa-node: the desired state reaches the node and the
 //! node's report comes back, across restarts of either side, on SQLite and
 //! PostgreSQL alike.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
 

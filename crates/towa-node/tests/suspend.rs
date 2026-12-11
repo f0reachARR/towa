@@ -1,5 +1,6 @@
 //! Suspend and restore on the fake runtime (stage 1f): the node's side of it, the transitions,
 //! the restore policy and a towa-node restart while suspended.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
 use common::*;

@@ -2,6 +2,7 @@
 //! `sleep`) exist in real images too, so these tests can run on real
 //! runtime classes; only the one marked fake-only depends on the fake's
 //! buffer size.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
 

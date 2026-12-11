@@ -1,4 +1,5 @@
 //! Tokens: the chain, narrowing, delegation, revocation.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
 

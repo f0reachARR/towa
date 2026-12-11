@@ -1,5 +1,6 @@
 //! Stage 2a: Credentials whose value towa holds (ADR 6). Their owners register their own
 //! values; towa-broker gives a value only to a machine the Credential is bound to now.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
 

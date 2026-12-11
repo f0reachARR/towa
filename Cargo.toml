@@ -13,6 +13,9 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 dbg_macro = "warn"
+# Thresholds in clippy.toml; scripts/lint.sh also bounds the length of a source file.
+too_many_lines = "warn"
+cognitive_complexity = "warn"
 
 [profile.release]
 strip = true

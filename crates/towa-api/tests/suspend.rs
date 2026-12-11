@@ -1,6 +1,7 @@
 //! Suspend through towa-api (stage 1f) on the fake stack: the desired state, the restore
 //! policy, what a restore and a cold boot tell, the refusal to connect to a suspended machine,
 //! and the idle suspend that a lease holds off. On SQLite and PostgreSQL.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
 

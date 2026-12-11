@@ -1,6 +1,7 @@
 //! Stage 1e through the API, with a towa-node whose kanata is in memory: egress resources
 //! checked with kanata's library, a machine whose kanata client has its Credential, denials
 //! read into events, a revoked Credential gone from the client, and grants.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
 

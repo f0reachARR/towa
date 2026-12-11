@@ -1,5 +1,6 @@
 //! Webhooks (stage 2e): a project's events, signed, in order, tried again until answered, turned
 //! off after failing too long, and a project admin's only.
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
 
