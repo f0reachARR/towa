@@ -93,7 +93,12 @@ pub async fn lock_root(tx: &mut Tx<'_>, id: &str) -> ApiResult<(String, Vec<Stri
         .fetch_one(&mut **tx)
         .await?
         .get(0);
-    Ok((root, parse(&text)))
+    // Read strictly: an unreadable list would pass for a personal one here, where a binding or
+    // a change of the list is decided.
+    let list = serde_json::from_str(&text).map_err(|_| {
+        ApiError::internal(format!("the list of the machine {root} cannot be read"))
+    })?;
+    Ok((root, list))
 }
 
 /// Whether the caller may operate the machine of this row (`operates`).

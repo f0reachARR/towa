@@ -47,7 +47,7 @@ machine を操作する呼び出しは、Project の役割に加えて、呼び�
 - **書ける Principal**：その Project のメンバーで、無効でない、種類が `machine` でない Principal に限る。
 - **作るとき**：マシンの作成でも `shared_with` を渡せる。省くと空（個人のマシン）になる。Slack や Web のように複数人で使う上位層は、`["project"]` を渡す。共有の一覧と個人の Credential を一緒に渡すと断る（`400`）。
 - **抜けた人**：一覧の Principal が、後から Project を抜けたり無効になったりしても、一覧には残る。その人は Project の役割の確認で止まる。一覧は空にならないので、マシンは共有のままである。
-- **イベント**：変えると `machine.shared_with_changed`（新しい一覧）を出す。
+- **イベント**：変えると、木のマシンごとに `machine.shared_with_changed`（新しい一覧と根の ID）を出す。子のマシンのイベントだけを読む上位層にも、操作できる人が変わったことが届く。同じ一覧を書いても、イベントは出さず、egress の版も上げない。
 - **CLI**：`towa machine share ID [PRINCIPAL ...] [--project]`。何も渡さなければ、一覧を空にする。
 
 人を一覧から外しても、その人がすでに開いている exec や Session の接続は、閉じるまで続く（だから、共有した木は個人に戻さない）。
@@ -84,6 +84,13 @@ alice が親に bob を足そうとすると、`409` で断られる。
 
 - 根か子孫のどれかが個人の Credential を結びつけているマシンの木は、空（個人のマシン）にする。
 - それ以外の木は `["project"]` にし、今までどおり Project の役割で操作できるようにする。
+
+## 防がないこと
+
+共有の木で一覧の人が仕込んだファイルは、commit で Project の Image に残る。
+egress の Principal がその Image から新しい個人のマシンを作ると、仕込まれたものが、個人の Credential と同じマシンに入る。
+commit は Project の member なら誰でもできる操作で、Image を作れること自体は 2f の前と変わらない。
+個人の Credential を使うマシンは、信頼できる Image から作る（マシンの中でログインする段階 2h で、改めて扱う）。
 
 ## 作らないもの
 

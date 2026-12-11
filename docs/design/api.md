@@ -181,7 +181,7 @@ Principal とトークンの作成は、冪等キーの対象にしない。
 
 - **一覧の置き場所**：一覧を持つのは根のマシンだけだが、木のどの行の `machines.shared_with` にも根の一覧の写しを置く。子は作るときに根の一覧を写し、根の一覧を変えるトランザクションは木の行をすべて書き換える。権限の確かめ、egress の組み立て、towa-broker は、マシンの行だけを読めばよい。マシンの応答の `shared_with` も、この欄をそのまま返す。
 - **確かめる場所**：マシンを引く経路（`images::owned`）で、`machines:read` と `egress:grant` 以外のスコープのときに一覧を確かめる。入っていない呼び出し元には、そのマシンを読める（Project で `machines:read` を持つ）なら `403`、読めなければ `404` で答える。`DELETE /v1/machines/{id}` だけは、Project の admin（`projects:admin`）なら一覧に関係なく通す。親と一緒に消える子孫にも、同じ例外が効く。
-- **一覧の変更**：`PUT /v1/machines/{id}/shared-with`（`{"shared_with": [...]}`）。権限の元が egress の Principal であるトークンか、運用者に限る（ほかは `403`）。マシンのトークンの経路には入れていない。子のマシンは `400`、空でない一覧を空にする変更は `409`。応答はマシンで、`machine.shared_with_changed`（`shared_with` と egress の版）を出す。
+- **一覧の変更**：`PUT /v1/machines/{id}/shared-with`（`{"shared_with": [...]}`）。権限の元が egress の Principal であるトークンか、運用者に限る（ほかは `403`）。マシンのトークンの経路には入れていない。子のマシンは `400`、空でない一覧を空にする変更は `409`。応答はマシンで、木のマシンごとに `machine.shared_with_changed`（`shared_with`、egress の版、根の ID）を出す。同じ一覧なら何も変えず、イベントも出さない。
 - **同時の要求**：一覧の変更、egress の欄の変更、子の作成は、どれも egress の版を上げたあと、根の行を更新して押さえ、それから一覧と結びつけを読む。一覧を足す変更と、木のどこかへの個人の Credential の結びつけは、この順番を待つので、両方が通ることはない。組み立ては一覧に従う（共有の木の個人の Credential は配らない）ので、一覧の変更も egress の版を上げる。
 - **`409` の中身**：個人の Credential を結びつけている木に人を足すと、`FAILED_PRECONDITION` の `bound` に、マシン、slot、Credential を並べて返す。忘れ終えたマシンは数えない。
 - **試験**：`crates/towa-api/tests/sharing.rs`。

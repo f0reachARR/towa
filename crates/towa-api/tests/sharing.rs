@@ -627,6 +627,22 @@ async fn a_tree_follows_its_root_and_personal_credentials_keep_it_personal() {
         )
         .await;
         assert_eq!(v["shared_with"], json!([t.carol.id]), "{name}: {v}");
+        // The child's events say so too; the same list again changes nothing, nor tells.
+        let changes = |ev: &Value| {
+            ev["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["kind"] == "machine.shared_with_changed")
+                .count()
+        };
+        let child_events = format!("/v1/events?machine={sc}");
+        let (_, ev) = call(&t.api, alice, Method::GET, &child_events, None).await;
+        assert_eq!(changes(&ev), 1, "{name}: the child's event: {ev}");
+        let (st, v) = t.share(alice, &s1, json!(["carol"])).await;
+        assert_eq!(st, 200, "{name}: the same list: {v}");
+        let (_, ev) = call(&t.api, alice, Method::GET, &child_events, None).await;
+        assert_eq!(changes(&ev), 1, "{name}: no event for no change: {ev}");
         assert_eq!(t.exec(bob, &sc).await, 403, "{name}: bob out of s-1-c");
         assert_eq!(
             t.exec(&t.carol.token, &sc).await,

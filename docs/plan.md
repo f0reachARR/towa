@@ -333,7 +333,7 @@ towa-broker と towa-mcp を先に作り、その上に、マシンの中のエ�
 
 #### 2h：マシンの中での OAuth のログイン
 
-- kanata の `Rewrite`（交換）に答える towa-broker。マシンの中で Claude Code が PKCE のログインと更新を行い、towa-broker が本物のトークンとプレースホルダーを入れ替える。ログインは、個人のマシンなら本人の、共有のマシンなら Project の共有の Credential に入る。
+- kanata の `Rewrite`（交換）に答える towa-broker。マシンの中で Claude Code が PKCE のログインと更新を行い、towa-broker が本物のトークンとプレースホルダーを入れ替える。ログインは、個人のマシンなら本人の、共有のマシンなら Project の共有の Credential に入る。共有の木の commit から作った個人のマシンでログインする場合の扱いも、ここで決める（[マシンを操作できる人](design/sharing.md#防がないこと)）。
 
 #### 2h より後
 

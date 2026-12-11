@@ -54,6 +54,10 @@ pub(super) async fn put_shared_with(
     let version = crate::egress::bump(&mut tx).await?;
     let (_, before) = lock_root(&mut tx, &id).await?;
     let list = resolve(&mut tx, &project, &principal, &asked).await?;
+    if list == before {
+        // Nothing changes: no new egress version, no event (the transaction is dropped).
+        return Ok(axum::Json(machine_json(&r)));
+    }
     if !before.is_empty() && list.is_empty() {
         // Whoever was in it may have left something behind in the tree (an open session, a
         // process) that a personal Credential would serve.
@@ -78,15 +82,25 @@ pub(super) async fn put_shared_with(
     .bind(now_ms())
     .execute(&mut *tx)
     .await?;
-    emit(
-        &mut tx,
-        Some(&project),
-        EventKind::MachineSharedWithChanged,
-        &id,
-        json!({FIELD: list, "version": version}),
-        &caller.actor(),
-    )
-    .await?;
+    // Every machine of the tree: who may operate each changed.
+    let tree: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(TREE))
+        .bind(&id)
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(|t| t.get(0))
+        .collect();
+    for machine in &tree {
+        emit(
+            &mut tx,
+            Some(&project),
+            EventKind::MachineSharedWithChanged,
+            machine,
+            json!({FIELD: list, "version": version, "root": id}),
+            &caller.actor(),
+        )
+        .await?;
+    }
     let m = sqlx::query("SELECT * FROM machines WHERE id = $1")
         .bind(&id)
         .fetch_one(&mut *tx)
