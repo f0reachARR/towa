@@ -12,7 +12,7 @@ use sqlx::Row;
 
 use super::device::Kept;
 use super::oauth::{self, Answer, App, OAuthError, Tokens};
-use super::{Due, Run, TokenState, refresh_token_aad};
+use super::{Due, Failure, Run, TokenState, refresh_token_aad};
 use crate::db::now_ms;
 use crate::events::{Actor, EventKind, emit};
 
@@ -47,10 +47,10 @@ pub async fn run(run: &Run, credential: &str) -> anyhow::Result<()> {
     };
     let Some(sealed) = &l.refresh_token else {
         // Nothing to refresh with: due at the access token's expiry, to say so.
-        return expired(run, &l, "no refresh token").await;
+        return expired(run, &l, Failure::NoRefreshToken.as_str()).await;
     };
     let Some(app) = App::load(&run.db.pool, &l.app).await? else {
-        return failed(run, &l, "the OAuth App is gone").await;
+        return failed(run, &l, Failure::AppGone.as_str()).await;
     };
     let Some(refresh_token) = run
         .broker
@@ -60,7 +60,7 @@ pub async fn run(run: &Run, credential: &str) -> anyhow::Result<()> {
         .and_then(|b| String::from_utf8(b).ok())
     else {
         // The key may come back (towa-broker's keys replaced): tried again.
-        return failed(run, &l, "the refresh token does not open").await;
+        return failed(run, &l, Failure::RefreshTokenSealed.as_str()).await;
     };
     let Some(lease_until) = run.renew(Due::Refresh, &l.credential).await? else {
         return Ok(());

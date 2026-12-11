@@ -95,6 +95,28 @@ crate::str_enum! {
 }
 
 crate::str_enum! {
+    /// Why towa ended a login or stopped refreshing it, as its `error` says (the server's own
+    /// refusals are its OAuth error codes instead).
+    pub enum Failure {
+        AppGone = "the OAuth App is gone",
+        DeviceCodeSealed = "the device code does not open",
+        RefreshTokenSealed = "the refresh token does not open",
+        NoRefreshToken = "no refresh token",
+        CredentialRevoked = "the Credential was revoked or is another slot's",
+        SlotGone = "the OAuth App's slot or field is not in the egress rulesets",
+        /// Read again at completion: the starter's principal is no more.
+        StarterGone = "the login's starter is gone",
+        /// The starter's principal (or its token's holder) was disabled.
+        StarterDisabled = "the login's starter is disabled",
+        /// A login again whose starter is neither the Credential's owner nor an operator now.
+        NotOwner = "the login's starter may no longer replace the Credential",
+        ProjectGone = "the project is gone",
+        /// A shared Credential's login whose starter is no longer the project's admin.
+        NotAdmin = "the login's starter is no longer the project's admin",
+    }
+}
+
+crate::str_enum! {
     /// Whether a Credential's login still refreshes (`credential_logins.state`).
     pub enum TokenState {
         Active = "active",

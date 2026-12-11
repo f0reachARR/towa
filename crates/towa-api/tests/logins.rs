@@ -16,6 +16,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use sqlx::Row;
 use towa_api::broker::{Refusal, Resolved, resolve};
+use towa_api::logins::Failure;
 
 const CLIENT_ID: &str = "Iv1.towa-test";
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -1368,10 +1369,7 @@ async fn standing_is_read_again_when_a_login_completes() {
         let (state, row) = w.approved(&l).await;
         assert_eq!(state, "failed", "{name}: {row}");
         assert!(row["credential"].is_null(), "{name}: {row}");
-        assert!(
-            row["error"].as_str().unwrap().contains("admin"),
-            "{name}: {row}"
-        );
+        assert_eq!(row["error"], Failure::NotAdmin.as_str(), "{name}: {row}");
         assert_eq!(
             row["user_code"], "",
             "{name}: the code goes with a failed login too"
@@ -1401,6 +1399,7 @@ async fn standing_is_read_again_when_a_login_completes() {
         w.role(&w.carol, "member").await;
         let (state, row) = w.approved(&l).await;
         assert_eq!(state, "failed", "{name}: {row}");
+        assert_eq!(row["error"], Failure::NotAdmin.as_str(), "{name}: {row}");
         w.role(&w.carol, "admin").await;
         let l = w.login(&w.carol, "c5", again.clone()).await;
         let (state, _) = w.approved(&l).await;
@@ -1430,8 +1429,9 @@ async fn standing_is_read_again_when_a_login_completes() {
         for l in [l, again] {
             let (state, row) = w.approved(&l).await;
             assert_eq!(state, "failed", "{name}: {row}");
-            assert!(
-                row["error"].as_str().unwrap().contains("disabled"),
+            assert_eq!(
+                row["error"],
+                Failure::StarterDisabled.as_str(),
                 "{name}: {row}"
             );
         }

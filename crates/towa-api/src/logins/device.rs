@@ -7,7 +7,9 @@ use serde_json::json;
 use sqlx::Row;
 
 use super::oauth::{self, Answer, App, OAuthError, Tokens};
-use super::{Due, LoginState, Run, TokenState, device_code_aad, refresh_at, refresh_token_aad};
+use super::{
+    Due, Failure, LoginState, Run, TokenState, device_code_aad, refresh_at, refresh_token_aad,
+};
 use crate::auth::Role;
 use crate::db::{Tx, now_ms};
 use crate::events::{Actor, EventKind, emit};
@@ -67,7 +69,7 @@ pub async fn poll(run: &Run, id: &str) -> anyhow::Result<()> {
         return finish(run, &l, LoginState::Expired, None).await;
     }
     let Some(app) = App::load(&run.db.pool, &l.app).await? else {
-        return finish(run, &l, LoginState::Failed, Some("the OAuth App is gone")).await;
+        return finish(run, &l, LoginState::Failed, Some(Failure::AppGone.as_str())).await;
     };
     let Some(device_code) = l
         .device_code
@@ -79,7 +81,7 @@ pub async fn poll(run: &Run, id: &str) -> anyhow::Result<()> {
             run,
             &l,
             LoginState::Failed,
-            Some("the device code does not open"),
+            Some(Failure::DeviceCodeSealed.as_str()),
         )
         .await;
     };
@@ -224,12 +226,12 @@ async fn complete(run: &Run, l: &Login, tokens: &Tokens) -> anyhow::Result<()> {
             .map(App::from_row)
     else {
         drop(tx);
-        return finish(run, l, LoginState::Failed, Some("the OAuth App is gone")).await;
+        return finish(run, l, LoginState::Failed, Some(Failure::AppGone.as_str())).await;
     };
     let app = &app;
     if let Some(why) = standing(&mut tx, l).await? {
         drop(tx);
-        return finish(run, l, LoginState::Failed, Some(why)).await;
+        return finish(run, l, LoginState::Failed, Some(why.as_str())).await;
     }
     // A new Credential queues behind the writers that delete what it names, as one made with
     // its value does (api::egress::credentials).
@@ -249,10 +251,10 @@ async fn complete(run: &Run, l: &Login, tokens: &Tokens) -> anyhow::Result<()> {
         // The Credential cannot take it (revoked, or its slot is gone): the login fails.
         drop(tx);
         let why = match &l.credential {
-            Some(_) => "the Credential was revoked or is another slot's",
-            None => "the OAuth App's slot or field is not in the egress rulesets",
+            Some(_) => Failure::CredentialRevoked,
+            None => Failure::SlotGone,
         };
-        return finish(run, l, LoginState::Failed, Some(why)).await;
+        return finish(run, l, LoginState::Failed, Some(why.as_str())).await;
     };
     sqlx::query("UPDATE logins SET credential = $1 WHERE id = $2")
         .bind(&credential)
@@ -291,7 +293,7 @@ async fn complete(run: &Run, l: &Login, tokens: &Tokens) -> anyhow::Result<()> {
 /// project, the project still there and the starter still its admin (an operator has every
 /// role); for a login again, the starter still the Credential's owner or an operator. Why not,
 /// if not.
-async fn standing(tx: &mut Tx<'_>, l: &Login) -> anyhow::Result<Option<&'static str>> {
+async fn standing(tx: &mut Tx<'_>, l: &Login) -> anyhow::Result<Option<Failure>> {
     let holder = l.actor.holder.as_deref().unwrap_or_default();
     let rows =
         sqlx::query("SELECT id, operator, disabled FROM principals WHERE id = $1 OR id = $2")
@@ -304,14 +306,14 @@ async fn standing(tx: &mut Tx<'_>, l: &Login) -> anyhow::Result<Option<&'static 
         .find(|r| r.get::<String, _>(0) == l.authority())
         .map(|r| r.get::<i64, _>(1) != 0);
     let Some(operator) = operator else {
-        return Ok(Some("the login's starter is gone"));
+        return Ok(Some(Failure::StarterGone));
     };
     let enabled = |id: &str| {
         rows.iter()
             .any(|r| r.get::<String, _>(0) == id && r.get::<i64, _>(2) == 0)
     };
     if !enabled(l.authority()) || !enabled(holder) {
-        return Ok(Some("the login's starter is disabled"));
+        return Ok(Some(Failure::StarterDisabled));
     }
     // A login again: the Credential's own project (a revoked or missing one fails later).
     let project = match &l.credential {
@@ -324,9 +326,7 @@ async fn standing(tx: &mut Tx<'_>, l: &Login) -> anyhow::Result<Option<&'static 
                 return Ok(None);
             };
             if !operator && r.get::<String, _>(0) != l.authority() {
-                return Ok(Some(
-                    "the login's starter may no longer replace the Credential",
-                ));
+                return Ok(Some(Failure::NotOwner));
             }
             r.get::<Option<String>, _>(1)
         }
@@ -341,7 +341,7 @@ async fn standing(tx: &mut Tx<'_>, l: &Login) -> anyhow::Result<Option<&'static 
         .await?
         .is_none()
     {
-        return Ok(Some("the project is gone"));
+        return Ok(Some(Failure::ProjectGone));
     }
     let admin = sqlx::query("SELECT role FROM members WHERE project = $1 AND principal = $2")
         .bind(&project)
@@ -350,7 +350,7 @@ async fn standing(tx: &mut Tx<'_>, l: &Login) -> anyhow::Result<Option<&'static 
         .await?
         .is_some_and(|r| Role::parse(&r.get::<String, _>(0)) == Some(Role::Admin));
     if !operator && !admin {
-        return Ok(Some("the login's starter is no longer the project's admin"));
+        return Ok(Some(Failure::NotAdmin));
     }
     Ok(None)
 }
