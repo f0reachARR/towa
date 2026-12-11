@@ -156,87 +156,13 @@ impl Node {
         self.validate_shape(&spec)?;
         let mut st = self.state();
         let existing = st.store.machine(&spec.id).map_err(internal)?;
-        let mut deleted = false;
-        match &existing {
-            None => {
-                if spec.desired() == DesiredState::Deleted {
-                    // Nothing to delete: record the tombstone right away.
-                    deleted = true;
-                } else {
-                    check_image(&st, &spec)?;
-                    self.check_image_class(&st, &spec)?;
-                }
-            }
-            Some(r) => {
-                if spec.generation < r.generation() {
-                    return Err(err(
-                        ErrorKind::StaleGeneration,
-                        "a newer declaration was accepted",
-                    )
-                    .with("accepted_generation", r.generation().to_string()));
-                }
-                if spec.generation == r.generation() {
-                    if r.spec == spec
-                        || (r.spec.desired() == DesiredState::Deleted
-                            && spec.desired() == DesiredState::Deleted)
-                    {
-                        return Ok(r.generation());
-                    }
-                    return Err(err(
-                        ErrorKind::AlreadyExists,
-                        "a different declaration has this generation",
-                    )
-                    .with("accepted_generation", r.generation().to_string()));
-                }
-                if r.deleted {
-                    if spec.desired() != DesiredState::Deleted {
-                        return Err(err(
-                            ErrorKind::InvalidSpec,
-                            "the machine was deleted; forget it before reusing the id",
-                        ));
-                    }
-                    deleted = true;
-                } else if spec.desired() != DesiredState::Deleted {
-                    // The disk is made at its size once; growing it later
-                    // would mean touching a filesystem the tenant wrote.
-                    let disk = |s: &MachineSpec| s.resources.map(|r| r.disk_bytes);
-                    for (field, same) in [
-                        ("runtime_class", r.spec.runtime_class == spec.runtime_class),
-                        ("image_id", r.spec.image_id == spec.image_id),
-                        ("resources.disk_bytes", disk(&r.spec) == disk(&spec)),
-                    ] {
-                        if !same {
-                            return Err(err(ErrorKind::InvalidSpec, "this field cannot change")
-                                .with("field", field));
-                        }
-                    }
-                    // Resources and network change only while the machine is
-                    // declared stopped and is not running, so a running
-                    // machine never reports a generation it does not run with.
-                    let phase = st
-                        .statuses
-                        .get(&spec.id)
-                        .map(|s| s.phase())
-                        .unwrap_or(Phase::Absent);
-                    // Not while suspended either: the image holds the old resources until the
-                    // declaration to stop it has discarded it.
-                    let stopped = r.spec.desired() == DesiredState::Stopped
-                        && matches!(phase, Phase::Stopped | Phase::Absent);
-                    for (field, same) in [
-                        ("resources", r.spec.resources == spec.resources),
-                        ("network", r.spec.network == spec.network),
-                    ] {
-                        if !same && !stopped {
-                            return Err(err(
-                                ErrorKind::InvalidSpec,
-                                "stop the machine before changing this field",
-                            )
-                            .with("field", field));
-                        }
-                    }
-                }
-            }
-        }
+        let deleted = match &existing {
+            None => self.declared_new(&st, &spec)?,
+            Some(r) => match declared_again(&st, r, &spec)? {
+                Declared::Same(generation) => return Ok(generation),
+                Declared::Newer { deleted } => deleted,
+            },
+        };
 
         // A deletion keeps what is needed to find the machine.
         let mut spec = spec;
@@ -283,6 +209,18 @@ impl Node {
         }
         self.inner.machines_changed.notify_waiters();
         Ok(generation)
+    }
+
+    /// The declaration of a machine the node has no record of. Whether it is a tombstone at
+    /// once.
+    fn declared_new(&self, st: &State, spec: &MachineSpec) -> Result<bool, ErrorDetail> {
+        if spec.desired() == DesiredState::Deleted {
+            // Nothing to delete: record the tombstone right away.
+            return Ok(true);
+        }
+        check_image(st, spec)?;
+        self.check_image_class(st, spec)?;
+        Ok(false)
     }
 
     pub fn forget_machine(&self, id: &str) -> Result<(), ErrorDetail> {
@@ -423,4 +361,97 @@ fn check_image(st: &State, spec: &MachineSpec) -> Result<(), ErrorDetail> {
         _ => Err(err(ErrorKind::ImageNotFound, "the node has no such image")
             .with("image_id", spec.image_id.clone())),
     }
+}
+
+/// What a declaration is to the record of the machine it names.
+enum Declared {
+    /// The accepted declaration again: nothing changes.
+    Same(u64),
+    /// A newer one, and whether the machine is a tombstone with it.
+    Newer { deleted: bool },
+}
+
+/// A declaration of a machine the node has a record of: the same again, or a newer one that
+/// may change what it changes.
+fn declared_again(
+    st: &State,
+    r: &MachineRecord,
+    spec: &MachineSpec,
+) -> Result<Declared, ErrorDetail> {
+    if spec.generation < r.generation() {
+        return Err(err(
+            ErrorKind::StaleGeneration,
+            "a newer declaration was accepted",
+        )
+        .with("accepted_generation", r.generation().to_string()));
+    }
+    if spec.generation == r.generation() {
+        if r.spec == *spec
+            || (r.spec.desired() == DesiredState::Deleted
+                && spec.desired() == DesiredState::Deleted)
+        {
+            return Ok(Declared::Same(r.generation()));
+        }
+        return Err(err(
+            ErrorKind::AlreadyExists,
+            "a different declaration has this generation",
+        )
+        .with("accepted_generation", r.generation().to_string()));
+    }
+    if r.deleted {
+        if spec.desired() != DesiredState::Deleted {
+            return Err(err(
+                ErrorKind::InvalidSpec,
+                "the machine was deleted; forget it before reusing the id",
+            ));
+        }
+        return Ok(Declared::Newer { deleted: true });
+    }
+    if spec.desired() != DesiredState::Deleted {
+        check_change(st, r, spec)?;
+    }
+    Ok(Declared::Newer { deleted: false })
+}
+
+/// The fields a newer declaration of a machine that is not deleted may change, and when.
+fn check_change(st: &State, r: &MachineRecord, spec: &MachineSpec) -> Result<(), ErrorDetail> {
+    // The disk is made at its size once; growing it later
+    // would mean touching a filesystem the tenant wrote.
+    let disk = |s: &MachineSpec| s.resources.map(|r| r.disk_bytes);
+    for (field, same) in [
+        ("runtime_class", r.spec.runtime_class == spec.runtime_class),
+        ("image_id", r.spec.image_id == spec.image_id),
+        ("resources.disk_bytes", disk(&r.spec) == disk(spec)),
+    ] {
+        if !same {
+            return Err(
+                err(ErrorKind::InvalidSpec, "this field cannot change").with("field", field)
+            );
+        }
+    }
+    // Resources and network change only while the machine is
+    // declared stopped and is not running, so a running
+    // machine never reports a generation it does not run with.
+    let phase = st
+        .statuses
+        .get(&spec.id)
+        .map(|s| s.phase())
+        .unwrap_or(Phase::Absent);
+    // Not while suspended either: the image holds the old resources until the
+    // declaration to stop it has discarded it.
+    let stopped = r.spec.desired() == DesiredState::Stopped
+        && matches!(phase, Phase::Stopped | Phase::Absent);
+    for (field, same) in [
+        ("resources", r.spec.resources == spec.resources),
+        ("network", r.spec.network == spec.network),
+    ] {
+        if !same && !stopped {
+            return Err(err(
+                ErrorKind::InvalidSpec,
+                "stop the machine before changing this field",
+            )
+            .with("field", field));
+        }
+    }
+    Ok(())
 }
