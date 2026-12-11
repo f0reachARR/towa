@@ -380,7 +380,7 @@ async fn replace(
     // The lease goes too: a refresh under way cannot write the tokens this replaced.
     let n = sqlx::query(
         "UPDATE credential_logins SET app = $1, refresh_token = $2, access_expires_ms = $3, refresh_ms = $4, \
-         state = $5, attempts = 0, last_error = NULL, lease_until_ms = 0, lease_owner = NULL, updated_ms = $6 \
+         state = $5, attempts = 0, last_error = NULL, failing_ms = NULL, lease_until_ms = 0, lease_owner = NULL, updated_ms = $6 \
          WHERE credential = $7",
     )
     .bind(&app.name)

@@ -51,12 +51,12 @@ towa-api が行えば、`device_code` はマシンに入らない。
   冪等キーを同じにした送り直しは、上限にあっても最初の応答を返す。
 - **マシンのトークン**：ログインを始められない（`403`）。マシンの中のエージェントは、人の代わりにログインできない。
 - **CLI**：`towa credential login APP [--project P] [--credential ID]` は、コードと URL を表示し、完了まで `GET /v1/logins/{id}` を読んで待つ。
-- **イベント**：`credential.login_started`、`credential.login_completed`（Credential の ID）、`credential.login_failed`（理由）。新しい Credential を作る完了は、`credential.created` も出す。更新できなくなると `credential.login_expired` を出す。個人のログインのイベントは、Project を持たない。
+- **イベント**：`credential.login_started`、`credential.login_completed`（Credential の ID）、`credential.login_failed`（理由）。新しい Credential を作る完了は、`credential.created` も出す。更新できなくなると `credential.login_expired` を出す。更新の失敗が続いたままアクセストークンの期限が過ぎると `credential.login_refresh_failing`（OAuth App、最後の誤り、期限）を、その後に更新できると `credential.login_recovered` を、それぞれ一度だけ出す。個人のログインのイベントは、Project を持たない。
 
 ## 保管
 
 - **値**：アクセストークンは、今までの Credential の値（`credential_values`）に、slot の field として入れる。towa-broker の `Resolve` は、今までどおりこれを返す。
-- **ログインの状態**：`credential_logins` の表に、Credential ごとに一行置く。OAuth App の名前、refresh token（封じて置く）、アクセストークンの期限、更新の失敗の記録、更新の借用を持つ。
+- **ログインの状態**：`credential_logins` の表に、Credential ごとに一行置く。OAuth App の名前、refresh token（封じて置く）、アクセストークンの期限、更新の失敗の記録（回数、最後の誤り、`credential.login_refresh_failing` を出した時刻 `failing_ms`）、更新の借用を持つ。
 - **封**：refresh token と `device_code` の封の関連データには、行の ID を含める。別の行に移しても開かない。
 
 ## 更新
@@ -66,10 +66,19 @@ towa-api が行えば、`device_code` はマシンに入らない。
 - **一つずつ**：複数の towa-api が動いていても、Credential ごとに借用（60 秒）を持つ一つだけが更新する。Webhook の送信と同じ形である。
 - **期限のないトークン**：応答に `expires_in` がなければ（GitHub の OAuth App）、更新しない。
 - **失敗**：
-  - 一時的な失敗（応答がない、`5xx`）は、間隔を倍にしながら試し直す。
-    試し直しはアクセストークンの期限より後にはせず、期限の時刻の試し直しも失敗すると、ログインを `expired` にし、`credential.login_expired` を一度だけ出す。
-    したがって、トークンの相手が `refresh_before_secs` より長く応答しないと、ログインは終わり、ログインし直しが要る。
+  - 一時的な失敗は、ログインを終わらせない。
+    応答がない、`429`、`5xx`、refresh token の封が今は開かない（towa-broker の鍵の入れ替え）、OAuth App がない、のどれも一時的な失敗とし、間隔を倍にしながら（上限 `max_backoff_secs`）、更新できるまで試し直す。
+    DB が答えないときは、失敗を書けないので、行はそのままで次の周期（0.5 秒後）に試し直す。
+    期限の前は、試し直しを期限より後にしない。
+    トークンの相手や towa-api の外への通信が短いあいだ止まっただけで、すべてのログインが終わってはならないためである。
+  - 失敗が続いたままアクセストークンの期限が過ぎると、towa-broker は値を返さない（理由 `login-expired`）。
+    ログインは `active` のまま試し直しを続け、`credential.login_refresh_failing` を一度だけ出す。
+    更新に成功するまで、二度は出さない。
+    出したことは行の `failing_ms` に残すので、towa-api を起こし直しても、複数の towa-api が動いていても、一度だけである。
+    期限の後に初めて試す場合（towa-api や DB が期限をまたいで止まっていた場合）も同じである。
+  - その後に更新に成功すると、値を返すようになり、`credential.login_recovered` を一度だけ出す。
   - refresh token が使えない（`bad_refresh_token` など）と分かったら、ログインを `expired` にし、`credential.login_expired` を出す。アクセストークンの期限が過ぎたら、towa-broker は値を返さない（理由 `login-expired`）。ログインし直せば戻る。
+- **ログインが終わるとき**：更新でログインを `expired` にするのは、トークンの相手が refresh token を断ったとき（下の「定まった断り」）と、refresh token がなく期限が来たときだけである。
 - **towa-broker の答え**：値に `expires_at`（アクセストークンの期限）を付ける。kanata は、期限の 60 秒前より後には値をキャッシュしない。`ttl` も、期限までの時間より長くしない。
 
 ### 答えを失うとき
@@ -103,7 +112,7 @@ allow_http = false         # OAuth App のエンドポイントに http を許�
 refresh_before_secs = 600  # 期限の何秒前から更新するか
 slow_down_secs = 5         # slow_down で延ばす秒数
 timeout_secs = 10          # 一回の問い合わせの時間（上限 25 秒）
-max_backoff_secs = 300     # 更新の試し直しの間隔の上限
+max_backoff_secs = 300     # 更新の試し直しの間隔の上限（上限 1 時間）
 ```
 
 towa-api に `[broker]` がなければ、ログインは始められず（`400`）、常駐の処理も何もしない。
@@ -125,7 +134,7 @@ towa-api に `[broker]` がなければ、ログインは始められず（`400`
 - **借用の確かめ**：問い合わせの直前に、借用をまだ持っているかを確かめて延ばす。持っていなければ問い合わせない。借用を取るときは、行がまだ問い合わせの時刻に来ていることも条件にする（別の towa-api が終えた直後の行を、すぐに問い合わせない）。
 - **止めるとき**：towa-api が止まるときは、新しく借用を取らず、問い合わせ中のものが書き終わるのを待つ（問い合わせの時間と 10 秒まで）。
 - **refresh token のないトークン**：期限はあるが refresh token がないときは、期限の時刻にログインを `expired` にし、`credential.login_expired` を出す。
-- **定まった断り**：更新の応答の OAuth の誤り（`error`）は、`temporarily_unavailable` と `slow_down` を除いて、すべて refresh token が使えないことを表すとみなす。応答がない、`429`、`5xx`、OAuth の応答として読めない本文は、一時的な失敗とする。GitHub は誤りを `200` で返すので、状態コードでは分けない。
+- **定まった断り**：更新の応答の OAuth の誤り（`error`）は、`temporarily_unavailable` と `slow_down` を除いて、すべて refresh token が使えないことを表すとみなす。応答がない、`429`、`5xx`、OAuth の応答として読めない本文は、一時的な失敗とし、ログインを終わらせない。GitHub は誤りを `200` で返すので、状態コードでは分けない。
 - **device flow の問い合わせの失敗**：応答がない、`5xx` は、間隔を空けて問い合わせ直し、コードの期限まで続ける。`authorization_pending`、`slow_down`、`access_denied`、`expired_token`、`temporarily_unavailable` のほかの誤りは、ログインを `failed` にする。
 - **ログインを始めるときの失敗**：device authorization のエンドポイントが断るか応答しないと、`502`（`UPSTREAM_FAILED`）で答え、ログインを作らない。
 - **共有のログインを断る形**：Project を読める人（member など）で admin でない人には `403`、Project を読めない人には `404` で答える。
@@ -162,7 +171,8 @@ kanata は、値を towa-broker の答えの `ttl` のあいだキャッシュ�
 値と期限は `broker::resolve` で読む。
 同じ DB に二つ目の常駐の処理を動かし、同じ refresh token で二度更新しないこと（二度更新すると、ログインが `expired` になる）も確かめる。
 応答の遅い途中のログインを 15 つ置いても、device flow の問い合わせが同時に 4 を超えず、更新が続くことと、途中のログインの上限も確かめる。
-完了の時点の確かめ（admin でなくなった人、無効にされた人、運用者）と、更新の失敗が期限まで続いたときの `expired` も確かめる。
+完了の時点の確かめ（admin でなくなった人、無効にされた人、運用者）も確かめる。
+更新の失敗が期限を過ぎて続いてもログインが `active` のままで、`credential.login_refresh_failing` が一度だけ出て、相手が答えるようになると値が戻り `credential.login_recovered` が一度だけ出ること（二つ目の常駐の処理を動かしたまま）と、そのあいだの定まった断りでは `expired` になることも確かめる。
 `crates/towa-broker/tests/transport.rs` は、`expires_at` と、期限で縮めた `ttl` が kanata への答えに載ることを確かめる。
 sagit の `scripts/e2e/2c.sh` は、偽の GitHub に向けた OAuth App で `towa credential login` を行い、マシンの中から本物のトークンを持たずに上流に送り、更新の後に新しいトークンが届くことを確かめる。
 ただし、トークンの寿命（30 秒）は kanata の期限の余裕（60 秒）より短いので、kanata は値をキャッシュしない。期限で縮めた `ttl` は、`crates/towa-broker/tests/transport.rs` だけが確かめる。

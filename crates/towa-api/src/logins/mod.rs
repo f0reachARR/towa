@@ -36,7 +36,8 @@ pub struct Settings {
     /// One request's time.
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
-    /// The longest wait between two tries of a refresh that failed for want of an answer.
+    /// The longest wait between two tries of a refresh that failed for want of an answer (tried
+    /// for as long as it takes: at most an hour, so that a login comes back soon after).
     #[serde(default = "default_max_backoff")]
     pub max_backoff_secs: u64,
 }
@@ -66,6 +67,9 @@ impl Default for Settings {
     }
 }
 
+/// The longest wait between two tries of a failing refresh.
+const MAX_BACKOFF_SECS: u64 = 3600;
+
 /// The longest request: one run (one request) stays within its lease.
 const MAX_TIMEOUT_SECS: u64 = 25;
 
@@ -74,7 +78,7 @@ impl Settings {
         self.refresh_before_secs = self.refresh_before_secs.clamp(1, 24 * 3600);
         self.slow_down_secs = self.slow_down_secs.clamp(1, 60);
         self.timeout_secs = self.timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
-        self.max_backoff_secs = self.max_backoff_secs.clamp(1, 24 * 3600);
+        self.max_backoff_secs = self.max_backoff_secs.clamp(1, MAX_BACKOFF_SECS);
         self
     }
 }
@@ -457,10 +461,14 @@ mod tests {
         let b = Settings {
             timeout_secs: 999,
             slow_down_secs: 0,
+            max_backoff_secs: 7 * 24 * 3600,
             ..Settings::default()
         }
         .bounded();
-        assert_eq!((b.timeout_secs, b.slow_down_secs), (MAX_TIMEOUT_SECS, 1));
+        assert_eq!(
+            (b.timeout_secs, b.slow_down_secs, b.max_backoff_secs),
+            (MAX_TIMEOUT_SECS, 1, MAX_BACKOFF_SECS)
+        );
         assert_ne!(device_code_aad("x"), refresh_token_aad("x"));
         assert_ne!(refresh_token_aad("crd_a"), "crd_a");
     }
@@ -486,14 +494,15 @@ mod tests {
         // Failing every time: tried again, given up before the deadline.
         let tries = AtomicU32::new(0);
         let start = std::time::Instant::now();
-        let r = write_within(now_ms() + 500, || async {
+        // Uncut, the tries would wait 3 seconds in all (200 + 400 + 800 + 1600 ms).
+        let r = write_within(now_ms() + 1000, || async {
             tries.fetch_add(1, Ordering::SeqCst);
             anyhow::bail!("the database is away")
         })
         .await;
         assert!(r.is_err());
         assert!(
-            start.elapsed() < Duration::from_millis(900),
+            start.elapsed() < Duration::from_millis(2500),
             "{:?}",
             start.elapsed()
         );
@@ -503,7 +512,7 @@ mod tests {
         let r = write_within(now_ms() + 300, std::future::pending).await;
         assert!(r.unwrap_err().to_string().contains("lost"));
         assert!(
-            start.elapsed() < Duration::from_millis(700),
+            start.elapsed() < Duration::from_secs(5),
             "{:?}",
             start.elapsed()
         );

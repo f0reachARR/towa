@@ -21,6 +21,11 @@ crate::str_enum! {
         CredentialLoginExpired = "credential.login_expired",
         /// A login ended without a token: denied, its code expired, or refused otherwise.
         CredentialLoginFailed = "credential.login_failed",
+        /// A refresh succeeded after `credential.login_refresh_failing`: the value is given again.
+        CredentialLoginRecovered = "credential.login_recovered",
+        /// The access token expired while its refreshes failed for want of an answer: no value
+        /// until one succeeds (still tried), once until then.
+        CredentialLoginRefreshFailing = "credential.login_refresh_failing",
         CredentialLoginStarted = "credential.login_started",
         CredentialRevoked = "credential.revoked",
         EgressDenialsLost = "egress.denials_lost",

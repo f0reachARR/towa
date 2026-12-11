@@ -377,6 +377,12 @@ CREATE TABLE credential_logins (
 );
 CREATE INDEX credential_logins_due ON credential_logins (state, refresh_ms);
 "#,
+    // Stage 2g: refreshes failing past the access token's expiry end no login; `failing_ms`
+    // is when `credential.login_refresh_failing` was emitted (none: not since the last
+    // refresh), so that it is emitted once across restarts and towa-api.
+    r#"
+ALTER TABLE credential_logins ADD COLUMN failing_ms BIGINT;
+"#,
 ];
 
 pub fn now_ms() -> i64 {

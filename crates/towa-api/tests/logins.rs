@@ -1514,51 +1514,153 @@ async fn pending_logins_are_capped_and_do_not_hold_back_refreshes() {
     }
 }
 
+impl World {
+    /// Waits until `n` events of `kind` are written: them.
+    async fn until_events(&self, kind: &str, n: usize) -> Vec<(Option<String>, Value)> {
+        let start = Instant::now();
+        loop {
+            let e = self.events(kind).await;
+            if e.len() >= n {
+                return e;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "{kind}: {} of {n}",
+                e.len()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The Credential's login row: state, last error, access token's expiry, next refresh,
+    /// `failing_ms`.
+    async fn token_row(
+        &self,
+        cred: &str,
+    ) -> (String, Option<String>, i64, Option<i64>, Option<i64>) {
+        let r = sqlx::query(
+            "SELECT state, last_error, access_expires_ms, refresh_ms, failing_ms FROM credential_logins \
+             WHERE credential = $1",
+        )
+        .bind(cred)
+        .fetch_one(&self.api.db.pool)
+        .await
+        .unwrap();
+        (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4))
+    }
+}
+
 #[tokio::test]
-async fn refreshes_that_fail_until_the_token_expires_expire_the_login() {
+async fn refreshes_failing_past_the_expiry_end_no_login_and_it_recovers() {
+    const FAILING: &str = "credential.login_refresh_failing";
+    const RECOVERED: &str = "credential.login_recovered";
+    const EXPIRED: &str = "credential.login_expired";
     for (name, db, _d) in common::dbs().await {
         let w = World::start(db, Some(4)).await;
         let api = &w.api;
+        // A second towa-api's loop on the same database: each event still once.
+        let second =
+            towa_api::logins::spawn(api.db.clone(), test_logins(), Some(Arc::new(test_broker())));
         let l = w.login(&w.alice, "l1", json!({"app": "github"})).await;
         let (state, row) = w.approved(&l).await;
         assert_eq!(state, "completed", "{name}: {row}");
         let cred = row["credential"].as_str().unwrap().to_owned();
-        // No answer from now on: tried again until the access token expires, then no more.
+        let (a1, _) = w.machine(&w.alice, "m1", &cred).await;
+        let (first, _) = value_for(api, &cred, &a1).await.unwrap();
+
+        // シナリオ: 更新の相手が答えないあいだも、ログインは終わらない
         w.gh.set(|g| g.mode = RefreshMode::Fail);
+        let failing = w.until_events(FAILING, 1).await;
+        assert_eq!(failing[0].0, None, "{name}: personal");
+        assert_eq!(failing[0].1["error"], "answered 500", "{name}");
+        assert_eq!(failing[0].1["app"], "github", "{name}");
+        let (state, error, expires, next, failing_ms) = w.token_row(&cred).await;
+        assert_eq!(state, "active", "{name}");
+        assert_eq!(error.as_deref(), Some("answered 500"), "{name}");
+        assert_eq!(failing[0].1["access_expires_ms"], expires, "{name}");
+        assert!(
+            towa_api::db::now_ms() >= expires,
+            "{name}: not before the expiry"
+        );
+        assert!(next.is_some() && failing_ms.is_some(), "{name}");
+        // Past the expiry: no value, still tried, and the event not again.
+        assert_eq!(
+            value_for(api, &cred, &a1).await,
+            Err(Refusal::LoginExpired),
+            "{name}"
+        );
+        let tries = w.gh.get(|g| g.refreshes);
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(
+            w.gh.get(|g| g.refreshes) > tries,
+            "{name}: not tried again past the expiry"
+        );
+        assert_eq!(w.events(FAILING).await.len(), 1, "{name}: once");
+        assert!(w.events(EXPIRED).await.is_empty(), "{name}");
+        assert!(w.events(RECOVERED).await.is_empty(), "{name}");
+        let (_, c) = api
+            .call(
+                &w.alice.token,
+                Method::GET,
+                &format!("/v1/credentials/{cred}"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(c["login"]["state"], "active", "{name}: {c}");
+
+        // The endpoint answers again: refreshed, the value given again, recovered once.
+        w.gh.set(|g| g.mode = RefreshMode::Rotate);
+        let (token, _) = until_value(api, &cred, &a1, "given again", |v| v.is_ok())
+            .await
+            .unwrap();
+        assert_ne!(token, first, "{name}");
+        let recovered = w.until_events(RECOVERED, 1).await;
+        assert_eq!(recovered[0].0, None, "{name}");
+        assert_eq!(recovered[0].1["app"], "github", "{name}");
+        let (state, error, _, _, failing_ms) = w.token_row(&cred).await;
+        assert_eq!(
+            (state.as_str(), error, failing_ms),
+            ("active", None, None),
+            "{name}"
+        );
+        // Refreshed again (every 2 seconds) without another event.
+        let tries = w.gh.get(|g| g.refreshes);
         let start = Instant::now();
-        while w.events("credential.login_expired").await.is_empty() {
+        while w.gh.get(|g| g.refreshes) < tries + 2 {
             assert!(
                 start.elapsed() < Duration::from_secs(15),
-                "{name}: never expired"
+                "{name}: not refreshed"
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let r = sqlx::query(
-            "SELECT state, last_error, access_expires_ms, refresh_ms FROM credential_logins WHERE credential = $1",
-        )
-        .bind(&cred)
-        .fetch_one(&api.db.pool)
-        .await
-        .unwrap();
-        assert_eq!(r.get::<String, _>(0), "expired", "{name}");
-        assert_eq!(
-            r.get::<Option<String>, _>(1).as_deref(),
-            Some("answered 500"),
-            "{name}"
-        );
-        // Not before the access token's expiry.
-        assert!(towa_api::db::now_ms() >= r.get::<i64, _>(2), "{name}");
-        assert!(r.get::<Option<i64>, _>(3).is_none(), "{name}");
+        assert_eq!(w.events(RECOVERED).await.len(), 1, "{name}: once");
+        assert_eq!(w.events(FAILING).await.len(), 1, "{name}");
+
+        // Failing past the expiry again: said again, once more.
+        w.gh.set(|g| g.mode = RefreshMode::Fail);
+        w.until_events(FAILING, 2).await;
+        // A definite refusal meanwhile still ends it: expired once, and asked no more.
+        w.gh.set(|g| g.mode = RefreshMode::Refuse);
+        let expired = w.until_events(EXPIRED, 1).await;
+        assert_eq!(expired[0].1["error"], "bad_refresh_token", "{name}");
+        let (state, _, _, next, _) = w.token_row(&cred).await;
+        assert_eq!((state.as_str(), next), ("expired", None), "{name}");
         let tries = w.gh.get(|g| g.refreshes);
-        assert!(tries >= 2, "{name}: tried again: {tries}");
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(
             w.gh.get(|g| g.refreshes),
             tries,
             "{name}: asked after it expired"
         );
-        let expired = w.events("credential.login_expired").await;
-        assert_eq!(expired.len(), 1, "{name}: once");
-        assert_eq!(expired[0].1["error"], "answered 500", "{name}");
+        assert_eq!(w.events(EXPIRED).await.len(), 1, "{name}: once");
+        assert_eq!(w.events(FAILING).await.len(), 2, "{name}");
+        assert_eq!(w.events(RECOVERED).await.len(), 1, "{name}");
+        assert_eq!(
+            value_for(api, &cred, &a1).await,
+            Err(Refusal::LoginExpired),
+            "{name}"
+        );
+        second.abort();
     }
 }
