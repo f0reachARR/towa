@@ -105,6 +105,7 @@ fn run(c: &Client, cmd: Cmd) -> Value {
         Cmd::Credential(cmd) => credential(c, cmd),
         Cmd::Grant(cmd) => grant(c, cmd),
         Cmd::Webhook(cmd) => webhook(c, cmd),
+        Cmd::OauthApp(cmd) => oauth_app(c, cmd),
         Cmd::Exec { machine, tty, argv } => {
             let a = c.access(&machine, &[Op::Exec]);
             runtime().block_on(data::run(a, data::start(&machine, argv, tty), tty))
@@ -393,9 +394,65 @@ fn credential(c: &Client, cmd: CredentialCmd) -> Value {
             }
             c.post("/v1/credentials", body)
         }
+        CredentialCmd::Login {
+            app,
+            project,
+            credential,
+            description,
+        } => login(c, &app, project, credential, &description),
         CredentialCmd::List => c.get("/v1/credentials"),
         CredentialCmd::Show { id } => c.get(&format!("/v1/credentials/{id}")),
         CredentialCmd::Revoke { id } => c.delete(&format!("/v1/credentials/{id}"), false),
+    }
+}
+
+/// How often a login under way is read.
+const LOGIN_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Starts a login, says where to enter its code (on stderr), and reads it until it ends: the
+/// ended login, printed; failing unless it completed.
+fn login(
+    c: &Client,
+    app: &str,
+    project: Option<String>,
+    credential: Option<String>,
+    description: &str,
+) -> Value {
+    let l = c.post(
+        "/v1/logins",
+        json!({"app": app, "project": project, "credential": credential, "description": description}),
+    );
+    let id = l["id"]
+        .as_str()
+        .unwrap_or_else(|| fail(format!("no login: {l}")));
+    eprintln!(
+        "towa: open {} and enter the code {}",
+        l["verification_uri"].as_str().unwrap_or_default(),
+        l["user_code"].as_str().unwrap_or_default()
+    );
+    eprintln!("towa: waiting for login {id} (it completes without this command too)");
+    loop {
+        let l = c.get(&format!("/v1/logins/{id}"));
+        match l["state"].as_str() {
+            Some(LOGIN_PENDING) => std::thread::sleep(LOGIN_POLL),
+            Some(LOGIN_COMPLETED) => return l,
+            _ => {
+                println!("{}", serde_json::to_string_pretty(&l).unwrap());
+                fail(format!("the login ended {}", l["state"]));
+            }
+        }
+    }
+}
+
+fn oauth_app(c: &Client, cmd: OauthAppCmd) -> Value {
+    match cmd {
+        OauthAppCmd::Put { name, file } => c.put(
+            &format!("/v1/oauth-apps/{name}"),
+            Some(read_resource(&file)),
+        ),
+        OauthAppCmd::List => c.get("/v1/oauth-apps"),
+        OauthAppCmd::Show { name } => c.get(&format!("/v1/oauth-apps/{name}")),
+        OauthAppCmd::Rm { name } => c.delete(&format!("/v1/oauth-apps/{name}"), false),
     }
 }
 

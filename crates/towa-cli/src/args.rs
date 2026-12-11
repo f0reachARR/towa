@@ -51,6 +51,9 @@ pub enum Cmd {
     /// Webhooks: a project's events, POSTed to a URL (a project admin's).
     #[command(subcommand)]
     Webhook(WebhookCmd),
+    /// OAuth Apps to log in to outside the machine (operators write them; stage 2g).
+    #[command(subcommand, name = "oauth-app")]
+    OauthApp(OauthAppCmd),
     /// Runs a command in a machine; stdin, stdout and stderr are relayed.
     /// With --tty, in a terminal of its own.
     Exec {
@@ -540,6 +543,10 @@ pub enum EgressKind {
     Profiles,
 }
 
+/// A login's states (towa-api's `logins::LoginState`) the CLI tells apart, spelled as there.
+pub const LOGIN_PENDING: &str = "pending";
+pub const LOGIN_COMPLETED: &str = "completed";
+
 /// How a ValueEnum is spelled on the command line, which is also the API's spelling.
 pub fn spelled(v: impl ValueEnum) -> String {
     v.to_possible_value()
@@ -615,6 +622,21 @@ pub enum CredentialCmd {
         #[arg(long, default_value = "")]
         description: String,
     },
+    /// Logs in to an OAuth App outside the machine (GitHub's device flow): prints where to
+    /// enter the code, waits until the login ends, and prints it. The token becomes your
+    /// Credential (or the project's, or replaces the value of --credential).
+    Login {
+        /// The OAuth App.
+        app: String,
+        /// Shared with this project (its admins); personal without.
+        #[arg(long, conflicts_with = "credential")]
+        project: Option<String>,
+        /// A Credential an earlier login of the app made: its value is replaced.
+        #[arg(long)]
+        credential: Option<String>,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
     List,
     Show {
         id: String,
@@ -622,6 +644,24 @@ pub enum CredentialCmd {
     /// Machines lose it at the next version their node applies.
     Revoke {
         id: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum OauthAppCmd {
+    /// Writes an OAuth App whole from a file (.json or .toml; - for JSON on stdin):
+    /// client_id, slot, and optionally field, device_authorization_url and token_url.
+    Put {
+        name: String,
+        #[arg(long)]
+        file: String,
+    },
+    List,
+    Show {
+        name: String,
+    },
+    Rm {
+        name: String,
     },
 }
 
