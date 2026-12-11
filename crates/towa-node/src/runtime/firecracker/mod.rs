@@ -217,7 +217,8 @@ impl Runtime for Firecracker {
         match boot.await {
             Ok(()) => Ok(()),
             Err(e) => {
-                self.clean_up_failed(&spec.id, slot, "start").await;
+                self.clean_up_failed(&spec.id, slot, crate::runtime::Attempt::Start)
+                    .await;
                 Err(e)
             }
         }
@@ -376,7 +377,8 @@ impl Runtime for Firecracker {
             .map(|_| ())
         };
         if let Err(e) = load.await {
-            self.clean_up_failed(id, slot, "restore").await;
+            self.clean_up_failed(id, slot, crate::runtime::Attempt::Restore)
+                .await;
             return Err(e);
         }
         // From here the disk changes: the image no longer holds.
@@ -394,7 +396,8 @@ impl Runtime for Firecracker {
         };
         if let Err(e) = run.await {
             tracing::warn!(machine = %id, error = %e.detail.message, "a restored VM did not come back; it is lost");
-            self.clean_up_failed(id, slot, "restore").await;
+            self.clean_up_failed(id, slot, crate::runtime::Attempt::Restore)
+                .await;
             self.images.remove(id)?;
             return Err(e);
         }

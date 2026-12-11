@@ -60,6 +60,22 @@ impl Failure {
 
 pub type Result<T> = std::result::Result<T, Failure>;
 
+/// What failed, in the warning of a runtime cleaning up after it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Attempt {
+    Start,
+    Restore,
+}
+
+impl std::fmt::Display for Attempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Attempt::Start => "start",
+            Attempt::Restore => "restore",
+        })
+    }
+}
+
 #[async_trait]
 pub trait Runtime: Send + Sync + 'static {
     fn class(&self) -> RuntimeClass;

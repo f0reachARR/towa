@@ -264,7 +264,8 @@ impl Runtime for Gvisor {
         match boot.await {
             Ok(()) => Ok(()),
             Err(e) => {
-                self.clean_up_failed(&spec.id, slot, "start").await;
+                self.clean_up_failed(&spec.id, slot, crate::runtime::Attempt::Start)
+                    .await;
                 Err(e)
             }
         }
@@ -409,7 +410,8 @@ impl Runtime for Gvisor {
             .unwrap_or_else(|_| self.agent.clone());
         let prepare = self.make_sandbox(&sandbox, spec, net, (thin_id, sectors), &agent);
         if let Err(e) = prepare.await {
-            self.clean_up_failed(id, slot, "restore").await;
+            self.clean_up_failed(id, slot, crate::runtime::Attempt::Restore)
+                .await;
             return Err(e);
         }
         // The sandbox writes its disk from the moment it runs: from here the image no longer
@@ -420,7 +422,8 @@ impl Runtime for Gvisor {
             .await;
         if let Err(e) = &r {
             tracing::warn!(machine = %id, error = %e.detail.message, "a restored sandbox did not come up; it is lost");
-            self.clean_up_failed(id, slot, "restore").await;
+            self.clean_up_failed(id, slot, crate::runtime::Attempt::Restore)
+                .await;
         }
         self.images.remove(id)?;
         r
