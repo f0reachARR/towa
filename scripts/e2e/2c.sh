@@ -12,7 +12,9 @@
 #   for, the grant in effect, the retry passing, and the grant's expiry.
 # - Stage 2g's login outside the machine, against a fake GitHub: `towa credential login` prints
 #   the code, the fake approves it, the token reaches the upstream from inside a machine bound to
-#   the Credential (and is not in the guest's environment), and after a refresh the new token does.
+#   the Credential (and is in no process's environment nor in the files the agent can write), and
+#   after a refresh the new token does; neither is in the logs nor in the database as sent (SQLite
+#   or PostgreSQL).
 #   The tokens live 30 s, under kanata's 60 s margin, so kanata does not cache them here: the
 #   ttl cut to the expiry is tested in crates/towa-broker/tests/transport.rs only.
 #
@@ -309,7 +311,26 @@ latest() { await "the node at the latest egress version" \
   '.egress.applied_version == .egress.latest_version and .egress.error == null' 60 node show n1; }
 latest
 
-in_machine() { local m=$1; shift; towa exec $m -- sh -c "$*; true" 2>/dev/null; }
+# A command in a machine, its stdout. The command's own status is ignored (`; true`), so a
+# non-zero status is the exec's failure: the script fails then, with the exec's stderr and the
+# output so far. It is often called in $(...) or a pipeline, where `fail` would end only a
+# subshell: it stops the script by TERM instead (the EXIT trap cleans up).
+trap 'exit 1' TERM
+in_machine() { local m=$1 out; shift
+  if ! out=$(towa exec $m -- sh -c "$*; true" 2>$D/exec.err); then
+    { echo "FAIL: exec in $m failed: $*"; echo "--- output"; echo "$out"; echo "--- stderr"; cat $D/exec.err; } >&2
+    kill -TERM $$; exit 1
+  fi
+  printf '%s\n' "$out"; }
+# Whether the extended regex $2 is anywhere in machine $1 an agent can reach: every process's
+# environment, and the files under the paths it can write. Prints where; captured before grep,
+# so that an early exit of grep -q cannot hide a match (SIGPIPE under pipefail).
+in_guest() { local m=$1 re=$2 env files
+  env=$(in_machine $m 'cat /proc/*/environ 2>/dev/null | tr "\0" "\n"')
+  files=$(in_machine $m "grep -rlaE '$re' /tmp /var/tmp /root /home /run /etc /opt /srv 2>/dev/null")
+  if grep -qE "$re" <<<"$env"; then echo "an environment"; return 0; fi
+  [ -n "$files" ] && { echo "$files"; return 0; }
+  return 1; }
 placeholder=$(in_machine $parent 'printenv TOWA_TOKEN')
 case "$placeholder" in towa_m_*) ;; *) fail "TOWA_TOKEN=$placeholder";; esac
 # A tool call from inside the parent: curl to towa-mcp through kanata, with the placeholder.
@@ -343,8 +364,8 @@ refused exec "{\"machine\": \"$sibling\", \"command\": \"true\"}"
 refused set_machine_state "{\"machine\": \"$parent\", \"state\": \"stopped\"}"
 
 log "the token is not in the guest"
-in_machine $parent 'cat /proc/*/environ 2>/dev/null | tr "\0" "\n"; cat /tmp/req.json' | grep -q 'towa_tok' \
-  && fail "a token is in the parent"
+# /tmp/req.json, which the parent's requests were written to, is among the files.
+where=$(in_guest $parent 'towa_tok') && fail "a token is in the parent: $where"
 grep -q "resolved.*machine=$parent" $D/broker.log || fail "towa-broker did not answer for the parent"
 
 log "approval: refused, seen by the agent and the upper layer (webhook), granted, in effect, retried, expired"
@@ -436,14 +457,14 @@ log "stage 2g: her machine uses the token without holding it"
 ghm=$(alice machine create e2e --template light --name gh --egress-ruleset github --credential github.token=$gh_cred | jq -r .id)
 running $ghm; latest
 case "$(in_machine $ghm 'printenv GH_TOKEN')" in gho_ph_*) ;; *) fail "no GH_TOKEN placeholder in the guest";; esac
-gh_seen() { in_machine $ghm 'curl -sS -m 10 -H "authorization: Bearer $GH_TOKEN" http://echo.test/ 2>&1' \
-  | { grep -oE 'Bearer gho_e2e_[0-9]+' || true; } | head -1 | cut -d' ' -f2; }
+gh_seen() { local out
+  out=$(in_machine $ghm 'curl -sS -m 10 -H "authorization: Bearer $GH_TOKEN" http://echo.test/ 2>&1')
+  { grep -oE 'Bearer gho_e2e_[0-9]+' <<<"$out" || true; } | sed -n '1s/^Bearer //p'; }
 # The token the fake gave last (a refresh may have come while the machine booted).
 got=$(gh_seen)
 [ -n "$got" ] && issued '.issued' | jq -e --arg t "$got" 'index($t) != null' >/dev/null \
   || fail "the upstream did not get a token the fake gave: '$got' ($(issued .issued))"
-in_machine $ghm 'cat /proc/1/environ /proc/self/environ | tr "\0" "\n"' \
-  | grep -qE 'gho_e2e|ghr_e2e|dc_e2e' && fail "a token or the device code is in the guest"
+where=$(in_guest $ghm 'gho_e2e|ghr_e2e|dc_e2e') && fail "a token or the device code is in the guest: $where"
 
 log "stage 2g: refreshed before it expires (every 15 s here); the new token arrives"
 for _ in $(seq 60); do [ "$(issued '.issued[-1]')" != "$got" ] && break; sleep 1; done
@@ -457,9 +478,18 @@ done
 alice credential show $gh_cred | jq -e '.login.state == "active"' >/dev/null || fail "the login after the refresh"
 grep -qa -E 'gho_e2e|ghr_e2e|dc_e2e' $D/api.log $D/broker.log $D/node.log $D/kanata.log $D/kanata/requests.jsonl \
   && fail "a token or the device code is in a log"
+# towa-api's database, every table as stored: SQLite's files, or PostgreSQL's dump from inside its
+# container (scripts/pg.sh), which must not fail nor be empty.
 case "${DB:-}" in
-  "") grep -qa -E 'gho_e2e|ghr_e2e|dc_e2e' $D/api.db* && fail "a token or the device code is in towa-api's database as sent" ;;
+  "") cat $D/api.db* > $D/db.dump ;;
+  postgres://*) pg_db=${DB##*/}; pg_db=${pg_db%%\?*}
+    docker exec towa-test-pg pg_dump -U towa --data-only "$pg_db" > $D/db.dump 2>$D/db.err \
+      || fail "pg_dump of $pg_db: $(cat $D/db.err)" ;;
+  *) fail "DB is neither SQLite (unset) nor postgres://: $DB" ;;
 esac
+[ -s $D/db.dump ] || fail "towa-api's database read empty"
+grep -qa 'credential_logins\|lgn_' $D/db.dump || fail "towa-api's database read without the logins"
+grep -qa -E 'gho_e2e|ghr_e2e|dc_e2e' $D/db.dump && fail "a token or the device code is in towa-api's database as sent"
 alice machine rm $ghm >/dev/null
 await "gh forgotten" '.forgotten == true' 120 machine show $ghm
 
