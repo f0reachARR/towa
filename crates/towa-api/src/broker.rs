@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use sqlx::Row;
 
 use crate::db::Db;
-use crate::egress::{Credential, Fields, Machine, Network, World};
+use crate::egress::{Credential, Fields, Machine, Network, Unusable, World};
 use crate::vault::Vault;
 
 /// A slot without fields has this one (kanata's `Value.fields`).
@@ -80,6 +80,103 @@ pub enum Resolved {
     Refused(Refusal),
 }
 
+/// Why a machine may not use a Credential (the checking half of `resolve`, which the source
+/// API shares: docs/design/broker-api.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Denied {
+    /// Not in the slot of the machine's egress field (or another machine's token).
+    NotBound,
+    /// A personal Credential, and the machine's tree is shared.
+    SharedMachine,
+    Unusable(Unusable),
+}
+
+impl Denied {
+    /// What towa-broker tells kanata.
+    pub fn refusal(self) -> Refusal {
+        match self {
+            Denied::NotBound => Refusal::NotBound,
+            Denied::SharedMachine => Refusal::SharedMachine,
+            Denied::Unusable(_) => Refusal::NotUsable,
+        }
+    }
+}
+
+/// Whether machine `client` (`m`) may use Credential `id` (`c`) now: bound in its slot of the
+/// machine's egress field, and usable as the assembly has it (`w` holds at least the owner's
+/// standing: `owner_world`).
+pub fn check(
+    w: &World,
+    id: &str,
+    c: &Credential,
+    client: &str,
+    m: &Machine,
+) -> Result<(), Denied> {
+    if m.fields.credentials.get(&c.slot).map(String::as_str) != Some(id)
+        || c.machine.as_ref().is_some_and(|own| own != client)
+    {
+        return Err(Denied::NotBound);
+    }
+    if c.personal() && m.shared {
+        return Err(Denied::SharedMachine);
+    }
+    w.standing(c, m).map_err(Denied::Unusable)
+}
+
+/// The columns `credential` reads, in its order.
+pub(crate) const CREDENTIAL_COLUMNS: &str = "owner, project, source, ref, slot, revoked, machine";
+
+/// A Credential from a row of `CREDENTIAL_COLUMNS`, from column `at` on.
+pub(crate) fn credential(r: &sqlx::any::AnyRow, at: usize) -> Credential {
+    Credential {
+        owner: r.get(at),
+        project: r.get(at + 1),
+        source: r.get(at + 2),
+        reference: r.get(at + 3),
+        slot: r.get(at + 4),
+        revoked: r.get::<i64, _>(at + 5) != 0,
+        machine: r.get(at + 6),
+    }
+}
+
+/// A machine with egress, not forgotten, as `check` reads it.
+pub(crate) enum Found {
+    Machine(Machine),
+    /// No such machine (with egress, not forgotten).
+    Missing,
+    /// Its egress field does not read.
+    Unreadable,
+}
+
+pub(crate) async fn machine(
+    conn: &mut sqlx::AnyConnection,
+    client: &str,
+) -> Result<Found, sqlx::Error> {
+    let Some(m) = sqlx::query(
+        "SELECT node, project, egress_principal, egress, shared_with FROM machines \
+         WHERE id = $1 AND network = $2 AND forgotten = 0",
+    )
+    .bind(client)
+    .bind(Network::Egress.as_str())
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(Found::Missing);
+    };
+    let fields: Option<String> = m.get(3);
+    let fields: Fields = match fields.map(|f| serde_json::from_str(&f)).transpose() {
+        Ok(f) => f.unwrap_or_default(),
+        Err(_) => return Ok(Found::Unreadable),
+    };
+    Ok(Found::Machine(Machine {
+        node: m.get(0),
+        project: m.get(1),
+        principal: m.get(2),
+        shared: crate::sharing::shared(&m.get::<String, _>(4)),
+        fields,
+    }))
+}
+
 /// The value of Credential `reference` for kanata's client `client` (a machine ID), if that
 /// machine may use it now: checked on every call, so that a wrong configuration on a node
 /// still gives no machine a value bound to another.
@@ -91,61 +188,27 @@ pub async fn resolve(
 ) -> Result<Resolved, sqlx::Error> {
     use Resolved::Refused;
     let mut conn = db.pool.acquire().await?;
-    let Some(c) = sqlx::query(
-        "SELECT owner, project, source, ref, slot, revoked, machine FROM credentials WHERE id = $1",
-    )
+    let Some(c) = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {CREDENTIAL_COLUMNS} FROM credentials WHERE id = $1"
+    )))
     .bind(reference)
     .fetch_optional(&mut *conn)
     .await?
     else {
         return Ok(Refused(Refusal::NoSuchCredential));
     };
-    let c = Credential {
-        owner: c.get(0),
-        project: c.get(1),
-        source: c.get(2),
-        reference: c.get(3),
-        slot: c.get(4),
-        revoked: c.get::<i64, _>(5) != 0,
-        machine: c.get(6),
-    };
+    let c = credential(&c, 0);
     if c.source != broker.source || c.reference != reference {
         return Ok(Refused(Refusal::NotHeldHere));
     }
-    let Some(m) = sqlx::query(
-        "SELECT node, project, egress_principal, egress, shared_with FROM machines \
-         WHERE id = $1 AND network = $2 AND forgotten = 0",
-    )
-    .bind(client)
-    .bind(Network::Egress.as_str())
-    .fetch_optional(&mut *conn)
-    .await?
-    else {
-        return Ok(Refused(Refusal::NoSuchMachine));
+    let m = match machine(&mut conn, client).await? {
+        Found::Machine(m) => m,
+        Found::Missing => return Ok(Refused(Refusal::NoSuchMachine)),
+        Found::Unreadable => return Ok(Refused(Refusal::NotBound)),
     };
-    let fields: Option<String> = m.get(3);
-    let fields: Fields = match fields.map(|f| serde_json::from_str(&f)).transpose() {
-        Ok(f) => f.unwrap_or_default(),
-        Err(_) => return Ok(Refused(Refusal::NotBound)),
-    };
-    let m = Machine {
-        node: m.get(0),
-        project: m.get(1),
-        principal: m.get(2),
-        shared: crate::sharing::shared(&m.get::<String, _>(4)),
-        fields,
-    };
-    if m.fields.credentials.get(&c.slot).map(String::as_str) != Some(reference)
-        || c.machine.as_ref().is_some_and(|own| own != client)
-    {
-        return Ok(Refused(Refusal::NotBound));
-    }
-    if c.personal() && m.shared {
-        return Ok(Refused(Refusal::SharedMachine));
-    }
     let w = owner_world(&mut conn, &c, &m).await?;
-    if !w.usable(&c, &m) {
-        return Ok(Refused(Refusal::NotUsable));
+    if let Err(d) = check(&w, reference, &c, client, &m) {
+        return Ok(Refused(d.refusal()));
     }
     // Only the fields the slot's inject rules write (kanata's broker contract): a refresh
     // token kept for an exchange does not sit in kanata's cache.
@@ -185,7 +248,7 @@ pub async fn resolve(
 }
 
 /// Only what `usable` reads: the owner's standing and membership.
-async fn owner_world(
+pub(crate) async fn owner_world(
     conn: &mut sqlx::AnyConnection,
     c: &Credential,
     m: &Machine,

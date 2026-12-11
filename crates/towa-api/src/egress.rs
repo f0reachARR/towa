@@ -117,6 +117,28 @@ impl Credential {
     }
 }
 
+/// Why a machine may not use a Credential bound to it (`World::standing`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unusable {
+    Revoked,
+    /// Another project's, or another person's own.
+    NotForTheMachine,
+    /// A personal Credential, and the machine's tree is shared (docs/design/sharing.md).
+    SharedMachine,
+    /// Its owner is disabled: it may be enabled again.
+    OwnerDisabled,
+    /// A personal Credential (or a machine's token) whose owner is no longer in the machine's
+    /// project: they may come back.
+    OwnerLeft,
+}
+
+impl Unusable {
+    /// Whether it may become usable again without anyone binding it anew.
+    pub fn paused(self) -> bool {
+        matches!(self, Unusable::OwnerDisabled | Unusable::OwnerLeft)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Machine {
     pub node: String,
@@ -287,18 +309,32 @@ impl World {
     /// are still in that project, and the machine personal (docs/design/sharing.md; a
     /// machine's token is not personal in this sense).
     pub fn usable(&self, c: &Credential, m: &Machine) -> bool {
-        if c.revoked || self.disabled.contains(&c.owner) {
-            return false;
+        self.standing(c, m).is_ok()
+    }
+
+    /// `usable`, with why not: what may change back by itself (the owner's standing) told
+    /// apart from what does not. The lasting reasons come first, so that a Credential that
+    /// could never be used is never said to be only paused.
+    pub fn standing(&self, c: &Credential, m: &Machine) -> Result<(), Unusable> {
+        if c.revoked {
+            return Err(Unusable::Revoked);
         }
         match &c.project {
-            Some(p) => *p == m.project,
-            None => {
-                c.owner == m.principal
-                    && !(c.personal() && m.shared)
-                    && (self.operators.contains(&c.owner)
-                        || self.members.contains(&(m.project.clone(), c.owner.clone())))
-            }
+            Some(p) if *p != m.project => return Err(Unusable::NotForTheMachine),
+            Some(_) => {}
+            None if c.owner != m.principal => return Err(Unusable::NotForTheMachine),
+            None if c.personal() && m.shared => return Err(Unusable::SharedMachine),
+            None => {}
         }
+        if self.disabled.contains(&c.owner) {
+            return Err(Unusable::OwnerDisabled);
+        }
+        let member = self.operators.contains(&c.owner)
+            || self.members.contains(&(m.project.clone(), c.owner.clone()));
+        if c.project.is_none() && !member {
+            return Err(Unusable::OwnerLeft);
+        }
+        Ok(())
     }
 
     /// The configuration for `node`, or for every node (`None`), with every resource for
@@ -627,6 +663,24 @@ mod tests {
         let mut w = world();
         w.disabled.insert("prn_a".into());
         assert!(w.assemble(None).machines["mch_1"].secrets.is_empty());
+    }
+
+    /// What may come back by itself is paused; a lasting reason wins over it.
+    #[test]
+    fn standing_tells_paused_from_gone() {
+        let standing = |w: &World| w.standing(&w.credentials["cred_a"], &w.machines["mch_1"]);
+        let mut w = world();
+        assert_eq!(standing(&w), Ok(()));
+        w.members.clear();
+        assert_eq!(standing(&w), Err(Unusable::OwnerLeft));
+        w.disabled.insert("prn_a".into());
+        assert_eq!(standing(&w), Err(Unusable::OwnerDisabled));
+        assert!(standing(&w).unwrap_err().paused());
+        w.machines.get_mut("mch_1").unwrap().shared = true;
+        assert_eq!(standing(&w), Err(Unusable::SharedMachine));
+        w.credentials.get_mut("cred_a").unwrap().revoked = true;
+        assert_eq!(standing(&w), Err(Unusable::Revoked));
+        assert!(!standing(&w).unwrap_err().paused());
     }
 
     #[test]
