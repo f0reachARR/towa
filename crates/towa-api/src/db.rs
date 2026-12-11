@@ -174,6 +174,7 @@ CREATE TABLE events (
     holder TEXT,
     token TEXT
 );
+CREATE INDEX events_project ON events (project, seq);
 "#,
     r#"
 CREATE TABLE leases (

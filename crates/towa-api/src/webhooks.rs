@@ -44,6 +44,19 @@ fn default_max_backoff() -> u64 {
     300
 }
 
+impl Settings {
+    /// The settings within what delivery keeps to: a run and one try more stay within a lease.
+    pub fn bounded(mut self) -> Self {
+        self.timeout_secs = self.timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
+        self.max_backoff_secs = self.max_backoff_secs.clamp(1, 24 * 3600);
+        self.disable_after_secs = self.disable_after_secs.clamp(1, 365 * 24 * 3600);
+        self
+    }
+}
+
+/// The longest try: `RUN_MS` and one try more are within `LEASE_MS`.
+const MAX_TIMEOUT_SECS: u64 = 25;
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -123,25 +136,40 @@ pub fn takes(kinds: &[String], kind: &str) -> bool {
 pub fn internal(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(a) => {
-            a.is_loopback()
+            let o = a.octets();
+            o[0] == 0 // this network
+                || a.is_loopback()
                 || a.is_private()
                 || a.is_link_local()
-                || a.is_unspecified()
-                || a.is_broadcast()
                 || a.is_multicast()
                 || a.is_documentation()
-                // 100.64.0.0/10 (shared address space)
-                || (a.octets()[0] == 100 && (a.octets()[1] & 0xc0) == 64)
+                || o[0] >= 240 // reserved, broadcast
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // shared address space
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments
+                || (o[0] == 198 && (o[1] & 0xfe) == 18) // benchmarking
         }
         IpAddr::V6(a) => {
-            if let Some(v4) = a.to_ipv4_mapped() {
-                return internal(IpAddr::V4(v4));
+            let s = a.segments();
+            let v4 = |hi: u16, lo: u16| {
+                IpAddr::V4(std::net::Ipv4Addr::from(
+                    (u32::from(hi) << 16) | u32::from(lo),
+                ))
+            };
+            // IPv4 inside IPv6 leads there: mapped, compatible (::a.b.c.d), NAT64, 6to4.
+            if let Some(m) = a.to_ipv4_mapped() {
+                return internal(IpAddr::V4(m));
             }
-            a.is_loopback()
-                || a.is_unspecified()
-                || a.is_multicast()
-                || (a.segments()[0] & 0xfe00) == 0xfc00 // unique local
-                || (a.segments()[0] & 0xffc0) == 0xfe80 // link local
+            if s[..6] == [0; 6] || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return internal(v4(s[6], s[7]));
+            }
+            if s[0] == 0x2002 {
+                return internal(v4(s[1], s[2]));
+            }
+            a.is_multicast()
+                || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1) // local-use NAT64
+                || (s[0] & 0xfe00) == 0xfc00 // unique local
+                || (s[0] & 0xffc0) == 0xfe80 // link local
+                || (s[0] & 0xffc0) == 0xfec0 // site local
         }
     }
 }
@@ -198,6 +226,7 @@ pub fn spawn(
     settings: Settings,
     broker: Option<Arc<crate::broker::Broker>>,
 ) -> tokio::task::JoinHandle<()> {
+    let settings = settings.bounded();
     tokio::spawn(async move {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -209,21 +238,31 @@ pub fn spawn(
             .user_agent("towa-webhooks")
             .build()
             .expect("an HTTP client");
-        let owner = crate::ids::new_id("lease");
+        // Each run's lease is its own: a run outliving its lease cannot release or move another.
         let mut running = tokio::task::JoinSet::new();
         loop {
             let woken = db.events.notified();
+            let owner = crate::ids::new_id("lease");
             match due(&db, &owner).await {
                 Ok(ids) => {
                     for id in ids {
-                        let (db, http, settings, broker) =
-                            (db.clone(), http.clone(), settings.clone(), broker.clone());
+                        let (db, http, settings, broker, owner) = (
+                            db.clone(),
+                            http.clone(),
+                            settings.clone(),
+                            broker.clone(),
+                            owner.clone(),
+                        );
                         running.spawn(async move {
                             let vault = broker.as_deref().map(|b| &b.vault);
-                            if let Err(e) = run(&db, &http, &settings, vault, &id).await {
+                            if let Err(e) = run(&db, &http, &settings, vault, &id, &owner).await {
+                                // Tried again later, as a failed delivery is: not every second.
                                 tracing::warn!(webhook = %id, error = %e, "delivering a webhook");
+                                let _ =
+                                    failed(&db, &settings, &id, &owner, &format!("towa-api: {e}"))
+                                        .await;
                             }
-                            let _ = release(&db, &id).await;
+                            let _ = release(&db, &id, &owner).await;
                         });
                     }
                 }
@@ -238,7 +277,7 @@ pub fn spawn(
     })
 }
 
-/// The webhooks to deliver now, each held for this towa-api (`lease_until_ms`).
+/// The webhooks to deliver now, each held for one run (`lease_until_ms`, `lease_owner`).
 async fn due(db: &Db, owner: &str) -> anyhow::Result<Vec<String>> {
     let now = now_ms();
     let rows = sqlx::query(
@@ -268,35 +307,44 @@ async fn due(db: &Db, owner: &str) -> anyhow::Result<Vec<String>> {
     Ok(out)
 }
 
-async fn release(db: &Db, id: &str) -> anyhow::Result<()> {
-    sqlx::query("UPDATE webhooks SET lease_until_ms = 0 WHERE id = $1")
+async fn release(db: &Db, id: &str, owner: &str) -> anyhow::Result<()> {
+    sqlx::query("UPDATE webhooks SET lease_until_ms = 0 WHERE id = $1 AND lease_owner = $2")
         .bind(id)
+        .bind(owner)
         .execute(&db.pool)
         .await?;
     Ok(())
 }
 
-/// Delivers a webhook's events after its cursor, in order, until one fails, none is left or the
-/// run's time is up.
+/// Delivers a webhook's events after its cursor, in order, until one fails, none is left, the
+/// run's time is up, or the webhook is no longer as read (disabled, deleted, changed, taken over).
 async fn run(
     db: &Db,
     http: &reqwest::Client,
     settings: &Settings,
     vault: Option<&Vault>,
     id: &str,
+    owner: &str,
 ) -> anyhow::Result<()> {
     let started = now_ms();
-    let Some(w) = sqlx::query("SELECT * FROM webhooks WHERE id = $1 AND enabled = 1")
-        .bind(id)
-        .fetch_optional(&db.pool)
-        .await?
+    let Some(w) =
+        sqlx::query("SELECT * FROM webhooks WHERE id = $1 AND enabled = 1 AND lease_owner = $2")
+            .bind(id)
+            .bind(owner)
+            .fetch_optional(&db.pool)
+            .await?
     else {
         return Ok(());
     };
     let project: String = w.get("project");
     let url: String = w.get("url");
-    let kinds: Vec<String> = serde_json::from_str(&w.get::<String, _>("kinds")).unwrap_or_default();
+    let kinds_text: String = w.get("kinds");
+    let kinds: Vec<String> = serde_json::from_str(&kinds_text).unwrap_or_default();
     let secret = kept_secret(vault, id, &w.get::<String, _>("secret"))?;
+    if let Err(e) = check_url(settings, &url) {
+        // Registered while the operator allowed what it no longer does.
+        return failed(db, settings, id, owner, &format!("the URL: {e}")).await;
+    }
     let mut cursor: i64 = w.get("cursor");
     loop {
         let rows = sqlx::query(
@@ -315,19 +363,25 @@ async fn run(
             if takes(&kinds, &e.kind)
                 && let Err(err) = deliver(http, &url, &secret, &e).await
             {
-                return failed(db, settings, id, &project, &err).await;
+                return failed(db, settings, id, owner, &err).await;
             }
             cursor = e.seq;
-            // The cursor and a success at once; only if the webhook is still the one read.
-            sqlx::query(
-                "UPDATE webhooks SET cursor = $1, attempts = 0, failing_since_ms = NULL, last_error = NULL, next_ms = 0 \
-                 WHERE id = $2 AND cursor < $1",
+            // The cursor and a success at once, the lease held longer: only while this run holds
+            // it and the webhook is as read.
+            let held = sqlx::query(
+                "UPDATE webhooks SET cursor = $1, attempts = 0, failing_since_ms = NULL, last_error = NULL, next_ms = 0, \
+                 lease_until_ms = $2 WHERE id = $3 AND cursor < $1 AND enabled = 1 AND lease_owner = $4 AND url = $5 AND kinds = $6",
             )
             .bind(cursor)
+            .bind(now_ms() + LEASE_MS)
             .bind(id)
+            .bind(owner)
+            .bind(&url)
+            .bind(&kinds_text)
             .execute(&db.pool)
-            .await?;
-            if now_ms() - started > RUN_MS {
+            .await?
+            .rows_affected();
+            if held == 0 || now_ms() - started > RUN_MS {
                 return Ok(());
             }
         }
@@ -350,7 +404,8 @@ async fn deliver(http: &reqwest::Client, url: &str, secret: &str, e: &Event) -> 
         .body(body)
         .send()
         .await
-        .map_err(|e| format!("{e:#}"))?;
+        // Without the URL: it may be a capability, and errors reach the project's events.
+        .map_err(|e| format!("{:#}", e.without_url()))?;
     if r.status().is_success() {
         Ok(())
     } else {
@@ -359,28 +414,36 @@ async fn deliver(http: &reqwest::Client, url: &str, secret: &str, e: &Event) -> 
 }
 
 /// A failed try: the next after a wait that doubles (to `max_backoff_secs`); turned off when
-/// failing for `disable_after_secs`.
+/// failing for `disable_after_secs`. Nothing, if the run no longer holds an enabled webhook.
 async fn failed(
     db: &Db,
     settings: &Settings,
     id: &str,
-    project: &str,
+    owner: &str,
     error: &str,
 ) -> anyhow::Result<()> {
     let now = now_ms();
-    let r = sqlx::query("SELECT attempts, failing_since_ms FROM webhooks WHERE id = $1")
-        .bind(id)
-        .fetch_one(&db.pool)
-        .await?;
+    let Some(r) = sqlx::query(
+        "SELECT attempts, failing_since_ms, project FROM webhooks WHERE id = $1 AND enabled = 1 AND lease_owner = $2",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_optional(&db.pool)
+    .await?
+    else {
+        return Ok(());
+    };
+    let project: String = r.get(2);
     let attempts: i64 = r.get::<i64, _>(0) + 1;
     let since = r.get::<Option<i64>, _>(1).unwrap_or(now);
     let wait =
         (1000i64 << attempts.clamp(0, 20) as u32).min(settings.max_backoff_secs as i64 * 1000);
     let error: String = error.chars().take(500).collect();
-    let mut tx = db.begin().await?;
     let off = now - since >= settings.disable_after_secs as i64 * 1000;
-    sqlx::query(
-        "UPDATE webhooks SET attempts = $1, failing_since_ms = $2, last_error = $3, next_ms = $4, enabled = $5 WHERE id = $6",
+    let mut tx = db.begin().await?;
+    let n = sqlx::query(
+        "UPDATE webhooks SET attempts = $1, failing_since_ms = $2, last_error = $3, next_ms = $4, enabled = $5 \
+         WHERE id = $6 AND enabled = 1 AND lease_owner = $7",
     )
     .bind(attempts)
     .bind(since)
@@ -388,12 +451,14 @@ async fn failed(
     .bind(now + wait)
     .bind(i64::from(!off))
     .bind(id)
+    .bind(owner)
     .execute(&mut *tx)
-    .await?;
-    if off {
+    .await?
+    .rows_affected();
+    if off && n > 0 {
         emit(
             &mut tx,
-            Some(project),
+            Some(&project),
             EventKind::WebhookDisabled,
             id,
             json!({"failing_since_ms": since, "attempts": attempts, "error": error}),
@@ -402,7 +467,7 @@ async fn failed(
         .await?;
     }
     tx.commit().await?;
-    if off {
+    if off && n > 0 {
         db.events.notify_waiters();
     }
     Ok(())
@@ -460,7 +525,12 @@ mod tests {
         ] {
             assert!(internal(a.parse().unwrap()), "{a}");
         }
-        for a in ["8.8.8.8", "2001:4860:4860::8888"] {
+        for a in [
+            "8.8.8.8",
+            "2001:4860:4860::8888",
+            "64:ff9b::808:808",
+            "2002:808:808::",
+        ] {
             assert!(!internal(a.parse().unwrap()), "{a}");
         }
         let s = Settings::default();

@@ -40,6 +40,15 @@ fn url(s: &AppState, body: &Value) -> ApiResult<Option<String>> {
         .map_err(|m| ApiError::invalid("url", m))
 }
 
+/// The URL's host only, for events: a URL may itself be a capability (as many chat webhooks
+/// are), and events reach every reader of the project.
+fn host(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
 /// Kinds as given: each a kind towa writes, or a prefix ending in `*`; none for every kind.
 fn kinds(body: &Value) -> ApiResult<Option<Vec<String>>> {
     let bad = || {
@@ -98,6 +107,8 @@ async fn create(
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
     let project = super::project(&s.db, &caller, &project, Scope::ProjectsAdmin).await?;
+    // A webhook brings what reading the events gives: the caller must be able to read them.
+    caller.require(&s.db, &project, Scope::MachinesRead).await?;
     let url = url(&s, &body)?.ok_or_else(|| ApiError::invalid("url", "url is required"))?;
     let kinds = kinds(&body)?.unwrap_or_default();
     let description = description(&body)?.unwrap_or_default();
@@ -129,13 +140,16 @@ async fn create(
         .execute(&mut **tx)
         .await?;
         emit(tx, Some(&project), EventKind::WebhookCreated, &id,
-             json!({"url": url, "kinds": kinds}), &caller.actor()).await?;
+             json!({"host": host(&url), "kinds": kinds}), &caller.actor()).await?;
         let r = sqlx::query("SELECT * FROM webhooks WHERE id = $1").bind(&id).fetch_one(&mut **tx).await?;
         Ok(Reply(StatusCode::CREATED, webhook_json(&r)))
     }
     .await;
     let mut r = p.finish(result).await?;
-    r.1["secret"] = json!(secret);
+    // Only for the webhook made here: a concurrent request with the same key may have made it.
+    if r.1["id"] == id.as_str() {
+        r.1["secret"] = json!(secret);
+    }
     Ok(r)
 }
 
@@ -192,6 +206,7 @@ async fn change(
 ) -> ApiResult<axum::Json<Value>> {
     let r = owned(&s, &caller, &id).await?;
     let project: String = r.get("project");
+    caller.require(&s.db, &project, Scope::MachinesRead).await?;
     let url = url(&s, &body)?;
     let kinds = kinds(&body)?;
     let description = description(&body)?;
@@ -202,7 +217,8 @@ async fn change(
     };
     let mut tx = s.db.begin().await?;
     if let Some(u) = &url {
-        sqlx::query("UPDATE webhooks SET url = $1 WHERE id = $2")
+        // Tried at once at the new URL.
+        sqlx::query("UPDATE webhooks SET url = $1, attempts = 0, failing_since_ms = NULL, next_ms = 0 WHERE id = $2")
             .bind(u)
             .bind(&id)
             .execute(&mut *tx)
@@ -236,14 +252,16 @@ async fn change(
         Some(&project),
         EventKind::WebhookChanged,
         &id,
-        json!({"url": url, "kinds": kinds, "enabled": enabled}),
+        json!({"host": url.as_deref().map(host), "kinds": kinds, "enabled": enabled}),
         &caller.actor(),
     )
     .await?;
+    // Deleted meanwhile: as if there were none.
     let r = sqlx::query("SELECT * FROM webhooks WHERE id = $1")
         .bind(&id)
-        .fetch_one(&mut *tx)
-        .await?;
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ApiError::not_found("webhook"))?;
     tx.commit().await?;
     s.db.events.notify_waiters();
     Ok(axum::Json(webhook_json(&r)))

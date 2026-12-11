@@ -48,7 +48,7 @@ impl Receiver {
         self.status.store(status, Ordering::SeqCst);
     }
 
-    /// What it was sent, decoded, from the `n`th on.
+    /// What it was sent, decoded.
     fn bodies(&self) -> Vec<Value> {
         self.got
             .lock()
@@ -138,6 +138,18 @@ async fn a_projects_events_reach_its_webhooks() {
         assert!(
             !kept.contains(&secret[6..]),
             "{name}: the secret kept as it is, with the broker's keys"
+        );
+        let opened = common::stack::test_broker().vault.open(&id, &kept).unwrap();
+        assert_eq!(
+            opened,
+            secret.as_bytes(),
+            "{name}: the kept secret opens to the one shown"
+        );
+        // Events say the host only: a URL may be a capability, and every reader sees events.
+        let events = api.get(&format!("/v1/events?project={}", s.project)).await;
+        assert!(
+            !events.to_string().contains("/hook"),
+            "{name}: the URL in the events: {events}"
         );
 
         // An event while the receiver fails: tried again, with the same message ID.
@@ -277,6 +289,34 @@ async fn a_projects_events_reach_its_webhooks() {
             .await;
         assert!(st == 403 || st == 404, "{name}: {st}");
 
+        // Another project's events are not its.
+        let other = api
+            .post("/v1/projects", "other-project", json!({"name": "other"}))
+            .await;
+        let n = rx.bodies().len();
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::PATCH,
+                &format!("/v1/projects/{}", other["id"].as_str().unwrap()),
+                None,
+                Some(json!({"default_profile": null})),
+            )
+            .await;
+        assert!(st < 500, "{name}");
+        api.patch(
+            &format!("/v1/machines/{mid}"),
+            json!({"desired_state": "stopped"}),
+        )
+        .await;
+        let got = rx.until("this project's next", |b| b.len() > n).await;
+        assert!(
+            got[n..]
+                .iter()
+                .all(|b| b["data"]["project"] == s.project.as_str()),
+            "{name}: {got:?}"
+        );
+
         // Deleted: gone, nothing more sent.
         let (st, _) = api
             .call(
@@ -301,7 +341,7 @@ async fn a_projects_events_reach_its_webhooks() {
         let n = rx.bodies().len();
         api.patch(
             &format!("/v1/machines/{mid}"),
-            json!({"desired_state": "stopped"}),
+            json!({"desired_state": "running"}),
         )
         .await;
         tokio::time::sleep(Duration::from_millis(1500)).await;

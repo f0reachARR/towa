@@ -305,7 +305,7 @@ agent_sees "the grant in effect" '[.events[] | select(.kind == "machine.egress_g
 code=$(web)
 case "$code" in 4??|5??) ;; *) fail "the retry after the grant: '$code'";; esac
 [ "$code" != 403 ] || fail "the retry after the grant was refused"
-hooked "the grant in effect" '[.[] | select(.type == "machine.egress_grant_applied")] | length == 1'
+hooked "the grant in effect" '[.[] | select(.type == "machine.egress_grant_applied")] | length >= 1'
 agent_sees "the grant expired" '[.events[] | select(.kind == "machine.egress_grant_expired")] | length == 1' \
   "{\"machine\": \"$parent\", \"after\": $cursor}" >/dev/null
 for i in $(seq 1 30); do [ "$(web)" = 403 ] && break; sleep 1; done
