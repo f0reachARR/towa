@@ -32,6 +32,8 @@ use super::thin::{self, ThinPool};
 use super::{Failure, Observed, Result, Runtime};
 use crate::store::Store;
 
+/// The runtime class name, and the first part of the fingerprint.
+pub const CLASS: &str = "firecracker";
 /// The guest agent's vsock port.
 pub const AGENT_PORT: u32 = 52;
 /// Memory for the VMM on top of the guest's, in the cgroup's ceiling.
@@ -97,7 +99,7 @@ impl Firecracker {
         let store = Store::open(db).map_err(store_failure)?;
         // A snapshot restores with the same Firecracker, guest kernel, host kernel and CPU.
         let fingerprint = suspend::fingerprint(
-            "firecracker",
+            CLASS,
             &[
                 &suspend::file_hash(&cfg.firecracker)?,
                 &suspend::file_hash(&cfg.kernel)?,

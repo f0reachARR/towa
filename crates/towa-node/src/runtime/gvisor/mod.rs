@@ -40,6 +40,8 @@ use super::thin::{self, ThinPool};
 use super::{Failure, Observed, Result, Runtime};
 use crate::store::Store;
 
+/// The runtime class name, and the first part of the fingerprint.
+pub const CLASS: &str = "gvisor";
 /// Memory for the Sentry and the gofer on top of the guest's, in the
 /// cgroup's ceiling.
 const SENTRY_OVERHEAD_MIB: u64 = 64;
@@ -118,7 +120,7 @@ impl Gvisor {
         let agent_hash = sha256_file(&cfg.agent).map_err(|e| io("the guest agent", e))?;
         // A checkpoint restores with the same runsc, host kernel and CPU.
         let fingerprint = suspend::fingerprint(
-            "gvisor",
+            CLASS,
             &[&suspend::file_hash(&cfg.runsc)?, &suspend::host_identity()],
         );
         let images = Images::new(cfg.base_dir.join("suspended"))?;

@@ -262,7 +262,7 @@ fn firecracker_runtime(
     Arc::new(
         Firecracker::new(
             firecracker::Config {
-                class: "firecracker".into(),
+                class: firecracker::CLASS.into(),
                 firecracker: fc.firecracker.clone(),
                 jailer: fc.jailer.clone(),
                 kernel: fc.kernel.clone(),
@@ -297,7 +297,7 @@ fn gvisor_runtime(
     Arc::new(
         Gvisor::new(
             gvisor::Config {
-                class: "gvisor".into(),
+                class: gvisor::CLASS.into(),
                 runsc: gv.runsc.clone(),
                 agent: gv.agent.clone(),
                 base_dir: gv.base_dir.clone(),
