@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::{ChildStdin, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::watch;
 use towa_guest_proto::v1::{ErrorDetail, ErrorKind};
 
@@ -146,6 +146,53 @@ impl Execs {
         let Some(program) = spec.argv.first() else {
             return Err(error(ErrorKind::InvalidArgument, "argv is empty"));
         };
+        let (mut cmd, pty) = self.command(program, &spec)?;
+
+        let mut child = cmd.spawn().map_err(|e| {
+            error(
+                ErrorKind::SpawnFailed,
+                format!("cannot start {program}: {e}"),
+            )
+        })?;
+        // The slave's copies in this process close with the command, so the
+        // master reads EIO once the session's processes are gone.
+        drop(cmd);
+        let pid = child.id().expect("a child that was just spawned has a pid") as i32;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let cap = self.shared.config.buffer_bytes;
+        let (changed, _) = watch::channel(());
+        let exec = Arc::new(Exec {
+            id: uuid::Uuid::new_v4().to_string(),
+            pid,
+            state: Mutex::new(State {
+                out: [Ring::new(cap), Ring::new(cap)],
+                exit: None,
+            }),
+            changed,
+            stdin: tokio::sync::Mutex::new(child.stdin.take()),
+            pty: pty.clone(),
+        });
+        self.shared
+            .table
+            .lock()
+            .unwrap()
+            .execs
+            .insert(exec.id.clone(), exec.clone());
+
+        let shared = self.shared.clone();
+        let e = exec.clone();
+        tokio::spawn(finish(shared, e, child, pty, stdout, stderr));
+        Ok(exec)
+    }
+
+    /// The command for `spec`, as `user` in its directory and environment, with pipes or a PTY
+    /// (also given back) for its input and output.
+    fn command(
+        &self,
+        program: &str,
+        spec: &Spec,
+    ) -> Result<(Command, Option<Arc<Pty>>), ErrorDetail> {
         let user = if spec.user.is_empty() {
             None
         } else {
@@ -182,36 +229,7 @@ impl Execs {
                     .process_group(0);
                 None
             }
-            Some(size) => {
-                let (pty, slave) = Pty::open(size)?;
-                let dup = |fd: &OwnedFd| {
-                    fd.try_clone()
-                        .map_err(|e| error(ErrorKind::SpawnFailed, format!("the PTY: {e}")))
-                };
-                cmd.stdin(Stdio::from(dup(&slave)?))
-                    .stdout(Stdio::from(dup(&slave)?))
-                    .stderr(Stdio::from(slave))
-                    .env(
-                        "TERM",
-                        if spec.term.is_empty() {
-                            "xterm-256color"
-                        } else {
-                            &spec.term
-                        },
-                    );
-                // A session of its own (so also its own group), with the
-                // terminal as its controlling terminal.
-                // SAFETY: only async-signal-safe calls between fork and exec.
-                unsafe {
-                    cmd.pre_exec(|| {
-                        if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        Ok(())
-                    });
-                }
-                Some(Arc::new(pty))
-            }
+            Some(size) => Some(in_terminal(&mut cmd, size, &spec.term)?),
         };
         if let Some(u) = &user {
             cmd.uid(u.uid)
@@ -221,99 +239,7 @@ impl Execs {
         }
         cmd.envs(self.shared.extra_env.lock().unwrap().iter());
         cmd.envs(&spec.env);
-
-        let mut child = cmd.spawn().map_err(|e| {
-            error(
-                ErrorKind::SpawnFailed,
-                format!("cannot start {program}: {e}"),
-            )
-        })?;
-        // The slave's copies in this process close with the command, so the
-        // master reads EIO once the session's processes are gone.
-        drop(cmd);
-        let pid = child.id().expect("a child that was just spawned has a pid") as i32;
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let cap = self.shared.config.buffer_bytes;
-        let (changed, _) = watch::channel(());
-        let exec = Arc::new(Exec {
-            id: uuid::Uuid::new_v4().to_string(),
-            pid,
-            state: Mutex::new(State {
-                out: [Ring::new(cap), Ring::new(cap)],
-                exit: None,
-            }),
-            changed,
-            stdin: tokio::sync::Mutex::new(child.stdin.take()),
-            pty: pty.clone(),
-        });
-        self.shared
-            .table
-            .lock()
-            .unwrap()
-            .execs
-            .insert(exec.id.clone(), exec.clone());
-
-        let shared = self.shared.clone();
-        let e = exec.clone();
-        tokio::spawn(async move {
-            let (out, err) = match (pty, stdout, stderr) {
-                (Some(p), _, _) => (tokio::spawn(pump_pty(e.clone(), p)), tokio::spawn(async {})),
-                (None, Some(o), Some(r)) => (
-                    tokio::spawn(pump(e.clone(), Stream::Stdout, o)),
-                    tokio::spawn(pump(e.clone(), Stream::Stderr, r)),
-                ),
-                _ => unreachable!("pipes or a PTY"),
-            };
-            let (out_abort, err_abort) = (out.abort_handle(), err.abort_handle());
-            let exit = match child.wait().await {
-                Ok(status) => {
-                    use std::os::unix::process::ExitStatusExt;
-                    match (status.code(), status.signal()) {
-                        (Some(c), _) => Exit::Code(c),
-                        (None, Some(s)) => Exit::Signal(s),
-                        (None, None) => Exit::Code(-1),
-                    }
-                }
-                Err(err) => {
-                    tracing::error!(exec = %e.id, %err, "waiting for an exec failed");
-                    Exit::Code(-1)
-                }
-            };
-            let drained = async {
-                let _ = out.await;
-                let _ = err.await;
-            };
-            if tokio::time::timeout(shared.config.pipe_grace, drained)
-                .await
-                .is_err()
-            {
-                out_abort.abort();
-                err_abort.abort();
-            }
-            e.stdin.lock().await.take();
-            let kept = {
-                let mut st = e.state.lock().unwrap();
-                st.exit = Some(exit);
-                st.out.iter_mut().map(Ring::shrink).sum::<usize>()
-            };
-            // The table first, so a reader that sees the exit sees the
-            // table as it will stay.
-            let mut table = shared.table.lock().unwrap();
-            table.finished.push_back((e.id.clone(), kept));
-            table.finished_bytes += kept;
-            while table.finished.len() > 1
-                && (table.finished.len() > shared.config.keep_finished
-                    || table.finished_bytes > shared.config.keep_finished_bytes)
-            {
-                let (old, bytes) = table.finished.pop_front().expect("more than one");
-                table.finished_bytes -= bytes;
-                table.execs.remove(&old);
-            }
-            drop(table);
-            e.changed.send_replace(());
-        });
-        Ok(exec)
+        Ok((cmd, pty))
     }
 
     /// Kills every exec still running, with what it started. For a machine
@@ -326,6 +252,106 @@ impl Execs {
             }
         }
     }
+}
+
+/// A new PTY for `cmd`: its terminal as stdin, stdout and stderr, and as the controlling
+/// terminal of a session of its own.
+fn in_terminal(cmd: &mut Command, size: TtySize, term: &str) -> Result<Arc<Pty>, ErrorDetail> {
+    let (pty, slave) = Pty::open(size)?;
+    let dup = |fd: &OwnedFd| {
+        fd.try_clone()
+            .map_err(|e| error(ErrorKind::SpawnFailed, format!("the PTY: {e}")))
+    };
+    cmd.stdin(Stdio::from(dup(&slave)?))
+        .stdout(Stdio::from(dup(&slave)?))
+        .stderr(Stdio::from(slave))
+        .env(
+            "TERM",
+            if term.is_empty() {
+                "xterm-256color"
+            } else {
+                term
+            },
+        );
+    // A session of its own (so also its own group), with the
+    // terminal as its controlling terminal.
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(Arc::new(pty))
+}
+
+/// Pumps an exec's output until its process exits and its output is drained (or the pipes'
+/// grace passes), then records the exit; the table keeps the finished execs within bounds.
+async fn finish(
+    shared: Arc<Shared>,
+    e: Arc<Exec>,
+    mut child: Child,
+    pty: Option<Arc<Pty>>,
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+) {
+    let (out, err) = match (pty, stdout, stderr) {
+        (Some(p), _, _) => (tokio::spawn(pump_pty(e.clone(), p)), tokio::spawn(async {})),
+        (None, Some(o), Some(r)) => (
+            tokio::spawn(pump(e.clone(), Stream::Stdout, o)),
+            tokio::spawn(pump(e.clone(), Stream::Stderr, r)),
+        ),
+        _ => unreachable!("pipes or a PTY"),
+    };
+    let (out_abort, err_abort) = (out.abort_handle(), err.abort_handle());
+    let exit = match child.wait().await {
+        Ok(status) => {
+            use std::os::unix::process::ExitStatusExt;
+            match (status.code(), status.signal()) {
+                (Some(c), _) => Exit::Code(c),
+                (None, Some(s)) => Exit::Signal(s),
+                (None, None) => Exit::Code(-1),
+            }
+        }
+        Err(err) => {
+            tracing::error!(exec = %e.id, %err, "waiting for an exec failed");
+            Exit::Code(-1)
+        }
+    };
+    let drained = async {
+        let _ = out.await;
+        let _ = err.await;
+    };
+    if tokio::time::timeout(shared.config.pipe_grace, drained)
+        .await
+        .is_err()
+    {
+        out_abort.abort();
+        err_abort.abort();
+    }
+    e.stdin.lock().await.take();
+    let kept = {
+        let mut st = e.state.lock().unwrap();
+        st.exit = Some(exit);
+        st.out.iter_mut().map(Ring::shrink).sum::<usize>()
+    };
+    // The table first, so a reader that sees the exit sees the
+    // table as it will stay.
+    let mut table = shared.table.lock().unwrap();
+    table.finished.push_back((e.id.clone(), kept));
+    table.finished_bytes += kept;
+    while table.finished.len() > 1
+        && (table.finished.len() > shared.config.keep_finished
+            || table.finished_bytes > shared.config.keep_finished_bytes)
+    {
+        let (old, bytes) = table.finished.pop_front().expect("more than one");
+        table.finished_bytes -= bytes;
+        table.execs.remove(&old);
+    }
+    drop(table);
+    e.changed.send_replace(());
 }
 
 async fn pump(exec: Arc<Exec>, stream: Stream, mut pipe: impl AsyncRead + Unpin) {
