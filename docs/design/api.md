@@ -193,16 +193,16 @@ Principal とトークンの作成は、冪等キーの対象にしない。
 | 操作 | パス | 権限 |
 | --- | --- | --- |
 | OAuth App の登録、消す | `PUT`、`DELETE /v1/oauth-apps/{name}` | `operator` |
-| OAuth App を読む、一覧 | `GET /v1/oauth-apps/{name}`、`GET /v1/oauth-apps` | トークンを持つ人すべて（マシンのトークンは除く） |
-| ログインを始める | `POST /v1/logins`（冪等キーが要る） | `credentials:write`。`project` を渡すと、その Project の `projects:admin` |
+| OAuth App を読む、一覧 | `GET /v1/oauth-apps/{name}`、`GET /v1/oauth-apps` | `credentials:write`（ログインできる人）か運用者（マシンのトークンは除く） |
+| ログインを始める | `POST /v1/logins`（冪等キーが要る） | `credentials:write`。`project` を渡すと、その Project の `projects:admin`。共有の Credential のログインし直しも、その Project の `projects:admin`。途中のログインは一人 5 つまで（超えると `409`） |
 | ログインを読む | `GET /v1/logins/{id}` | 始めた人（権限の元）か運用者。ほかは `404` |
 
 - **マシンのトークン**：どの経路も `MACHINE_ROUTES` に入れていないので、`403` で断る。
-- **表**：`oauth_apps`（運用者の資源）、`logins`（ログインの資源。`device_code` は封じて置き、終わると消す）、`credential_logins`（Credential ごとに一行。refresh token は封じて置く。アクセストークンの期限、次に更新する時刻 `refresh_ms`、失敗の回数と最後の誤り、借用）。
+- **表**：`oauth_apps`（運用者の資源）、`logins`（ログインの資源。`device_code` は封じて置き、終わると `user_code`、`verification_uri` と一緒に消す）、`credential_logins`（Credential ごとに一行。refresh token は封じて置く。アクセストークンの期限、次に更新する時刻 `refresh_ms`、失敗の回数と最後の誤り、借用）。
 - **封の関連データ**：値は Credential の ID、refresh token は `<Credential の ID>/refresh_token`、`device_code` は `<ログインの ID>/device_code` で封じる。どれも、ほかの行や、ほかの種類の値としては開かない。
 - **外への呼び出しとトランザクション**：`POST /v1/logins` は、冪等キーで送り直しかを確かめてから、トランザクションを開かずに device authorization のエンドポイントを呼び、答えを得てから、冪等キーの記録とログインを一つのトランザクションで書く。送り直しは、最初の応答を返し、OAuth App には問い合わせない。
-- **常駐の処理**：`logins::spawn`（Webhook の送信と同じ形）。期限の来たログインと更新を、一回の実行ごとに 60 秒の借用（`lease_until_ms`、`lease_owner`）で押さえ、借用を持ったまま問い合わせ、答えを借用を条件にした一つのトランザクションで書く。問い合わせの時間は 25 秒までなので、借用のうちに終わる。借用は、まだ期限の来ている行にだけ取り、問い合わせの直前に延ばす（延ばせなければ問い合わせない）。同時に動かす実行は 8 まで。止めるときは `Task::stop` で、実行中のものが書き終わるのを待つ。
-- **行の順番**：Credential の値とトークンを書くトランザクション（完了、ログインし直し、更新、期限切れ）は、`credentials`（取り消されていないことを条件にした空の更新）、`credential_logins`、`credential_values`、イベントの順に行を押さえる。取り消しも同じ順で `credential_logins` と `credential_values` を消すので、PostgreSQL で互いに待ち合って止まらない。完了は、それより前に OAuth App の行を押さえる（OAuth App の変更と削除も、最初にその行を押さえる）。新しい Credential を作る完了は、その次に egress の版を上げる。
+- **常駐の処理**：`logins::spawn`（Webhook の送信と同じ形）。期限の来たログインと更新を、一回の実行ごとに 60 秒の借用（`lease_until_ms`、`lease_owner`）で押さえ、借用を持ったまま問い合わせ、答えを借用を条件にした一つのトランザクションで書く。問い合わせの時間は 25 秒までなので、借用のうちに終わる。借用は、まだ期限の来ている行にだけ取り、問い合わせの直前に延ばす（延ばせなければ問い合わせない）。同時に動かす実行は 8 まで、そのうちログインは 4 までで、各周期では更新を先に取る。答えの書き込みの試し直しは、借用の終わりの 5 秒前で打ち切る。止めるときは `Task::stop` で、実行中のものが書き終わるのを待つ。
+- **行の順番**：Credential の値とトークンを書くトランザクション（完了、ログインし直し、更新、期限切れ）は、`credentials`（取り消されていないことを条件にした空の更新）、`credential_logins`、`credential_values`、イベントの順に行を押さえる。取り消しも同じ順で `credential_logins` と `credential_values` を消すので、PostgreSQL で互いに待ち合って止まらない。完了は、それより前に OAuth App の行を押さえる（OAuth App の変更と削除も、最初にその行を押さえる）。完了の時点で始めた人の principal、member、Project を確かめ直すのは読むだけで、行は押さえない。新しい Credential を作る完了は、その次に egress の版を上げる。
 - **ログインし直しと更新**：ログインし直しは、`credential_logins` の借用も外す。実行中の更新は、借用を失って書けず、ログインし直しのトークンが残る。
 - **towa-broker**：`Resolve` は、値と期限を一つの問い合わせで読む（更新は二つを一つのトランザクションで書く）。期限があれば値に `expires_at` を付け、`ttl` を期限までに縮める。期限を過ぎると、理由 `login-expired` で値を返さない。
 - **誤りの種類**：OAuth App のエンドポイントが断るか応答しないと、`502` の `UPSTREAM_FAILED`。
