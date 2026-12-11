@@ -131,31 +131,7 @@ pub async fn resolve(
     {
         return Ok(Refused(Refusal::NotBound));
     }
-    // Only what `usable` reads: the owner's standing and membership.
-    let mut w = World::default();
-    if let Some(p) = sqlx::query("SELECT operator, disabled FROM principals WHERE id = $1")
-        .bind(&c.owner)
-        .fetch_optional(&mut *conn)
-        .await?
-    {
-        if p.get::<i64, _>(0) != 0 {
-            w.operators.insert(c.owner.clone());
-        }
-        if p.get::<i64, _>(1) != 0 {
-            w.disabled.insert(c.owner.clone());
-        }
-    } else {
-        w.disabled.insert(c.owner.clone());
-    }
-    if sqlx::query("SELECT 1 FROM members WHERE project = $1 AND principal = $2")
-        .bind(&m.project)
-        .bind(&c.owner)
-        .fetch_optional(&mut *conn)
-        .await?
-        .is_some()
-    {
-        w.members.insert((m.project.clone(), c.owner.clone()));
-    }
+    let w = owner_world(&mut conn, &c, &m).await?;
     if !w.usable(&c, &m) {
         return Ok(Refused(Refusal::NotUsable));
     }
@@ -185,6 +161,39 @@ pub async fn resolve(
             .map(|(k, v)| (k, v.into_bytes()))
             .collect(),
     ))
+}
+
+/// Only what `usable` reads: the owner's standing and membership.
+async fn owner_world(
+    conn: &mut sqlx::AnyConnection,
+    c: &Credential,
+    m: &Machine,
+) -> Result<World, sqlx::Error> {
+    let mut w = World::default();
+    if let Some(p) = sqlx::query("SELECT operator, disabled FROM principals WHERE id = $1")
+        .bind(&c.owner)
+        .fetch_optional(&mut *conn)
+        .await?
+    {
+        if p.get::<i64, _>(0) != 0 {
+            w.operators.insert(c.owner.clone());
+        }
+        if p.get::<i64, _>(1) != 0 {
+            w.disabled.insert(c.owner.clone());
+        }
+    } else {
+        w.disabled.insert(c.owner.clone());
+    }
+    if sqlx::query("SELECT 1 FROM members WHERE project = $1 AND principal = $2")
+        .bind(&m.project)
+        .bind(&c.owner)
+        .fetch_optional(&mut *conn)
+        .await?
+        .is_some()
+    {
+        w.members.insert((m.project.clone(), c.owner.clone()));
+    }
+    Ok(w)
 }
 
 /// The fields of `<ruleset>.<slot>` that the ruleset's inject rules write (`value` for a
