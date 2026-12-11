@@ -3,6 +3,8 @@
 
 use std::io::{IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
@@ -110,62 +112,11 @@ pub async fn run(a: Access, first: exec_request::Msg, tty: bool) -> ! {
         .unwrap_or_else(|s| status(s))
         .into_inner();
     let raw = if tty { Raw::enter() } else { None };
-    let detached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let detached = Arc::new(AtomicBool::new(false));
     // Input: stdin, and for a terminal its size changes.
-    {
-        let tx = tx.clone();
-        let detached = detached.clone();
-        tokio::spawn(async move {
-            let mut stdin = tokio::io::stdin();
-            let mut buf = vec![0; 16 * 1024];
-            loop {
-                match stdin.read(&mut buf).await {
-                    Ok(0) | Err(_) => {
-                        let m = exec_request::Msg::CloseStdin(CloseStdin {});
-                        tx.send(ExecRequest { msg: Some(m) }).await.ok();
-                        return;
-                    }
-                    Ok(n) => {
-                        let data = &buf[..n];
-                        if let Some(at) = data.iter().position(|b| tty && *b == DETACH) {
-                            // What was typed before it still goes.
-                            if at > 0 {
-                                let m = exec_request::Msg::Stdin(data[..at].to_vec());
-                                tx.send(ExecRequest { msg: Some(m) }).await.ok();
-                            }
-                            detached.store(true, std::sync::atomic::Ordering::SeqCst);
-                            // Ending our side ends the stream; the session
-                            // runs on in the machine.
-                            return;
-                        }
-                        let m = exec_request::Msg::Stdin(data.to_vec());
-                        if tx.send(ExecRequest { msg: Some(m) }).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
-        });
-    }
+    tokio::spawn(relay_stdin(tx.clone(), detached.clone(), tty));
     if tty {
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let Ok(mut winch) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
-            else {
-                return;
-            };
-            while winch.recv().await.is_some() {
-                let t = term_size();
-                let m = exec_request::Msg::Resize(Resize {
-                    rows: t.rows,
-                    cols: t.cols,
-                });
-                if tx.send(ExecRequest { msg: Some(m) }).await.is_err() {
-                    return;
-                }
-            }
-        });
+        tokio::spawn(relay_resizes(tx.clone()));
     }
     drop(tx);
     let mut stdout = std::io::stdout();
@@ -231,6 +182,59 @@ pub async fn run(a: Access, first: exec_request::Msg, tty: bool) -> ! {
                 }
                 status(s);
             }
+        }
+    }
+}
+
+/// Stdin to the exec until it ends (then its stdin is closed), or for a terminal until Ctrl-]
+/// (then `detached` is set).
+async fn relay_stdin(tx: mpsc::Sender<ExecRequest>, detached: Arc<AtomicBool>, tty: bool) {
+    let mut stdin = tokio::io::stdin();
+    let mut buf = vec![0; 16 * 1024];
+    loop {
+        match stdin.read(&mut buf).await {
+            Ok(0) | Err(_) => {
+                let m = exec_request::Msg::CloseStdin(CloseStdin {});
+                tx.send(ExecRequest { msg: Some(m) }).await.ok();
+                return;
+            }
+            Ok(n) => {
+                let data = &buf[..n];
+                if let Some(at) = data.iter().position(|b| tty && *b == DETACH) {
+                    // What was typed before it still goes.
+                    if at > 0 {
+                        let m = exec_request::Msg::Stdin(data[..at].to_vec());
+                        tx.send(ExecRequest { msg: Some(m) }).await.ok();
+                    }
+                    detached.store(true, std::sync::atomic::Ordering::SeqCst);
+                    // Ending our side ends the stream; the session
+                    // runs on in the machine.
+                    return;
+                }
+                let m = exec_request::Msg::Stdin(data.to_vec());
+                if tx.send(ExecRequest { msg: Some(m) }).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The terminal's size, each time it changes.
+async fn relay_resizes(tx: mpsc::Sender<ExecRequest>) {
+    let Ok(mut winch) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+    else {
+        return;
+    };
+    while winch.recv().await.is_some() {
+        let t = term_size();
+        let m = exec_request::Msg::Resize(Resize {
+            rows: t.rows,
+            cols: t.cols,
+        });
+        if tx.send(ExecRequest { msg: Some(m) }).await.is_err() {
+            return;
         }
     }
 }
