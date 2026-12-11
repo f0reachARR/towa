@@ -666,3 +666,62 @@ fn rand_key() -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     N.fetch_add(1, Ordering::SeqCst).to_string()
 }
+
+/// Revoking a machine's token Credential while the machine is deleted: both take the machine's
+/// row before the Credential's, so neither deadlocks (PostgreSQL would abort one with a 500).
+#[tokio::test]
+async fn revoking_a_machine_token_while_deleting_its_machine() {
+    for (name, db, _d) in common::dbs().await {
+        let node = TestNode::with_egress().await;
+        let api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        put(
+            &api,
+            &format!("/v1/egress/secret-sources/{BROKER_SOURCE}"),
+            json!({"type": "grpc", "endpoint": "unix:/run/towa-broker.sock"}),
+        )
+        .await;
+        put(&api, "/v1/egress/rulesets/towa", json!({
+            "slots": {"token": {"placeholder": "towa_m_{id}", "hints": {"env": ["TOWA_TOKEN"]}}},
+            "allow": [{"hosts": ["towa.test"]}],
+            "inject": [{"slot": "token", "hosts": ["towa.test"], "header": "authorization"}],
+        })).await;
+        put(
+            &api,
+            "/v1/egress/profiles/agent",
+            json!({"rulesets": ["towa"]}),
+        )
+        .await;
+        api.post(
+            &format!("/v1/projects/{}/templates", s.project),
+            "t-net",
+            json!({"name": "net", "image": "base", "runtime_class": CLASS, "network": "egress",
+                   "resources": {"vcpus": 1, "memory_bytes": 256 * MIB, "disk_bytes": 1024 * MIB}}),
+        )
+        .await;
+        let machines = format!("/v1/projects/{}/machines", s.project);
+        for round in 0..8 {
+            let m = api
+                .post(
+                    &machines,
+                    &format!("dl-{round}"),
+                    json!({"template": "net", "egress": {"profile": "agent"},
+                           "spawn": {"classes": [CLASS], "max_children": 1}}),
+                )
+                .await;
+            let id = m["id"].as_str().unwrap().to_owned();
+            let crd = m["egress"]["credentials"][MACHINE_TOKEN_SLOT]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let revoke = format!("/v1/credentials/{crd}");
+            let delete = format!("/v1/machines/{id}");
+            let (r, d) = tokio::join!(
+                api.call(&api.token, Method::DELETE, &revoke, None, None),
+                api.call(&api.token, Method::DELETE, &delete, None, None),
+            );
+            assert!(r.0 < 500, "{name} round {round}: the revoke: {r:?}");
+            assert!(d.0 < 500, "{name} round {round}: the delete: {d:?}");
+        }
+    }
+}

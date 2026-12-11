@@ -449,6 +449,14 @@ pub(super) async fn revoke_credential(
     if r.get::<i64, _>("revoked") != 0 {
         return Ok(StatusCode::NO_CONTENT);
     }
+    // A machine's token: the machine's row before the Credential's, the order in which
+    // deleting the machine takes them (machines::end_own_token); the other order deadlocks.
+    if let Some(m) = r.get::<Option<String>, _>("machine") {
+        sqlx::query("UPDATE machines SET desired = desired WHERE id = $1")
+            .bind(&m)
+            .execute(&mut *tx)
+            .await?;
+    }
     sqlx::query("UPDATE credentials SET revoked = 1 WHERE id = $1")
         .bind(&id)
         .execute(&mut *tx)
