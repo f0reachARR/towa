@@ -18,6 +18,7 @@ use sqlx::Row;
 use towa_api::broker::{Refusal, Resolved, resolve};
 
 const CLIENT_ID: &str = "Iv1.towa-test";
+const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Status {
@@ -55,6 +56,14 @@ struct Gh {
     /// Access tokens' life; none: no expiry and no refresh token (an OAuth App's).
     expires_in: Option<i64>,
     device_expires_in: i64,
+    /// The polling interval given with each code.
+    interval: i64,
+    /// Device code polls are answered only after the client gave up (a token endpoint that
+    /// hangs for logins).
+    hang_polls: bool,
+    /// Hanging polls now, and the most at once.
+    hanging: usize,
+    max_hanging: usize,
     mode: RefreshMode,
     /// The first poll of each code is answered `slow_down`.
     slow_down_first: bool,
@@ -117,7 +126,7 @@ async fn device_code(
         },
     );
     axum::Json(json!({"device_code": dc, "user_code": uc,
-        "verification_uri": format!("{}/login/device", f.url), "expires_in": gh.device_expires_in, "interval": 1}))
+        "verification_uri": format!("{}/login/device", f.url), "expires_in": gh.device_expires_in, "interval": gh.interval}))
 }
 
 async fn token(
@@ -125,6 +134,23 @@ async fn token(
     headers: HeaderMap,
     axum::Form(form): axum::Form<HashMap<String, String>>,
 ) -> (StatusCode, axum::Json<Value>) {
+    let device = form.get("grant_type").map(String::as_str) == Some(DEVICE_GRANT);
+    if device && f.get(|g| g.hang_polls) {
+        /// Counts a hanging poll until it ends or towa-api gives up on it (the handler dropped).
+        struct Hanging(FakeGitHub);
+        impl Drop for Hanging {
+            fn drop(&mut self) {
+                self.0.set(|g| g.hanging -= 1);
+            }
+        }
+        f.set(|g| {
+            g.hanging += 1;
+            g.max_hanging = g.max_hanging.max(g.hanging);
+        });
+        let _h = Hanging(f.clone());
+        // Longer than towa-api's request time (test_logins): it gives up first.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
     let mut gh = f.s.lock().unwrap();
     form_ok(&mut gh, &headers, &form);
     let ok = |v: Value| (StatusCode::OK, axum::Json(v));
@@ -135,7 +161,7 @@ async fn token(
         )
     };
     match form.get("grant_type").map(String::as_str) {
-        Some("urn:ietf:params:oauth:grant-type:device_code") => {
+        Some(DEVICE_GRANT) => {
             let dc = form.get("device_code").cloned().unwrap_or_default();
             let slow_down_first = gh.slow_down_first;
             let Some(d) = gh.devices.get_mut(&dc) else {
@@ -192,6 +218,10 @@ impl FakeGitHub {
                 refresh: vec![],
                 expires_in,
                 device_expires_in: 900,
+                interval: 1,
+                hang_polls: false,
+                hanging: 0,
+                max_hanging: 0,
                 mode: RefreshMode::Rotate,
                 slow_down_first: false,
                 refreshes: 0,
@@ -531,6 +561,22 @@ async fn oauth_apps_are_an_operators() {
         assert_eq!(st, 200, "{name}: {v}");
         assert_eq!(v["oauth_apps"][0]["name"], "github", "{name}: {v}");
         assert_eq!(v["oauth_apps"][0]["client_id"], CLIENT_ID, "{name}");
+        // Not a token that may not log in (no credentials:write).
+        let (st, t) = api
+            .call(
+                &w.alice.token,
+                Method::POST,
+                "/v1/tokens",
+                None,
+                Some(json!({"scopes": ["machines:read"]})),
+            )
+            .await;
+        assert_eq!(st, 201, "{name}: {t}");
+        let read_only = t["token"].as_str().unwrap();
+        for path in ["/v1/oauth-apps", "/v1/oauth-apps/github"] {
+            let (st, v) = api.call(read_only, Method::GET, path, None, None).await;
+            assert_eq!(st, 403, "{name}: {path}: {v}");
+        }
         let (st, _) = put(
             api,
             &w.alice.token,
@@ -663,8 +709,8 @@ async fn oauth_apps_are_an_operators() {
 #[tokio::test]
 async fn a_login_completes_and_machines_use_the_token_without_holding_it() {
     for (name, db, _d) in common::dbs().await {
-        // An access token of 6 seconds: refreshed 3 seconds before it expires.
-        let w = World::start(db, Some(6)).await;
+        // An access token of 10 seconds: refreshed 3 seconds before it expires.
+        let w = World::start(db, Some(10)).await;
         let api = &w.api;
         w.gh.set(|g| g.slow_down_first = true);
         // A second towa-api's loop on the same database: the leases keep it from refreshing
@@ -763,13 +809,17 @@ async fn a_login_completes_and_machines_use_the_token_without_holding_it() {
         assert_eq!(completed[0].0, None, "{name}");
         assert_eq!(completed[0].1["credential"], cred.as_str(), "{name}");
         assert_eq!(w.events("credential.created").await.len(), 1, "{name}");
-        // The device code is gone with the login.
-        let dc: Option<String> = sqlx::query_scalar("SELECT device_code FROM logins WHERE id = $1")
-            .bind(&id)
-            .fetch_one(&api.db.pool)
-            .await
-            .unwrap();
-        assert!(dc.is_none(), "{name}");
+        // The device code is gone with the login, and the code entered and where.
+        let r = sqlx::query(
+            "SELECT device_code, user_code, verification_uri FROM logins WHERE id = $1",
+        )
+        .bind(&id)
+        .fetch_one(&api.db.pool)
+        .await
+        .unwrap();
+        assert!(r.get::<Option<String>, _>(0).is_none(), "{name}");
+        assert_eq!(r.get::<String, _>(1), "", "{name}");
+        assert_eq!(r.get::<String, _>(2), "", "{name}");
 
         // シナリオ: マシンの中では、本物のトークンを持たずに使える
         let (a1, _) = w.machine(&w.alice, "m1", &cred).await;
@@ -781,7 +831,7 @@ async fn a_login_completes_and_machines_use_the_token_without_holding_it() {
         let (first, expires) = value_for(api, &cred, &a1).await.unwrap();
         assert!(first.starts_with("gho_test_"), "{name}: {first}");
         let left = expires.unwrap() - towa_api::db::now_ms();
-        assert!(left > 0 && left <= 6000, "{name}: expires in {left} ms");
+        assert!(left > 0 && left <= 10_000, "{name}: expires in {left} ms");
         // The guest is given placeholders only: the node's configuration has none of the tokens.
         let kanata = w._node.kanata.clone().unwrap();
         let config = kanata.config().unwrap().to_string();
@@ -1161,9 +1211,19 @@ async fn shared_logins_refusals_and_who_reads_them() {
             "expired",
             "{name}"
         );
-        // A code that lapses with no answer from GitHub to say so: expired by its time.
-        w.gh.set(|g| g.device_expires_in = 1);
+        // A code that lapses with no answer from GitHub to say so: expired by its time. Its
+        // interval is longer than its life: the first poll at its expiry, not after.
+        w.gh.set(|g| {
+            g.device_expires_in = 1;
+            g.interval = 5;
+        });
         let lapsed = w.login(&w.alice, "a3", json!({"app": "github"})).await;
+        let r = sqlx::query("SELECT next_ms, expires_ms FROM logins WHERE id = $1")
+            .bind(lapsed["id"].as_str().unwrap())
+            .fetch_one(&api.db.pool)
+            .await
+            .unwrap();
+        assert_eq!(r.get::<i64, _>(0), r.get::<i64, _>(1), "{name}");
         assert_eq!(
             w.ended(lapsed["id"].as_str().unwrap()).await,
             "expired",
@@ -1263,5 +1323,242 @@ async fn shared_logins_refusals_and_who_reads_them() {
             "{name}: {v}"
         );
         nothing_in_plain_text(api, name).await;
+    }
+}
+
+impl World {
+    async fn role(&self, who: &Person, role: &str) {
+        let (st, v) = put(
+            &self.api,
+            &self.api.token,
+            &format!("/v1/projects/{}/members/{}", self.s.project, who.id),
+            json!({"role": role}),
+        )
+        .await;
+        assert_eq!(st, 200, "{v}");
+    }
+
+    /// A login approved at once and ended: its state and row.
+    async fn approved(&self, l: &Value) -> (String, Value) {
+        let id = l["id"].as_str().unwrap();
+        self.gh
+            .decide(l["user_code"].as_str().unwrap(), Status::Approved);
+        let state = self.ended(id).await;
+        let r = sqlx::query("SELECT credential, error, user_code FROM logins WHERE id = $1")
+            .bind(id)
+            .fetch_one(&self.api.db.pool)
+            .await
+            .unwrap();
+        let row = json!({"credential": r.get::<Option<String>, _>(0),
+                         "error": r.get::<Option<String>, _>(1), "user_code": r.get::<String, _>(2)});
+        (state, row)
+    }
+}
+
+#[tokio::test]
+async fn standing_is_read_again_when_a_login_completes() {
+    for (name, db, _d) in common::dbs().await {
+        let w = World::start(db, None).await;
+        let api = &w.api;
+        let p = json!({"app": "github", "project": w.s.project});
+
+        // The project's admin no more when the code is entered: no Credential.
+        let l = w.login(&w.carol, "c1", p.clone()).await;
+        w.role(&w.carol, "member").await;
+        let (state, row) = w.approved(&l).await;
+        assert_eq!(state, "failed", "{name}: {row}");
+        assert!(row["credential"].is_null(), "{name}: {row}");
+        assert!(
+            row["error"].as_str().unwrap().contains("admin"),
+            "{name}: {row}"
+        );
+        assert_eq!(
+            row["user_code"], "",
+            "{name}: the code goes with a failed login too"
+        );
+        let failed = w.events("credential.login_failed").await;
+        assert_eq!(failed.len(), 1, "{name}");
+        assert_eq!(failed[0].1["reason"], "failed", "{name}");
+        w.role(&w.carol, "admin").await;
+
+        // An operator has every role: their shared login completes without a membership.
+        let l = w.login(&api_person(api), "o1", p.clone()).await;
+        let (state, row) = w.approved(&l).await;
+        assert_eq!(state, "completed", "{name}: {row}");
+
+        // A shared Credential's login again takes the project's admin, at the start...
+        let l = w.login(&w.carol, "c2", p.clone()).await;
+        let (state, row) = w.approved(&l).await;
+        assert_eq!(state, "completed", "{name}: {row}");
+        let shared = row["credential"].as_str().unwrap().to_owned();
+        w.role(&w.carol, "member").await;
+        let again = json!({"app": "github", "credential": shared});
+        let (st, v) = w.start_login(&w.carol, "c3", again.clone()).await;
+        assert_eq!(st, 403, "{name}: its owner, a member now: {v}");
+        // ...and at the end.
+        w.role(&w.carol, "admin").await;
+        let l = w.login(&w.carol, "c4", again.clone()).await;
+        w.role(&w.carol, "member").await;
+        let (state, row) = w.approved(&l).await;
+        assert_eq!(state, "failed", "{name}: {row}");
+        w.role(&w.carol, "admin").await;
+        let l = w.login(&w.carol, "c5", again.clone()).await;
+        let (state, _) = w.approved(&l).await;
+        assert_eq!(state, "completed", "{name}");
+
+        // A personal Credential's login again: its owner or an operator.
+        let l = w.login(&w.alice, "a1", json!({"app": "github"})).await;
+        let (_, row) = w.approved(&l).await;
+        let personal = row["credential"].as_str().unwrap().to_owned();
+        let mine = json!({"app": "github", "credential": personal});
+        let l = w.login(&api_person(api), "o2", mine.clone()).await;
+        let (state, row) = w.approved(&l).await;
+        assert_eq!(state, "completed", "{name}: an operator: {row}");
+
+        // The starter disabled when the code is entered: no Credential.
+        let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM credentials")
+            .fetch_one(&api.db.pool)
+            .await
+            .unwrap();
+        let l = w.login(&w.alice, "a2", json!({"app": "github"})).await;
+        let again = w.login(&w.alice, "a3", mine.clone()).await;
+        sqlx::query("UPDATE principals SET disabled = 1 WHERE id = $1")
+            .bind(&w.alice.id)
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        for l in [l, again] {
+            let (state, row) = w.approved(&l).await;
+            assert_eq!(state, "failed", "{name}: {row}");
+            assert!(
+                row["error"].as_str().unwrap().contains("disabled"),
+                "{name}: {row}"
+            );
+        }
+        let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM credentials")
+            .fetch_one(&api.db.pool)
+            .await
+            .unwrap();
+        assert_eq!(after, before, "{name}: no Credential made");
+        nothing_in_plain_text(api, name).await;
+    }
+}
+
+#[tokio::test]
+async fn pending_logins_are_capped_and_do_not_hold_back_refreshes() {
+    for (name, db, _d) in common::dbs().await {
+        // Tokens of 4 seconds: refreshed every 2.
+        let w = World::start(db, Some(4)).await;
+        let api = &w.api;
+        let l = w.login(&w.alice, "first", json!({"app": "github"})).await;
+        let (state, row) = w.approved(&l).await;
+        assert_eq!(state, "completed", "{name}: {row}");
+        let cred = row["credential"].as_str().unwrap().to_owned();
+
+        // Fifteen logins whose polls hang, more than all the slots: each ties one up for a
+        // request's time.
+        w.gh.set(|g| g.hang_polls = true);
+        let mut first = Value::Null;
+        for who in [&w.alice, &w.bob, &w.carol] {
+            for i in 0..5 {
+                let l = w
+                    .login(who, &format!("hang-{i}"), json!({"app": "github"}))
+                    .await;
+                if first.is_null() {
+                    first = l;
+                }
+            }
+        }
+        // A sixth pending for one person: 409; the same key again still answers as before.
+        let (st, v) = w
+            .start_login(&w.alice, "hang-5", json!({"app": "github"}))
+            .await;
+        assert_eq!(
+            (st, &v["error"]["kind"]),
+            (409, &json!("FAILED_PRECONDITION")),
+            "{name}: {v}"
+        );
+        assert_eq!(v["error"]["pending"], 5, "{name}: {v}");
+        let (st, v) = w
+            .start_login(&w.alice, "hang-0", json!({"app": "github"}))
+            .await;
+        assert_eq!((st, &v["id"]), (201, &first["id"]), "{name}: {v}");
+
+        // The refreshes go on meanwhile.
+        let refreshes = w.gh.get(|g| g.refreshes);
+        let start = Instant::now();
+        while w.gh.get(|g| g.refreshes) < refreshes + 3 {
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "{name}: refreshes held back: {} in {:?}",
+                w.gh.get(|g| g.refreshes) - refreshes,
+                start.elapsed()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            w.events("credential.login_expired").await.is_empty(),
+            "{name}"
+        );
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM credential_logins WHERE credential = $1")
+                .bind(&cred)
+                .fetch_one(&api.db.pool)
+                .await
+                .unwrap();
+        assert_eq!(state, "active", "{name}");
+        // Logins never ran more than half the slots at once.
+        let most = w.gh.get(|g| g.max_hanging);
+        assert!((2..=4).contains(&most), "{name}: {most} polls at once");
+        w.gh.set(|g| g.hang_polls = false);
+    }
+}
+
+#[tokio::test]
+async fn refreshes_that_fail_until_the_token_expires_expire_the_login() {
+    for (name, db, _d) in common::dbs().await {
+        let w = World::start(db, Some(4)).await;
+        let api = &w.api;
+        let l = w.login(&w.alice, "l1", json!({"app": "github"})).await;
+        let (state, row) = w.approved(&l).await;
+        assert_eq!(state, "completed", "{name}: {row}");
+        let cred = row["credential"].as_str().unwrap().to_owned();
+        // No answer from now on: tried again until the access token expires, then no more.
+        w.gh.set(|g| g.mode = RefreshMode::Fail);
+        let start = Instant::now();
+        while w.events("credential.login_expired").await.is_empty() {
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "{name}: never expired"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let r = sqlx::query(
+            "SELECT state, last_error, access_expires_ms, refresh_ms FROM credential_logins WHERE credential = $1",
+        )
+        .bind(&cred)
+        .fetch_one(&api.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(r.get::<String, _>(0), "expired", "{name}");
+        assert_eq!(
+            r.get::<Option<String>, _>(1).as_deref(),
+            Some("answered 500"),
+            "{name}"
+        );
+        // Not before the access token's expiry.
+        assert!(towa_api::db::now_ms() >= r.get::<i64, _>(2), "{name}");
+        assert!(r.get::<Option<i64>, _>(3).is_none(), "{name}");
+        let tries = w.gh.get(|g| g.refreshes);
+        assert!(tries >= 2, "{name}: tried again: {tries}");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            w.gh.get(|g| g.refreshes),
+            tries,
+            "{name}: asked after it expired"
+        );
+        let expired = w.events("credential.login_expired").await;
+        assert_eq!(expired.len(), 1, "{name}: once");
+        assert_eq!(expired[0].1["error"], "answered 500", "{name}");
     }
 }

@@ -8,6 +8,7 @@ use sqlx::Row;
 
 use super::oauth::{self, Answer, App, OAuthError, Tokens};
 use super::{Due, LoginState, Run, TokenState, device_code_aad, refresh_at, refresh_token_aad};
+use crate::auth::Role;
 use crate::db::{Tx, now_ms};
 use crate::events::{Actor, EventKind, emit};
 
@@ -82,12 +83,12 @@ pub async fn poll(run: &Run, id: &str) -> anyhow::Result<()> {
         )
         .await;
     };
-    if !run.renew(Due::Login, &l.id).await? {
+    let Some(lease_until) = run.renew(Due::Login, &l.id).await? else {
         return Ok(());
-    }
+    };
     match oauth::poll(&run.http, &app, &device_code).await {
         // The device code works once: the write is tried again while the tokens are here.
-        Answer::Ok(tokens) => run.write(|| complete(run, &l, &tokens)).await,
+        Answer::Ok(tokens) => run.write(lease_until, || complete(run, &l, &tokens)).await,
         Answer::Refused(code) => match OAuthError::parse(&code) {
             Some(OAuthError::AuthorizationPending) => again(run, &l, l.interval_ms, None).await,
             Some(OAuthError::SlowDown) => {
@@ -149,7 +150,8 @@ async fn finish(
     Ok(())
 }
 
-/// The login's end, if this run still holds it pending: the device code goes.
+/// The login's end, if this run still holds it pending: the device code goes, and the code
+/// the user entered and where (kept as `''`: the columns are `NOT NULL`).
 async fn end(
     tx: &mut Tx<'_>,
     run: &Run,
@@ -158,7 +160,8 @@ async fn end(
     error: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
     Ok(sqlx::query(
-        "UPDATE logins SET state = $1, error = $2, device_code = NULL, finished_ms = $3, lease_until_ms = 0 \
+        "UPDATE logins SET state = $1, error = $2, device_code = NULL, user_code = '', verification_uri = '', \
+         finished_ms = $3, lease_until_ms = 0 \
          WHERE id = $4 AND state = $5 AND lease_owner = $6",
     )
     .bind(state.as_str())
@@ -224,6 +227,10 @@ async fn complete(run: &Run, l: &Login, tokens: &Tokens) -> anyhow::Result<()> {
         return finish(run, l, LoginState::Failed, Some("the OAuth App is gone")).await;
     };
     let app = &app;
+    if let Some(why) = standing(&mut tx, l).await? {
+        drop(tx);
+        return finish(run, l, LoginState::Failed, Some(why)).await;
+    }
     // A new Credential queues behind the writers that delete what it names, as one made with
     // its value does (api::egress::credentials).
     if l.credential.is_none() {
@@ -277,6 +284,75 @@ async fn complete(run: &Run, l: &Login, tokens: &Tokens) -> anyhow::Result<()> {
     tx.commit().await?;
     run.db.events.notify_waiters();
     Ok(())
+}
+
+/// Whether the login's starter may still have what it started, read again at its completion:
+/// its principal (and its token's holder) still enabled; for a Credential shared with a
+/// project, the project still there and the starter still its admin (an operator has every
+/// role); for a login again, the starter still the Credential's owner or an operator. Why not,
+/// if not.
+async fn standing(tx: &mut Tx<'_>, l: &Login) -> anyhow::Result<Option<&'static str>> {
+    let holder = l.actor.holder.as_deref().unwrap_or_default();
+    let rows =
+        sqlx::query("SELECT id, operator, disabled FROM principals WHERE id = $1 OR id = $2")
+            .bind(l.authority())
+            .bind(holder)
+            .fetch_all(&mut **tx)
+            .await?;
+    let operator = rows
+        .iter()
+        .find(|r| r.get::<String, _>(0) == l.authority())
+        .map(|r| r.get::<i64, _>(1) != 0);
+    let Some(operator) = operator else {
+        return Ok(Some("the login's starter is gone"));
+    };
+    let enabled = |id: &str| {
+        rows.iter()
+            .any(|r| r.get::<String, _>(0) == id && r.get::<i64, _>(2) == 0)
+    };
+    if !enabled(l.authority()) || !enabled(holder) {
+        return Ok(Some("the login's starter is disabled"));
+    }
+    // A login again: the Credential's own project (a revoked or missing one fails later).
+    let project = match &l.credential {
+        Some(c) => {
+            let Some(r) = sqlx::query("SELECT owner, project FROM credentials WHERE id = $1")
+                .bind(c)
+                .fetch_optional(&mut **tx)
+                .await?
+            else {
+                return Ok(None);
+            };
+            if !operator && r.get::<String, _>(0) != l.authority() {
+                return Ok(Some(
+                    "the login's starter may no longer replace the Credential",
+                ));
+            }
+            r.get::<Option<String>, _>(1)
+        }
+        None => l.project.clone(),
+    };
+    let Some(project) = project else {
+        return Ok(None);
+    };
+    if sqlx::query("SELECT id FROM projects WHERE id = $1")
+        .bind(&project)
+        .fetch_optional(&mut **tx)
+        .await?
+        .is_none()
+    {
+        return Ok(Some("the project is gone"));
+    }
+    let admin = sqlx::query("SELECT role FROM members WHERE project = $1 AND principal = $2")
+        .bind(&project)
+        .bind(l.authority())
+        .fetch_optional(&mut **tx)
+        .await?
+        .is_some_and(|r| Role::parse(&r.get::<String, _>(0)) == Some(Role::Admin));
+    if !operator && !admin {
+        return Ok(Some("the login's starter is no longer the project's admin"));
+    }
+    Ok(None)
 }
 
 /// A login again: the value and the tokens of a Credential not revoked, of the app's slot.

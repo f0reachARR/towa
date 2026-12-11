@@ -138,6 +138,18 @@ pub fn refresh_at(settings: &Settings, now: i64, expires_in: i64) -> i64 {
 /// At most this many runs at once (each holds a pool connection at its start and its end):
 /// the rest wait for a later tick, their leases untaken.
 const MAX_RUNNING: usize = 8;
+/// At most this many of them polling logins: the rest of the slots stay for refreshes, which a
+/// crowd of pending logins (each up to a request's time) must not hold back past an expiry.
+const MAX_LOGINS_RUNNING: usize = MAX_RUNNING / 2;
+
+/// How many refreshes and how many logins to take now, `logins` and `refreshes` running:
+/// refreshes first, logins in what is left of their half.
+fn rooms(logins: usize, refreshes: usize) -> (usize, usize) {
+    let free = MAX_RUNNING.saturating_sub(logins + refreshes);
+    let refresh_room = free;
+    let login_room = MAX_LOGINS_RUNNING.saturating_sub(logins).min(free);
+    (refresh_room, login_room)
+}
 
 /// The background task: `stop` lets the runs under way end (a refresh cut between the
 /// server's answer and its write loses the login), `abort` does not.
@@ -159,6 +171,24 @@ impl Task {
     }
 }
 
+/// The runs under way, logins apart from refreshes.
+struct Running {
+    logins: tokio::task::JoinSet<()>,
+    refreshes: tokio::task::JoinSet<()>,
+}
+
+impl Running {
+    fn reap(&mut self) {
+        while self.logins.try_join_next().is_some() {}
+        while self.refreshes.try_join_next().is_some() {}
+    }
+
+    async fn join_all(&mut self) {
+        while self.logins.join_next().await.is_some() {}
+        while self.refreshes.join_next().await.is_some() {}
+    }
+}
+
 /// Polls the pending logins and refreshes the access tokens due, in the background, until
 /// aborted. Without towa-broker's keys there are no logins, and it ends at once.
 pub fn spawn(db: Db, settings: Settings, broker: Option<Arc<Broker>>) -> Task {
@@ -167,43 +197,22 @@ pub fn spawn(db: Db, settings: Settings, broker: Option<Arc<Broker>>) -> Task {
     let handle = tokio::spawn(async move {
         let Some(broker) = broker else { return };
         let http = oauth::client(&settings);
-        let mut running = tokio::task::JoinSet::new();
+        let mut running = Running {
+            logins: tokio::task::JoinSet::new(),
+            refreshes: tokio::task::JoinSet::new(),
+        };
         loop {
             let woken = db.events.notified();
             let owner = crate::ids::new_id("lease");
-            while running.try_join_next().is_some() {}
-            for kind in [Due::Login, Due::Refresh] {
-                let room = MAX_RUNNING.saturating_sub(running.len());
-                if room == 0 {
-                    break;
-                }
-                let ids = match take(&db, kind, &owner, room).await {
-                    Ok(ids) => ids,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "logins due");
-                        continue;
-                    }
-                };
-                for id in ids {
-                    let run = Run {
-                        db: db.clone(),
-                        http: http.clone(),
-                        settings: settings.clone(),
-                        broker: broker.clone(),
-                        owner: owner.clone(),
-                    };
-                    running.spawn(async move {
-                        let r = match kind {
-                            Due::Login => device::poll(&run, &id).await,
-                            Due::Refresh => refresh::run(&run, &id).await,
-                        };
-                        if let Err(e) = r {
-                            tracing::warn!(id = %id, error = %e, "a login");
-                        }
-                        let _ = release(&run.db, kind, &id, &run.owner).await;
-                    });
-                }
-            }
+            running.reap();
+            let base = Run {
+                db: db.clone(),
+                http: http.clone(),
+                settings: settings.clone(),
+                broker: broker.clone(),
+                owner,
+            };
+            tick(&base, &mut running).await;
             tokio::select! {
                 _ = woken => {}
                 _ = tokio::time::sleep(TICK) => {}
@@ -214,15 +223,47 @@ pub fn spawn(db: Db, settings: Settings, broker: Option<Arc<Broker>>) -> Task {
         }
         // Stopping: the runs under way end within their request's time and a write.
         let grace = Duration::from_secs(settings.timeout_secs + 10);
-        let _ = tokio::time::timeout(grace, async {
-            while running.join_next().await.is_some() {}
-        })
-        .await;
+        let _ = tokio::time::timeout(grace, running.join_all()).await;
     });
     Task { handle, stop }
 }
 
+/// One look for what is due: the refreshes first, then the logins in their share of the slots.
+async fn tick(base: &Run, running: &mut Running) {
+    for kind in [Due::Refresh, Due::Login] {
+        let (refresh_room, login_room) = rooms(running.logins.len(), running.refreshes.len());
+        let (room, set) = match kind {
+            Due::Refresh => (refresh_room, &mut running.refreshes),
+            Due::Login => (login_room, &mut running.logins),
+        };
+        if room == 0 {
+            continue;
+        }
+        let ids = match take(&base.db, kind, &base.owner, room).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                tracing::warn!(error = %e, "logins due");
+                continue;
+            }
+        };
+        for id in ids {
+            let run = base.clone();
+            set.spawn(async move {
+                let r = match kind {
+                    Due::Login => device::poll(&run, &id).await,
+                    Due::Refresh => refresh::run(&run, &id).await,
+                };
+                if let Err(e) = r {
+                    tracing::warn!(id = %id, error = %e, "a login");
+                }
+                let _ = release(&run.db, kind, &id, &run.owner).await;
+            });
+        }
+    }
+}
+
 /// What one run needs.
+#[derive(Clone)]
 pub struct Run {
     pub db: Db,
     pub http: reqwest::Client,
@@ -233,49 +274,69 @@ pub struct Run {
 }
 
 impl Run {
-    /// The lease renewed just before a request, if this run still holds it: a run that waited
-    /// (for a pool connection, say) past its lease does not ask with what another run may have
-    /// asked with already (a refresh token used twice expires the login).
-    pub(crate) async fn renew(&self, due: Due, id: &str) -> anyhow::Result<bool> {
+    /// The lease renewed just before a request, if this run still holds it: its new end. A run
+    /// that waited (for a pool connection, say) past its lease does not ask with what another
+    /// run may have asked with already (a refresh token used twice expires the login).
+    pub(crate) async fn renew(&self, due: Due, id: &str) -> anyhow::Result<Option<i64>> {
         let (table, key, _) = due.query();
         let now = now_ms();
-        Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
+        let until = now + LEASE_MS;
+        let n = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {table} SET lease_until_ms = $1 \
              WHERE {key} = $2 AND lease_owner = $3 AND lease_until_ms > $4"
         )))
-        .bind(now + LEASE_MS)
+        .bind(until)
         .bind(id)
         .bind(&self.owner)
         .bind(now)
         .execute(&self.db.pool)
         .await?
-        .rows_affected()
-            > 0)
+        .rows_affected();
+        Ok((n > 0).then_some(until))
     }
 
-    /// Writes what an endpoint answered, tried again a few times while the tokens are still
-    /// here: a refresh token or device code the server has used does not work twice.
-    pub(crate) async fn write<F, Fut>(&self, mut f: F) -> anyhow::Result<()>
+    /// Writes what an endpoint answered, tried again while the tokens are still here (a refresh
+    /// token or device code the server has used does not work twice), but only within the
+    /// lease, which ends at `lease_until` (UNIX ms).
+    pub(crate) async fn write<F, Fut>(&self, lease_until: i64, f: F) -> anyhow::Result<()>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
-        let mut wait = Duration::from_millis(200);
-        for _ in 0..WRITE_TRIES - 1 {
-            match f().await {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    tracing::warn!(error = %e, "writing a login's answer: tried again");
-                    tokio::time::sleep(wait).await;
-                    wait *= 2;
-                }
-            }
-        }
-        f().await
+        write_within(lease_until - WRITE_MARGIN_MS, f).await
     }
 }
 
-/// How often `Run::write` tries (about 6 seconds in all, well within the lease).
+/// How long before the lease's end the write gives up: another towa-api may take the row then.
+const WRITE_MARGIN_MS: i64 = 5_000;
+
+/// `f` tried until it succeeds, a few times with a wait that doubles, each try (a pool
+/// connection's wait included) and each wait cut at `deadline` (UNIX ms). Past it, the answer
+/// is lost: the next run finds the row as it was (docs/design/logins.md, "答えを失うとき").
+async fn write_within<F, Fut>(deadline: i64, mut f: F) -> anyhow::Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let left = || Duration::from_millis(u64::try_from(deadline - now_ms()).unwrap_or(0));
+    let mut wait = Duration::from_millis(200);
+    for n in 1..=WRITE_TRIES {
+        if left().is_zero() {
+            break;
+        }
+        match tokio::time::timeout(left(), f()).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) if n == WRITE_TRIES => return Err(e),
+            Ok(Err(e)) => tracing::warn!(error = %e, "writing a login's answer: tried again"),
+            Err(_) => break,
+        }
+        tokio::time::sleep(wait.min(left())).await;
+        wait *= 2;
+    }
+    anyhow::bail!("the lease ran out before the answer was written: the answer is lost")
+}
+
+/// How often `write_within` tries at most (about 6 seconds in all).
 const WRITE_TRIES: u32 = 5;
 
 #[derive(Clone, Copy)]
@@ -380,5 +441,67 @@ mod tests {
         assert_eq!((b.timeout_secs, b.slow_down_secs), (MAX_TIMEOUT_SECS, 1));
         assert_ne!(device_code_aad("x"), refresh_token_aad("x"));
         assert_ne!(refresh_token_aad("crd_a"), "crd_a");
+    }
+
+    #[test]
+    fn logins_never_take_the_slots_kept_for_refreshes() {
+        // Nothing running: all for refreshes, half at most for logins.
+        assert_eq!(rooms(0, 0), (MAX_RUNNING, MAX_LOGINS_RUNNING));
+        // Logins in their half: none more, and the other half still free for refreshes.
+        assert_eq!(
+            rooms(MAX_LOGINS_RUNNING, 0),
+            (MAX_RUNNING - MAX_LOGINS_RUNNING, 0)
+        );
+        // Refreshes may take every slot; logins then wait.
+        assert_eq!(rooms(0, MAX_RUNNING), (0, 0));
+        assert_eq!(rooms(1, MAX_RUNNING - 2), (1, 1));
+        assert_eq!(rooms(MAX_RUNNING, MAX_RUNNING), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn the_answers_write_stays_within_the_lease() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        // Failing every time: tried again, given up before the deadline.
+        let tries = AtomicU32::new(0);
+        let start = std::time::Instant::now();
+        let r = write_within(now_ms() + 500, || async {
+            tries.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("the database is away")
+        })
+        .await;
+        assert!(r.is_err());
+        assert!(
+            start.elapsed() < Duration::from_millis(900),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!((2..WRITE_TRIES).contains(&tries.load(Ordering::SeqCst)));
+        // A try that never ends (a pool connection never given): cut at the deadline.
+        let start = std::time::Instant::now();
+        let r = write_within(now_ms() + 300, std::future::pending).await;
+        assert!(r.unwrap_err().to_string().contains("lost"));
+        assert!(
+            start.elapsed() < Duration::from_millis(700),
+            "{:?}",
+            start.elapsed()
+        );
+        // The deadline passed already: not tried at all.
+        let tries = AtomicU32::new(0);
+        let r = write_within(now_ms() - 1, || async {
+            tries.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+        assert!(r.is_err() && tries.load(Ordering::SeqCst) == 0);
+        // Ending on the second try.
+        let tries = AtomicU32::new(0);
+        let r = write_within(now_ms() + 5000, || async {
+            match tries.fetch_add(1, Ordering::SeqCst) {
+                0 => anyhow::bail!("once"),
+                _ => Ok(()),
+            }
+        })
+        .await;
+        assert!(r.is_ok() && tries.load(Ordering::SeqCst) == 2);
     }
 }

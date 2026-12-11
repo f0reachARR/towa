@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sqlx::Row;
 
 use super::{AppState, check_name, field, opt_field};
-use crate::auth::Caller;
+use crate::auth::{Caller, Scope};
 use crate::db::{Tx, now_ms};
 use crate::error::{ApiError, ApiResult};
 use crate::events::{EventKind, emit};
@@ -40,7 +40,16 @@ fn app_json(r: &sqlx::any::AnyRow) -> Value {
     })
 }
 
-async fn list(State(s): State<AppState>, _caller: Caller) -> ApiResult<axum::Json<Value>> {
+/// Reading the apps: whoever may log in (`credentials:write`), and operators.
+fn may_read(caller: &Caller) -> ApiResult<()> {
+    if caller.is_operator() {
+        return Ok(());
+    }
+    caller.require_scope(Scope::CredentialsWrite)
+}
+
+async fn list(State(s): State<AppState>, caller: Caller) -> ApiResult<axum::Json<Value>> {
+    may_read(&caller)?;
     let rows = sqlx::query("SELECT * FROM oauth_apps ORDER BY name")
         .fetch_all(&s.db.pool)
         .await?;
@@ -51,9 +60,10 @@ async fn list(State(s): State<AppState>, _caller: Caller) -> ApiResult<axum::Jso
 
 async fn show(
     State(s): State<AppState>,
-    _caller: Caller,
+    caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
+    may_read(&caller)?;
     let r = sqlx::query("SELECT * FROM oauth_apps WHERE name = $1")
         .bind(&name)
         .fetch_optional(&s.db.pool)

@@ -4,7 +4,8 @@
 //! Which answers end a login (docs/design/logins.md): any OAuth error code but
 //! `temporarily_unavailable` and `slow_down` is the server's refusal of the refresh token
 //! (`bad_refresh_token`, `invalid_grant`, ...), and the login expires. No answer, 429, 5xx, or a
-//! body that is no answer is tried again, after a wait that doubles.
+//! body that is no answer is tried again, after a wait that doubles, until the access token
+//! expires: then the login expires too.
 
 use serde_json::json;
 use sqlx::Row;
@@ -61,12 +62,15 @@ pub async fn run(run: &Run, credential: &str) -> anyhow::Result<()> {
         // The key may come back (towa-broker's keys replaced): tried again.
         return failed(run, &l, "the refresh token does not open").await;
     };
-    if !run.renew(Due::Refresh, &l.credential).await? {
+    let Some(lease_until) = run.renew(Due::Refresh, &l.credential).await? else {
         return Ok(());
-    }
+    };
     match oauth::refresh(&run.http, &app, &refresh_token).await {
         // The old refresh token is used up: the write is tried again while the new one is here.
-        Answer::Ok(t) => run.write(|| refreshed(run, &l, &app, &t)).await,
+        Answer::Ok(t) => {
+            run.write(lease_until, || refreshed(run, &l, &app, &t))
+                .await
+        }
         Answer::Refused(code)
             if matches!(
                 OAuthError::parse(&code),
@@ -130,20 +134,29 @@ async fn refreshed(run: &Run, l: &Login, app: &App, t: &Tokens) -> anyhow::Resul
     Ok(())
 }
 
-/// No answer to act on: the next try after a wait that doubles (to `max_backoff_secs`).
+/// No answer to act on: the next try after a wait that doubles (to `max_backoff_secs`), and no
+/// later than the access token's expiry. At its expiry, not refreshed still: the login expires
+/// (towa-broker gives nothing more), as if the refresh token had been refused.
 async fn failed(run: &Run, l: &Login, error: &str) -> anyhow::Result<()> {
+    let now = now_ms();
+    let error: String = error.chars().take(500).collect();
+    if l.access_expires_ms.is_some_and(|e| now >= e) {
+        return expired(run, l, &error).await;
+    }
     let attempts = l.attempts + 1;
     let wait =
         (1000i64 << attempts.clamp(0, 20) as u32).min(run.settings.max_backoff_secs as i64 * 1000);
-    let error: String = error.chars().take(500).collect();
+    let next = l
+        .access_expires_ms
+        .map_or(now + wait, |e| (now + wait).min(e));
     sqlx::query(
         "UPDATE credential_logins SET attempts = $1, last_error = $2, refresh_ms = $3, updated_ms = $4 \
          WHERE credential = $5 AND state = $6 AND lease_owner = $7",
     )
     .bind(attempts)
     .bind(&error)
-    .bind(now_ms() + wait)
-    .bind(now_ms())
+    .bind(next)
+    .bind(now)
     .bind(&l.credential)
     .bind(TokenState::Active.as_str())
     .bind(&run.owner)
@@ -153,8 +166,9 @@ async fn failed(run: &Run, l: &Login, error: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The refresh token refused (or none, and the access token expired): no more refreshes, and
-/// `credential.login_expired`. towa-broker gives the access token until its expiry.
+/// The refresh token refused (or none, or no refresh before the access token expired): no more
+/// refreshes, and `credential.login_expired`, once. towa-broker gives the access token until
+/// its expiry.
 async fn expired(run: &Run, l: &Login, error: &str) -> anyhow::Result<()> {
     let mut tx = run.db.begin().await?;
     let Some(c) = sqlx::query(

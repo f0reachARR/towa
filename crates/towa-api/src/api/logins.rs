@@ -84,8 +84,9 @@ async fn project(s: &AppState, caller: &Caller, project: &str) -> ApiResult<Stri
     Ok(id)
 }
 
-/// A login again: only by who may revoke the Credential (its owner, an operator), not revoked,
-/// a login of the same app before. The Credential keeps its project.
+/// A login again: only by who may revoke the Credential (its owner, an operator), and for one
+/// shared with a project, by its admin too; not revoked, a login of the same app before. The
+/// Credential keeps its project.
 async fn again(
     s: &AppState,
     caller: &Caller,
@@ -119,8 +120,13 @@ async fn again(
             "the Credential is for another slot than the OAuth App's",
         ));
     }
+    // A shared Credential's login again takes its project's admin too, as its first login did.
+    let shared: Option<String> = r.get(1);
+    if let Some(p) = &shared {
+        project(s, caller, p).await?;
+    }
     Ok(Target {
-        project: r.get(1),
+        project: shared,
         credential: Some(id.to_owned()),
     })
 }
@@ -164,6 +170,34 @@ async fn device_code(s: &AppState, app: &App) -> ApiResult<DeviceCode> {
     }
 }
 
+/// At most this many logins pending for one authority (`409` past it): each is polled until
+/// its code expires.
+pub const MAX_PENDING_LOGINS: i64 = 5;
+
+/// `409` if the authority has `MAX_PENDING_LOGINS` pending already (an expired code not yet
+/// swept does not count). On PostgreSQL two requests at once may both pass: the cap is soft.
+async fn under_cap<'c, E>(db: E, authority: &str) -> ApiResult<()>
+where
+    E: sqlx::Executor<'c, Database = sqlx::Any>,
+{
+    let n: i64 = sqlx::query(
+        "SELECT COUNT(*) FROM logins WHERE authority = $1 AND state = $2 AND expires_ms > $3",
+    )
+    .bind(authority)
+    .bind(LoginState::Pending.as_str())
+    .bind(now_ms())
+    .fetch_one(db)
+    .await?
+    .get(0);
+    if n >= MAX_PENDING_LOGINS {
+        return Err(ApiError::precondition(format!(
+            "at most {MAX_PENDING_LOGINS} logins pending at once: finish or let one expire first"
+        ))
+        .with("pending", n));
+    }
+    Ok(())
+}
+
 /// Starts a login: the OAuth App asked for a device code, which is sealed and kept; the user
 /// code and where to enter it answered.
 async fn start(
@@ -193,64 +227,91 @@ async fn start(
         .await?
         .ok_or_else(|| ApiError::invalid("app", "no such OAuth App"))?;
     let t = target(&s, &caller, &broker, &app, &body).await?;
-    // A request sent again answers as the first did, without asking the OAuth App; and no
-    // transaction is open while it is asked.
+    // A request sent again answers as the first did, without asking the OAuth App (even at the
+    // cap); and no transaction is open while it is asked.
     if let Begun::Replay(r) =
         idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await?
     {
         return Ok(r);
     }
+    under_cap(&s.db.pool, &caller.authority).await?;
     let code = device_code(&s, &app).await?;
     let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
     };
-    let tx = &mut p.tx;
-    let result: ApiResult<Reply> = async move {
-        let id = new_id("lgn");
-        let now = now_ms();
-        let expires_ms = now + code.expires_in * 1000;
-        sqlx::query(
-            "INSERT INTO logins (id, app, authority, holder, token, project, credential, description, state, \
-             device_code, user_code, verification_uri, interval_ms, expires_ms, next_ms, error, lease_until_ms, \
-             lease_owner, created_ms, finished_ms) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NULL, 0, NULL, $16, NULL)",
-        )
-        .bind(&id)
-        .bind(&app.name)
-        .bind(&caller.authority)
-        .bind(&caller.holder)
-        .bind(&caller.token)
-        .bind(t.project.as_deref())
-        .bind(t.credential.as_deref())
-        .bind(description)
-        .bind(LoginState::Pending.as_str())
-        .bind(broker.vault.seal(&device_code_aad(&id), code.device_code.as_bytes()))
-        .bind(&code.user_code)
-        .bind(&code.verification_uri)
-        .bind(code.interval * 1000)
-        .bind(expires_ms)
-        .bind(now + code.interval * 1000)
-        .bind(now)
-        .execute(&mut **tx)
-        .await?;
-        emit(
-            tx,
-            t.project.as_deref(),
-            EventKind::CredentialLoginStarted,
-            &id,
-            json!({"app": app.name, "credential": t.credential, "expires_ms": expires_ms}),
-            &caller.actor(),
-        )
-        .await?;
-        let r = sqlx::query("SELECT * FROM logins WHERE id = $1")
-            .bind(&id)
-            .fetch_one(&mut **tx)
-            .await?;
-        Ok(Reply(StatusCode::CREATED, login_json(&r)))
+    let result = async {
+        under_cap(&mut *p.tx, &caller.authority).await?;
+        let new = New {
+            app: &app,
+            target: &t,
+            description,
+            code: &code,
+        };
+        insert(&mut p.tx, &caller, &broker, &new).await
     }
     .await;
     p.finish(result).await
+}
+
+/// A login to keep, as `start` checked it.
+struct New<'a> {
+    app: &'a App,
+    target: &'a Target,
+    description: &'a str,
+    code: &'a DeviceCode,
+}
+
+/// The login's row (its device code sealed) and `credential.login_started`; its first poll after
+/// the interval, and no later than the code's expiry.
+async fn insert(
+    tx: &mut crate::db::Tx<'_>,
+    caller: &Caller,
+    broker: &Broker,
+    n: &New<'_>,
+) -> ApiResult<Reply> {
+    let (app, t, code) = (n.app, n.target, n.code);
+    let id = new_id("lgn");
+    let now = now_ms();
+    let expires_ms = now + code.expires_in * 1000;
+    sqlx::query(
+        "INSERT INTO logins (id, app, authority, holder, token, project, credential, description, state, \
+         device_code, user_code, verification_uri, interval_ms, expires_ms, next_ms, error, lease_until_ms, \
+         lease_owner, created_ms, finished_ms) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NULL, 0, NULL, $16, NULL)",
+    )
+    .bind(&id)
+    .bind(&app.name)
+    .bind(&caller.authority)
+    .bind(&caller.holder)
+    .bind(&caller.token)
+    .bind(t.project.as_deref())
+    .bind(t.credential.as_deref())
+    .bind(n.description)
+    .bind(LoginState::Pending.as_str())
+    .bind(broker.vault.seal(&device_code_aad(&id), code.device_code.as_bytes()))
+    .bind(&code.user_code)
+    .bind(&code.verification_uri)
+    .bind(code.interval * 1000)
+    .bind(expires_ms)
+    .bind((now + code.interval * 1000).min(expires_ms))
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    emit(
+        tx,
+        t.project.as_deref(),
+        EventKind::CredentialLoginStarted,
+        &id,
+        json!({"app": app.name, "credential": t.credential, "expires_ms": expires_ms}),
+        &caller.actor(),
+    )
+    .await?;
+    let r = sqlx::query("SELECT * FROM logins WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(Reply(StatusCode::CREATED, login_json(&r)))
 }
 
 /// A login, for its starter (the authority that started it) and operators; `404` to others.
