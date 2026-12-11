@@ -95,70 +95,16 @@ async fn commit(
     };
     let tx = &mut p.tx;
     let result: ApiResult<Reply> = async move {
-        // The machine's row, in one statement with what it must be: a change of its declared
-        // state at the same time waits for this or sees `committing` (see machines::apply).
-        let taken = sqlx::query(
-            "UPDATE machines SET committing = committing + 1, updated_ms = $1 \
-             WHERE id = $2 AND forgotten = 0 AND desired = $3 AND phase = $4 \
-             AND observed_generation = generation",
-        )
-        .bind(now_ms())
-        .bind(&id)
-        .bind(Desired::Stopped.as_str())
-        .bind(Phase::Stopped.as_str())
-        .execute(&mut **tx)
-        .await?
-        .rows_affected();
-        if taken == 0 {
-            return Err(ApiError::precondition(
-                "only a stopped machine is committed: set desired_state to stopped and wait for it",
-            ));
-        }
-        let m = sqlx::query(
-            "SELECT m.generation, m.image, m.runtime_class, m.node, n.hello, i.user_name, i.guest_written \
-             FROM machines m JOIN nodes n ON n.id = m.node JOIN images i ON i.id = m.image WHERE m.id = $1",
-        )
-        .bind(&id)
-        .fetch_one(&mut **tx)
-        .await?;
-        let generation: i64 = m.get("generation");
-        let parent: String = m.get("image");
-        let class: String = m.get("runtime_class");
-        let node: String = m.get("node");
-        let hello: Value = m
-            .get::<Option<String>, _>("hello")
-            .and_then(|h| serde_json::from_str(&h).ok())
-            .unwrap_or(Value::Null);
-        if !hello["capabilities"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|c| c == capability::IMAGE_COMMIT))
-        {
-            return Err(ApiError::conflict(
-                Kind::Unsupported,
-                "the machine's node cannot commit images",
-            ));
-        }
-        // What the node will say too, known here for a template made before it is ready.
-        let guest_written = m.get::<i64, _>("guest_written") != 0
-            || class_has(&hello, &class, capability::CLASS_GUEST_BLOCKS);
+        hold_machine(tx, &id).await?;
+        let m = source(tx, &id).await?;
         let image = new_id("img");
-        // What the tag names now: it moves once the image is ready only if it still does (a
-        // tag moved meanwhile, by hand or by another commit, is not taken back).
-        let tag_was: Option<String> = match &tag {
-            None => None,
-            Some(t) => sqlx::query("SELECT image FROM image_tags WHERE project = $1 AND tag = $2")
-                .bind(&project)
-                .bind(t)
-                .fetch_optional(&mut **tx)
-                .await?
-                .map(|r| r.get(0)),
-        };
+        let tag_was = tag_now(tx, &project, tag.as_deref()).await?;
         let op = new_operation(
             tx,
             &project,
             OperationKind::CommitImage,
             &image,
-            &json!({"machine": id, "generation": generation, "tag": tag, "tag_was": tag_was}),
+            &json!({"machine": id, "generation": m.generation, "tag": tag, "tag_was": tag_was}),
         )
         .await?;
         let r = sqlx::query(
@@ -170,16 +116,16 @@ async fn commit(
         .bind(&project)
         .bind(name.as_deref())
         .bind(commit_reference(&id))
-        .bind(&node)
+        .bind(&m.node)
         .bind(ImageState::Importing.as_str())
-        .bind(m.get::<String, _>("user_name"))
+        .bind(&m.user_name)
         .bind(&op)
         .bind(now_ms())
-        .bind(&parent)
+        .bind(&m.parent)
         .bind(&id)
-        .bind(generation)
+        .bind(m.generation)
         .bind(&caller.authority)
-        .bind(guest_written as i64)
+        .bind(m.guest_written as i64)
         .execute(&mut **tx)
         .await;
         if let Err(e) = r {
@@ -196,7 +142,7 @@ async fn commit(
             Some(&project),
             EventKind::ImageCommitting,
             &image,
-            json!({"machine": id, "generation": generation, "parent": parent, "operation": op, "tag": tag}),
+            json!({"machine": id, "generation": m.generation, "parent": m.parent, "operation": op, "tag": tag}),
             &caller.actor(),
         )
         .await?;
@@ -215,6 +161,93 @@ async fn commit(
     }
     .await;
     p.finish(result).await
+}
+
+/// The machine held for the commit: stopped, declared and observed.
+async fn hold_machine(tx: &mut Tx<'_>, id: &str) -> ApiResult<()> {
+    // The machine's row, in one statement with what it must be: a change of its declared
+    // state at the same time waits for this or sees `committing` (see machines::apply).
+    let taken = sqlx::query(
+        "UPDATE machines SET committing = committing + 1, updated_ms = $1 \
+         WHERE id = $2 AND forgotten = 0 AND desired = $3 AND phase = $4 \
+         AND observed_generation = generation",
+    )
+    .bind(now_ms())
+    .bind(id)
+    .bind(Desired::Stopped.as_str())
+    .bind(Phase::Stopped.as_str())
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if taken == 0 {
+        return Err(ApiError::precondition(
+            "only a stopped machine is committed: set desired_state to stopped and wait for it",
+        ));
+    }
+    Ok(())
+}
+
+/// What the image is made from: the machine's disk, on its node.
+struct Source {
+    generation: i64,
+    /// The machine's image.
+    parent: String,
+    node: String,
+    user_name: String,
+    guest_written: bool,
+}
+
+/// The held machine's image and node, which must commit images.
+async fn source(tx: &mut Tx<'_>, id: &str) -> ApiResult<Source> {
+    let m = sqlx::query(
+        "SELECT m.generation, m.image, m.runtime_class, m.node, n.hello, i.user_name, i.guest_written \
+         FROM machines m JOIN nodes n ON n.id = m.node JOIN images i ON i.id = m.image WHERE m.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let generation: i64 = m.get("generation");
+    let parent: String = m.get("image");
+    let class: String = m.get("runtime_class");
+    let node: String = m.get("node");
+    let hello: Value = m
+        .get::<Option<String>, _>("hello")
+        .and_then(|h| serde_json::from_str(&h).ok())
+        .unwrap_or(Value::Null);
+    if !hello["capabilities"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|c| c == capability::IMAGE_COMMIT))
+    {
+        return Err(ApiError::conflict(
+            Kind::Unsupported,
+            "the machine's node cannot commit images",
+        ));
+    }
+    // What the node will say too, known here for a template made before it is ready.
+    let guest_written = m.get::<i64, _>("guest_written") != 0
+        || class_has(&hello, &class, capability::CLASS_GUEST_BLOCKS);
+    Ok(Source {
+        generation,
+        parent,
+        node,
+        user_name: m.get("user_name"),
+        guest_written,
+    })
+}
+
+/// What a tag names now, if a tag is asked for.
+async fn tag_now(tx: &mut Tx<'_>, project: &str, tag: Option<&str>) -> ApiResult<Option<String>> {
+    // What the tag names now: it moves once the image is ready only if it still does (a
+    // tag moved meanwhile, by hand or by another commit, is not taken back).
+    Ok(match tag {
+        None => None,
+        Some(t) => sqlx::query("SELECT image FROM image_tags WHERE project = $1 AND tag = $2")
+            .bind(project)
+            .bind(t)
+            .fetch_optional(&mut **tx)
+            .await?
+            .map(|r| r.get(0)),
+    })
 }
 
 /// Points `tag` at `image` in `project`, in the transaction; the image it named before.
