@@ -16,7 +16,7 @@
   シナリオ: 個人のマシンは、本人だけが操作できる
     前提 alice が shared_with を渡さずにマシン "a-1" を作った
     もし bob が "a-1" で exec しようとする
-    ならば 404 で断られる
+    ならば 403 で断られる
     かつ bob は "a-1" の詳細とイベントを読める
 
   シナリオ: 本人の委任を受けた上位層は、本人として操作できる
@@ -61,12 +61,70 @@
     もし bob が "s-1" の shared_with を ["project"] にしようとする
     ならば 403 で断られる
 
-  シナリオ: Project の admin は、個人のマシンを消せる
+  シナリオ: Project の admin は、個人のマシンに入れないが、消せる
     前提 alice の個人のマシン "a-1" がある
-    もし Project の admin の carol が "a-1" を消す
+    かつ carol は Project "team" の admin である
+    もし carol が "a-1" で exec しようとする
+    ならば 403 で断られる
+    もし carol が "a-1" の desired_state を deleted に変えようとする
+    ならば 403 で断られる
+    もし carol が DELETE で "a-1" を消す
     ならば 消せる
-    かつ carol は "a-1" で exec できない
+
+  シナリオ: Project の admin も、他人のマシンの一覧は変えられない
+    前提 alice が shared_with [bob] でマシン "s-1" を作った
+    かつ carol は Project "team" の admin である
+    もし carol が "s-1" の shared_with を ["project"] にしようとする
+    ならば 403 で断られる
+
+  シナリオ: マシンのトークンは、一覧を変えられない
+    前提 alice の個人のマシン "a-1" が、子を作る方針とマシンのトークンを持っている
+    もし "a-1" の中のエージェントが、マシンのトークンで "a-1" の子の shared_with を変えようとする
+    ならば 403 で断られる
+
+  シナリオ: 一度共有した木は、個人に戻せない
+    前提 alice が shared_with [bob] でマシン "s-1" を作った
+    もし alice が "s-1" の shared_with を [] にしようとする
+    ならば 409 で断られる
+    もし alice が "s-1" の shared_with を [carol] にする
+    ならば carol が "s-1" で exec でき、bob は 403 で断られる
+
+  シナリオ: 共有の一覧と個人の Credential を一緒には作れない
+    もし alice が shared_with ["project"] と "gh-alice" を渡してマシンを作ろうとする
+    ならば 400 で断られる
+
+  シナリオ: 子の作成では一覧を渡せない
+    前提 alice の個人のマシン "a-1" が、子を作る方針を持っている
+    もし "a-1" が shared_with [bob] を渡して子を作ろうとする
+    ならば 400 で断られる
+
+  シナリオ: 共有の親の子にも、個人の Credential は結びつけられない
+    前提 alice が shared_with ["project"] でマシン "t-1" を作り、"t-1" が子 "t-1-c" を作った
+    もし alice が "t-1-c" の egress に "gh-alice" を結びつけようとする
+    ならば 400 で断られる
+
+  シナリオアウトライン: 一覧の書き方
+    もし alice が shared_with <渡す一覧> でマシンを作る
+    ならば マシンの shared_with は <結果> になる
+
+    例:
+      | 渡す一覧            | 結果          |
+      | [alice]             | []            |
+      | [bob, bob]          | [bob]         |
+      | ["project", bob]    | ["project"]   |
+
+  シナリオアウトライン: 一覧に書けない Principal
+    もし alice が shared_with [<Principal>] でマシンを作ろうとする
+    ならば 400 で断られる
+
+    例:
+      | Principal                         |
+      | Project "team" のメンバーでない人 |
+      | 無効にされた Principal             |
+      | 種類が machine の Principal        |
 
   シナリオ: 段階 2f より前のマシン
     前提 2f より前に作ったマシンのうち、"old-1" は個人の Credential を持ち、"old-2" は持たない
+    かつ "old-3" は個人の Credential を持たないが、その子 "old-3-c" が持つ
     ならば マイグレーションの後、"old-1" の shared_with は空、"old-2" の shared_with は ["project"] になる
+    かつ "old-3" と "old-3-c" の shared_with は空になる
