@@ -7,7 +7,7 @@
 //! process with the jail's id, the volume), never from towa-node's memory.
 //!
 //! Host-wide names come from the node's prefix and a slot number allocated
-//! in the state store (kind "slot"): jail id, netns, cgroup and uid.
+//! in the state store (kind `SLOT_KIND`): jail id, netns, cgroup and uid.
 //!
 //! Stage 1a machines have no network device: each runs in an empty netns,
 //! checked at every start to hold nothing but `lo`.
@@ -36,6 +36,8 @@ use crate::store::Store;
 pub const CLASS: &str = "firecracker";
 /// The guest agent's vsock port.
 pub const AGENT_PORT: u32 = 52;
+/// The kind of the machine slots in the state store.
+const SLOT_KIND: &str = "slot";
 /// Memory for the VMM on top of the guest's, in the cgroup's ceiling.
 const VMM_OVERHEAD_MIB: u64 = 64;
 
@@ -132,23 +134,11 @@ impl Firecracker {
     }
 
     fn slot(&self, id: &str) -> Result<Option<u64>> {
-        self.store
-            .lock()
-            .unwrap()
-            .allocation_of("slot", id)
-            .map_err(store_failure)
+        disk::slot(&self.store, SLOT_KIND, id)
     }
 
     fn take_slot(&self, id: &str) -> Result<u64> {
-        if let Some(s) = self.slot(id)? {
-            return Ok(s);
-        }
-        self.store
-            .lock()
-            .unwrap()
-            .write(|tx| tx.allocate("slot", id, 1, self.cfg.max_machines))
-            .map_err(store_failure)?
-            .ok_or_else(|| Failure::retry(ErrorKind::NoCapacity, "no free machine slot"))
+        disk::take_slot(&self.store, SLOT_KIND, id, self.cfg.max_machines)
     }
 }
 

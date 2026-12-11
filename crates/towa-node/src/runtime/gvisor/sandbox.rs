@@ -9,7 +9,7 @@ use towa_node_proto::v1::{ErrorKind, MachineSpec};
 
 use super::{Gvisor, RUNSC_DEADLINE, SENTRY_OVERHEAD_MIB, SLOT_KIND};
 use crate::runtime::console;
-use crate::runtime::disk::{internal, run_within, store_failure, unmount};
+use crate::runtime::disk::{self, internal, run_within, unmount};
 use crate::runtime::thin;
 use crate::runtime::{Failure, MIB, Result};
 
@@ -270,10 +270,6 @@ impl Gvisor {
         if let Some((thin_id, _)) = self.pool.volume(&thin::machine_owner(id))? {
             self.pool.deactivate(thin_id).await?;
         }
-        self.store
-            .lock()
-            .unwrap()
-            .write(|tx| tx.release(SLOT_KIND, slot))
-            .map_err(store_failure)
+        disk::release_slot(&self.store, SLOT_KIND, slot)
     }
 }

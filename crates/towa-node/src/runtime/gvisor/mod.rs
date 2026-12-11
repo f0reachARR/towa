@@ -161,23 +161,11 @@ impl Gvisor {
     }
 
     fn slot(&self, id: &str) -> Result<Option<u64>> {
-        self.store
-            .lock()
-            .unwrap()
-            .allocation_of(SLOT_KIND, id)
-            .map_err(store_failure)
+        disk::slot(&self.store, SLOT_KIND, id)
     }
 
     fn take_slot(&self, id: &str) -> Result<u64> {
-        if let Some(s) = self.slot(id)? {
-            return Ok(s);
-        }
-        self.store
-            .lock()
-            .unwrap()
-            .write(|tx| tx.allocate(SLOT_KIND, id, 1, self.cfg.max_machines))
-            .map_err(store_failure)?
-            .ok_or_else(|| Failure::retry(ErrorKind::NoCapacity, "no free machine slot"))
+        disk::take_slot(&self.store, SLOT_KIND, id, self.cfg.max_machines)
     }
 }
 

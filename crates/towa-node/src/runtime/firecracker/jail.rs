@@ -8,9 +8,9 @@ use serde_json::{Value, json};
 use towa_node_proto::v1::{ErrorKind, MachineSpec};
 
 use super::api::{VmState, api};
-use super::{Firecracker, VMM_OVERHEAD_MIB};
+use super::{Firecracker, SLOT_KIND, VMM_OVERHEAD_MIB};
 use crate::runtime::console;
-use crate::runtime::disk::{internal, run, store_failure};
+use crate::runtime::disk::{self, internal, run};
 use crate::runtime::thin;
 use crate::runtime::{Failure, MIB, Result};
 
@@ -206,11 +206,7 @@ impl Firecracker {
         if let Some((thin_id, _)) = self.pool.volume(&thin::machine_owner(id))? {
             self.pool.deactivate(thin_id).await?;
         }
-        self.store
-            .lock()
-            .unwrap()
-            .write(|tx| tx.release("slot", slot))
-            .map_err(store_failure)
+        disk::release_slot(&self.store, SLOT_KIND, slot)
     }
 
     pub(super) async fn kill_and_teardown(&self, id: &str, slot: u64) -> Result<()> {

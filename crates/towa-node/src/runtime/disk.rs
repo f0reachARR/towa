@@ -1,7 +1,8 @@
 //! What the runtime classes share on the host: a machine's disk made from an
-//! Image, and running host tools.
+//! Image, running host tools, and machine slots in the state store.
 
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use tokio::process::Command;
@@ -9,6 +10,7 @@ use towa_node_proto::v1::{ErrorKind, MachineSpec};
 
 use super::thin::{self, ThinPool};
 use super::{Failure, Result};
+use crate::store::Store;
 
 pub(crate) fn internal(what: impl std::fmt::Display) -> Failure {
     Failure::retry(ErrorKind::Internal, what.to_string())
@@ -16,6 +18,37 @@ pub(crate) fn internal(what: impl std::fmt::Display) -> Failure {
 
 pub(crate) fn store_failure(e: crate::store::StoreError) -> Failure {
     internal(format!("state store: {e}"))
+}
+
+/// The slot of `kind` machine `id` holds in the state store, if any.
+pub(crate) fn slot(store: &Mutex<Store>, kind: &str, id: &str) -> Result<Option<u64>> {
+    store
+        .lock()
+        .unwrap()
+        .allocation_of(kind, id)
+        .map_err(store_failure)
+}
+
+/// The slot of `kind` machine `id` holds, or else the lowest free one from 1 to `max`, taken.
+pub(crate) fn take_slot(store: &Mutex<Store>, kind: &str, id: &str, max: u64) -> Result<u64> {
+    if let Some(s) = slot(store, kind, id)? {
+        return Ok(s);
+    }
+    store
+        .lock()
+        .unwrap()
+        .write(|tx| tx.allocate(kind, id, 1, max))
+        .map_err(store_failure)?
+        .ok_or_else(|| Failure::retry(ErrorKind::NoCapacity, "no free machine slot"))
+}
+
+/// Frees slot `slot` of `kind`.
+pub(crate) fn release_slot(store: &Mutex<Store>, kind: &str, slot: u64) -> Result<()> {
+    store
+        .lock()
+        .unwrap()
+        .write(|tx| tx.release(kind, slot))
+        .map_err(store_failure)
 }
 
 /// Runs a host tool to completion; a failure carries its stderr.
