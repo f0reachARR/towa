@@ -231,6 +231,14 @@ pub struct ExecOutput {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct ListExecs {
+    /// The machine's ID.
+    pub machine: String,
+    /// Only the execs still running.
+    pub running: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct ReadFile {
     /// The machine's ID.
     pub machine: String,
@@ -563,6 +571,27 @@ impl Towa {
     }
 
     #[tool(
+        description = "Lists a running machine's execs, the newest first: those running and the finished ones it still keeps (until it stops), whoever started them. Each has its exec_id, argv, state, exit status, and where its output ends now (stdout_end, stderr_end) for exec_output."
+    )]
+    async fn list_execs(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        Parameters(p): Parameters<ListExecs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let machine = take!(seg(&p.machine)).to_owned();
+        let access = match self.access(&bearer(&parts)?, &machine, Op::Exec).await {
+            Ok(a) => a,
+            Err(e) => return Ok(refused(e)),
+        };
+        Ok(
+            match data::list_execs(&access, &machine, p.running.unwrap_or(false)).await {
+                Ok(execs) => json_result(&json!({ "execs": execs })),
+                Err(e) => failed(e),
+            },
+        )
+    }
+
+    #[tool(
         description = "Reads a file in a running machine: UTF-8 text as is, anything else in base64. next_offset is there when the file goes on."
     )]
     async fn read_file(
@@ -661,7 +690,7 @@ impl ServerHandler for Towa {
                 "Machines (Firecracker VMs and gVisor sandboxes) from towa. Make one from a \
                  template with create_machine, wait until get_machine shows observed.phase \
                  running, then use exec, read_file and write_file. Long commands go on after \
-                 exec returns; read on with exec_output.",
+                 exec returns; read on with exec_output, and find them again with list_execs.",
             )
     }
 }

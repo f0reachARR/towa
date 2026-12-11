@@ -9,8 +9,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 use towa_node_proto::v1::data_client::DataClient;
 use towa_node_proto::v1::{
-    CloseStdin, ErrorDetail, ExecAttach, ExecRequest, ExecStart, OutputStream, ReadFileRequest,
-    WriteFileHeader, WriteFileRequest, exec_exit, exec_request, exec_response, write_file_request,
+    CloseStdin, ErrorDetail, ExecAttach, ExecInfo, ExecRequest, ExecStart, ExecState,
+    ListExecsRequest, OutputStream, ReadFileRequest, WriteFileHeader, WriteFileRequest, exec_exit,
+    exec_request, exec_response, write_file_request,
 };
 
 /// What `POST /v1/machines/{id}/connect` answered.
@@ -212,6 +213,78 @@ pub async fn exec(
         stderr: err,
         error,
     })
+}
+
+/// One exec as list_execs tells it.
+#[derive(Serialize)]
+pub struct Listed {
+    pub exec_id: String,
+    /// At most 4 KiB of it.
+    pub argv: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub argv_truncated: bool,
+    pub tty: bool,
+    pub user: String,
+    pub cwd: String,
+    /// running or exited.
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    /// When it started, in milliseconds since the epoch by the machine's clock.
+    pub started_ms: i64,
+    /// Where each stream ends now: exec_output from here reads only what comes next.
+    pub stdout_end: u64,
+    pub stderr_end: u64,
+}
+
+impl From<ExecInfo> for Listed {
+    fn from(i: ExecInfo) -> Listed {
+        let state = i.state().name();
+        let (exit_code, signal) = match i.exit.and_then(|e| e.status) {
+            Some(exec_exit::Status::Code(c)) => (Some(c), None),
+            Some(exec_exit::Status::Signal(s)) => (None, Some(s)),
+            None => (None, None),
+        };
+        Listed {
+            exec_id: i.exec_id,
+            argv: i.argv,
+            argv_truncated: i.argv_truncated,
+            tty: i.tty,
+            user: i.user,
+            cwd: i.cwd,
+            state,
+            exit_code,
+            signal,
+            started_ms: i.started_ms,
+            stdout_end: i.stdout_end,
+            stderr_end: i.stderr_end,
+        }
+    }
+}
+
+/// The machine's execs, the newest first; with `running`, only those still running.
+pub async fn list_execs(a: &Access, machine: &str, running: bool) -> Result<Vec<Listed>, String> {
+    let mut c = client(a).await?;
+    let req = authorized(
+        a,
+        ListExecsRequest {
+            machine_id: machine.to_owned(),
+        },
+    )?;
+    let execs = match tokio::time::timeout(CONNECT_TIMEOUT, c.list_execs(req)).await {
+        Err(_) => return Err("the node did not answer the listing in time".into()),
+        Ok(Err(s)) if s.code() == tonic::Code::Unimplemented => {
+            return Err("the machine's node cannot list execs (it predates ListExecs)".into());
+        }
+        Ok(r) => r.map_err(status)?.into_inner().execs,
+    };
+    Ok(execs
+        .into_iter()
+        .filter(|i| !running || i.state() == ExecState::Running)
+        .map(Listed::from)
+        .collect())
 }
 
 /// An exec's first message, a start or an attach, with the exec's ID if known, where each

@@ -88,6 +88,7 @@ async fn an_mcp_client_makes_and_uses_a_machine_with_its_own_token() {
         "create_machine",
         "exec",
         "exec_output",
+        "list_execs",
         "read_file",
         "write_file",
         "commit_machine",
@@ -147,6 +148,19 @@ async fn an_mcp_client_makes_and_uses_a_machine_with_its_own_token() {
     .await;
     assert_eq!(r["running"], true, "{r}");
     assert_eq!(r["stdout"]["text"], "one\n", "{r}");
+    // Listed while it runs, the newest first, with where its output ends.
+    let (err, l) = call(&c, "list_execs", json!({"machine": id, "running": true})).await;
+    assert!(!err, "{l}");
+    let first = &l["execs"][0];
+    assert_eq!(first["exec_id"], r["exec_id"], "{l}");
+    assert_eq!(first["state"], "running", "{l}");
+    assert_eq!(first["argv"][2], "echo one; sleep 2; echo two", "{l}");
+    assert_eq!(first["stdout_end"], r["stdout"]["offset"], "{l}");
+    assert_eq!(
+        l["execs"].as_array().unwrap().len(),
+        1,
+        "only the running one: {l}"
+    );
     let (_, r2) = call(
         &c,
         "exec_output",
@@ -157,6 +171,14 @@ async fn an_mcp_client_makes_and_uses_a_machine_with_its_own_token() {
     assert_eq!(r2["running"], false, "{r2}");
     assert_eq!(r2["exit_code"], 0, "{r2}");
     assert_eq!(r2["stdout"]["text"], "two\n", "{r2}");
+    let (_, l) = call(&c, "list_execs", json!({"machine": id})).await;
+    assert_eq!(l["execs"][0]["exec_id"], r["exec_id"], "{l}");
+    assert_eq!(l["execs"][0]["state"], "exited", "{l}");
+    assert_eq!(l["execs"][0]["exit_code"], 0, "{l}");
+    assert!(
+        l["execs"].as_array().unwrap().len() >= 3,
+        "the finished ones too: {l}"
+    );
 
     // Files: text and bytes, in pieces.
     let dir = tempfile::tempdir().unwrap();
