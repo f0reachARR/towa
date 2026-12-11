@@ -257,23 +257,14 @@ impl Runtime for Gvisor {
         let sandbox = self.sandbox_id(slot);
 
         let boot = async {
-            disk::ensure_parent_cgroup(&self.cfg.prefix)?;
-            if let Some(n) = net {
-                super::net::attach_gvisor(&sandbox, &n.link_prefix, n.addr).await?;
-            }
-            let disk = self.pool.activate(thin_id, sectors).await?;
-            self.prepare(&sandbox, &disk, spec, net.is_some(), &self.agent)
+            self.make_sandbox(&sandbox, spec, net, (thin_id, sectors), &self.agent)
                 .await?;
-            self.spawn(&sandbox, spec, net.is_some(), None).await?;
-            self.check_isolated(&sandbox, net.is_some())?;
-            self.wait_for_agent(&sandbox, &spec.id).await
+            self.run_sandbox(&sandbox, spec, net.is_some(), None).await
         };
         match boot.await {
             Ok(()) => Ok(()),
             Err(e) => {
-                if let Err(t) = self.kill_and_teardown(&spec.id, slot).await {
-                    tracing::warn!(machine = %spec.id, error = %t.detail.message, "cleaning up a failed start");
-                }
+                self.clean_up_failed(&spec.id, slot, "start").await;
                 Err(e)
             }
         }
@@ -416,36 +407,20 @@ impl Runtime for Gvisor {
         let agent = std::fs::read_to_string(dir.join(AGENT_OF))
             .map(PathBuf::from)
             .unwrap_or_else(|_| self.agent.clone());
-        let prepare = async {
-            disk::ensure_parent_cgroup(&self.cfg.prefix)?;
-            if let Some(n) = net {
-                super::net::attach_gvisor(&sandbox, &n.link_prefix, n.addr).await?;
-            }
-            let disk = self.pool.activate(thin_id, sectors).await?;
-            self.prepare(&sandbox, &disk, spec, net.is_some(), &agent)
-                .await
-        };
+        let prepare = self.make_sandbox(&sandbox, spec, net, (thin_id, sectors), &agent);
         if let Err(e) = prepare.await {
-            if let Err(t) = self.kill_and_teardown(id, slot).await {
-                tracing::warn!(machine = %id, error = %t.detail.message, "cleaning up a failed restore");
-            }
+            self.clean_up_failed(id, slot, "restore").await;
             return Err(e);
         }
         // The sandbox writes its disk from the moment it runs: from here the image no longer
         // holds, whatever happens.
         self.images.uncommit(id)?;
-        let run = async {
-            self.spawn(&sandbox, spec, net.is_some(), Some(&dir.join(IMAGE)))
-                .await?;
-            self.check_isolated(&sandbox, net.is_some())?;
-            self.wait_for_agent(&sandbox, id).await
-        };
-        let r = run.await;
+        let r = self
+            .run_sandbox(&sandbox, spec, net.is_some(), Some(&dir.join(IMAGE)))
+            .await;
         if let Err(e) = &r {
             tracing::warn!(machine = %id, error = %e.detail.message, "a restored sandbox did not come up; it is lost");
-            if let Err(t) = self.kill_and_teardown(id, slot).await {
-                tracing::warn!(machine = %id, error = %t.detail.message, "cleaning up a failed restore");
-            }
+            self.clean_up_failed(id, slot, "restore").await;
         }
         self.images.remove(id)?;
         r

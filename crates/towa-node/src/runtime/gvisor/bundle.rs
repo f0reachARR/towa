@@ -8,7 +8,7 @@ use towa_node_proto::v1::MachineSpec;
 
 use super::Gvisor;
 use crate::runtime::Result;
-use crate::runtime::disk::{internal, is_mounted, run};
+use crate::runtime::disk::{self, internal, is_mounted, run};
 
 /// Every capability, for the sandbox's root: in gVisor they act on the
 /// Sentry's kernel, not the host's (and gVisor leaves out what it lacks,
@@ -116,6 +116,26 @@ impl Gvisor {
                 },
             },
         })
+    }
+
+    /// Makes what the sandbox `sandbox` runs in: the parent cgroup, `net`'s device, the
+    /// machine's disk (`volume`) active, then mounted with the bundle written (`prepare`), with
+    /// the guest agent `agent`.
+    pub(super) async fn make_sandbox(
+        &self,
+        sandbox: &str,
+        spec: &MachineSpec,
+        net: Option<&crate::runtime::Net>,
+        (thin_id, sectors): (u64, u64),
+        agent: &Path,
+    ) -> Result<()> {
+        disk::ensure_parent_cgroup(&self.cfg.prefix)?;
+        if let Some(n) = net {
+            crate::runtime::net::attach_gvisor(sandbox, &n.link_prefix, n.addr).await?;
+        }
+        let disk = self.pool.activate(thin_id, sectors).await?;
+        self.prepare(sandbox, &disk, spec, net.is_some(), agent)
+            .await
     }
 
     /// Mounts the disk and writes the bundle.
