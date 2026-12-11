@@ -1,0 +1,569 @@
+//! Reconciling: one task per machine brings it to its declaration, within the node's
+//! room.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::Notify;
+use towa_node_proto::condition;
+use towa_node_proto::v1::{
+    DesiredState, ErrorDetail, ErrorKind, ImageState, MachineSpec, Phase, Restore, RestorePolicy,
+    event,
+};
+
+use super::status::{allocated, set_condition};
+use super::{COND_RECONCILING, MAX_ACTIONS, Node, Reservation, internal, now, phase_of};
+use crate::runtime::{Failure, Observed, Runtime};
+use crate::store::MachineRecord;
+
+impl Node {
+    // ---- reconciling ----
+
+    /// One reconciler per machine: the lookup and the insertion under one
+    /// lock, so two declarations at once do not start two.
+    pub(super) fn wake_or_spawn(&self, id: &str) {
+        let notify = {
+            let mut wakers = self.inner.wakers.lock().unwrap();
+            if let Some(n) = wakers.get(id) {
+                n.notify_one();
+                return;
+            }
+            let n = Arc::new(Notify::new());
+            wakers.insert(id.to_owned(), n.clone());
+            n
+        };
+        self.run_reconciler(id, notify);
+    }
+
+    pub(super) fn wake_all(&self) {
+        for n in self.inner.wakers.lock().unwrap().values() {
+            n.notify_one();
+        }
+    }
+
+    pub(super) fn spawn_reconciler(&self, id: &str) {
+        let notify = Arc::new(Notify::new());
+        self.inner
+            .wakers
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), notify.clone());
+        self.run_reconciler(id, notify);
+    }
+
+    fn run_reconciler(&self, id: &str, notify: Arc<Notify>) {
+        let node = self.clone();
+        let id = id.to_owned();
+        self.spawn(async move {
+            node.reconcile_loop(&id, &notify).await;
+            let mut wakers = node.inner.wakers.lock().unwrap();
+            if wakers.get(&id).is_some_and(|n| Arc::ptr_eq(n, &notify)) {
+                wakers.remove(&id);
+            }
+        });
+    }
+
+    async fn reconcile_loop(&self, id: &str, notify: &Notify) {
+        let mut backoff = Duration::from_millis(200);
+        // The generation given up on, with why. Not retried until it changes.
+        let mut given_up: Option<(u64, ErrorDetail)> = None;
+        loop {
+            let record = match self.state().store.machine(id) {
+                Ok(Some(r)) if !r.deleted => r,
+                Ok(_) => return,
+                Err(e) => {
+                    internal(e);
+                    return;
+                }
+            };
+            let generation = record.generation();
+            let outcome = match &given_up {
+                Some((g, detail)) if *g == generation => {
+                    // Keep the phase true without acting.
+                    self.refresh_phase(&record).await;
+                    Err(Failure {
+                        detail: detail.clone(),
+                        permanent: true,
+                    })
+                }
+                _ => {
+                    given_up = None;
+                    self.reconcile_once(&record).await
+                }
+            };
+            let wait = match outcome {
+                Ok(Step::Done) => {
+                    backoff = Duration::from_millis(200);
+                    if record.spec.desired() == DesiredState::Deleted {
+                        if self.finish_deletion(&record) {
+                            return;
+                        }
+                        // A newer declaration came while deleting.
+                        continue;
+                    }
+                    self.update_status(id, |s| {
+                        s.observed_generation = s.observed_generation.max(generation);
+                        if s.generation == generation {
+                            s.error = None;
+                        }
+                        set_condition(
+                            s,
+                            COND_RECONCILING,
+                            false,
+                            condition::Reason::Reconciled,
+                            "",
+                        );
+                    });
+                    self.inner.config.resync
+                }
+                Ok(Step::Waiting(reason)) => {
+                    self.update_status(id, |s| {
+                        set_condition(s, COND_RECONCILING, true, reason, "");
+                    });
+                    self.inner.config.resync
+                }
+                Err(f) if f.permanent => {
+                    given_up = Some((generation, f.detail.clone()));
+                    self.update_status(id, |s| {
+                        s.observed_generation = s.observed_generation.max(generation);
+                        s.error = Some(f.detail.clone());
+                        set_condition(
+                            s,
+                            COND_RECONCILING,
+                            false,
+                            condition::Reason::Failed,
+                            &f.detail.message,
+                        );
+                    });
+                    self.inner.config.resync
+                }
+                Err(f) => {
+                    self.update_status(id, |s| {
+                        s.error = Some(f.detail.clone());
+                        set_condition(
+                            s,
+                            COND_RECONCILING,
+                            true,
+                            condition::Reason::Retrying,
+                            &f.detail.message,
+                        );
+                    });
+                    let w = backoff;
+                    backoff = (backoff * 2).min(self.inner.config.max_backoff);
+                    w
+                }
+            };
+            // A permanent failure is not retried until the declaration changes,
+            // but the machine is still looked at so its phase stays true.
+            let _ = tokio::time::timeout(wait, notify.notified()).await;
+        }
+    }
+
+    async fn reconcile_once(&self, record: &MachineRecord) -> Result<Step, Failure> {
+        let id = record.id();
+        let Some(rt) = self.inner.runtimes.get(&record.spec.runtime_class).cloned() else {
+            return Err(Failure::permanent(
+                ErrorKind::Unsupported,
+                "the node has no such runtime class",
+            ));
+        };
+        let mut observed = rt.observe(id).await?;
+        self.update_status(id, |s| s.phase = phase_of(observed) as i32);
+        let desired = record.spec.desired();
+        for _ in 0..MAX_ACTIONS {
+            let action = match (desired, observed) {
+                (DesiredState::Running, Observed::Running) => {
+                    self.check_clock(&rt, id).await;
+                    return self.egress_recheck(&rt, record).await.map(|()| Step::Done);
+                }
+                (DesiredState::Stopped, Observed::Stopped) => return Ok(Step::Done),
+                // Nothing runs to keep: a machine declared suspended that is stopped stays so.
+                (DesiredState::Suspended, Observed::Suspended | Observed::Stopped) => {
+                    return Ok(Step::Done);
+                }
+                // Deleted once kanata let go of it too: a detach that failed after the
+                // runtime's delete is tried again here, so its address is not leaked (and the
+                // machine cannot be forgotten before).
+                (DesiredState::Deleted, Observed::Absent) => {
+                    if let Some(e) = &self.inner.config.egress {
+                        e.egress.detach(id).await?;
+                    }
+                    return Ok(Step::Done);
+                }
+                (
+                    DesiredState::Running | DesiredState::Stopped | DesiredState::Suspended,
+                    Observed::Absent,
+                ) => Action::Create,
+                (DesiredState::Running, Observed::Stopped) => Action::Start,
+                (DesiredState::Running, Observed::Suspended) => Action::Restore,
+                (DesiredState::Suspended, Observed::Running) => Action::Suspend,
+                (DesiredState::Stopped | DesiredState::Deleted, Observed::Suspended) => {
+                    Action::Discard
+                }
+                (DesiredState::Stopped | DesiredState::Deleted, Observed::Running) => Action::Stop,
+                (DesiredState::Deleted, Observed::Stopped) => Action::Delete,
+                (DesiredState::Unspecified, _) => {
+                    return Err(Failure::permanent(
+                        ErrorKind::Unsupported,
+                        "unsupported desired state",
+                    ));
+                }
+            };
+            // The disk is being committed: nothing touches it until that is done.
+            if self.state().committing.values().any(|m| m == id) {
+                return Ok(Step::Waiting(condition::Reason::Committing));
+            }
+            if !matches!(action, Action::Create) {
+                self.inner.egress_checked.lock().unwrap().remove(id);
+                self.inner.clock_checked.lock().unwrap().remove(id);
+            }
+            let result = match action {
+                Action::Create => {
+                    if let Some(waiting) = self.reserve_create(&record.spec)? {
+                        return Ok(waiting);
+                    }
+                    rt.create(&record.spec).await
+                }
+                Action::Start => {
+                    self.reserve_start(&record.spec)?;
+                    let net = match self.egress_of(&record.spec) {
+                        None => None,
+                        Some(e) => match self.egress_attach(e, id).await {
+                            Ok(Some(n)) => Some(n),
+                            Ok(None) => {
+                                self.state().reserved.remove(id);
+                                return Ok(Step::Waiting(condition::Reason::EgressPending));
+                            }
+                            Err(f) => {
+                                self.state().reserved.remove(id);
+                                return Err(f);
+                            }
+                        },
+                    };
+                    match rt.start(&record.spec, net.as_ref()).await {
+                        Ok(()) => match (&net, self.egress_of(&record.spec)) {
+                            (Some(n), Some(e)) => self.egress_configure(&rt, e, id, n.addr).await,
+                            _ => Ok(()),
+                        },
+                        Err(f) => Err(f),
+                    }
+                }
+                Action::Suspend => self.suspend(&rt, id).await,
+                Action::Restore => match self.restore(&rt, record).await {
+                    Ok(Some(waiting)) => return Ok(waiting),
+                    Ok(None) => Ok(()),
+                    Err(f) => Err(f),
+                },
+                Action::Discard => rt.discard(id).await,
+                Action::Stop => rt.stop(id).await,
+                Action::Delete => match rt.delete(id).await {
+                    Ok(()) => match &self.inner.config.egress {
+                        // The address goes once kanata no longer has the machine.
+                        Some(e) => e.egress.detach(id).await,
+                        None => Ok(()),
+                    },
+                    Err(f) => Err(f),
+                },
+            };
+            let seen = rt.observe(id).await;
+            if let Ok(o) = seen {
+                observed = o;
+                self.update_status(id, |s| s.phase = phase_of(observed) as i32);
+            }
+            // The reservation ends once the phase shows what it was for.
+            self.state().reserved.remove(id);
+            result?;
+            seen?;
+        }
+        Err(Failure::retry(
+            ErrorKind::Internal,
+            "the machine did not settle in the desired state",
+        ))
+    }
+
+    /// Suspends a running machine, if its guest can be restored (an agent from before stage 1f
+    /// cannot set its clock, nor let go of a gVisor socket).
+    async fn suspend(&self, rt: &Arc<dyn Runtime>, id: &str) -> Result<(), Failure> {
+        let caps = rt.guest_capabilities(id).await?;
+        if !caps
+            .iter()
+            .any(|c| c == towa_guest_proto::capability::RESTORE)
+        {
+            return Err(Failure::permanent(
+                ErrorKind::Unsupported,
+                "the guest agent cannot be restored (too old): stop and start the machine to update it",
+            ));
+        }
+        let _turn = self
+            .inner
+            .suspends
+            .acquire()
+            .await
+            .map_err(|_| Failure::retry(ErrorKind::Internal, "the node is shutting down"))?;
+        rt.suspend(id).await
+    }
+
+    /// Restores a suspended machine, or by its restore policy boots it from its disk when its
+    /// image cannot be restored here. Some step while it waits (for its egress configuration).
+    async fn restore(
+        &self,
+        rt: &Arc<dyn Runtime>,
+        record: &MachineRecord,
+    ) -> Result<Option<Step>, Failure> {
+        let id = record.id();
+        let spec = &record.spec;
+        let made_by = rt.image_fingerprint(id).await?;
+        let here = rt.class().fingerprint;
+        if made_by.as_deref() != Some(here.as_str()) {
+            let reason = format!(
+                "the image was made by runtime {:?}, this node runs {here:?}",
+                made_by.unwrap_or_default()
+            );
+            if spec.restore_policy() != RestorePolicy::ColdBoot {
+                return Err(Failure::permanent(ErrorKind::RestoreIncompatible, reason));
+            }
+            rt.discard(id).await?;
+            self.update_status(id, |s| {
+                s.last_restore = Some(Restore {
+                    generation: record.generation(),
+                    cold_boot: true,
+                    reason,
+                    at: Some(now()),
+                });
+            });
+            // Observed stopped next: started from its disk.
+            return Ok(None);
+        }
+        let _turn = self
+            .inner
+            .restores
+            .acquire()
+            .await
+            .map_err(|_| Failure::retry(ErrorKind::Internal, "the node is shutting down"))?;
+        self.reserve_start(spec)?;
+        let net = match self.egress_of(spec) {
+            None => None,
+            Some(e) => match self.egress_attach(e, id).await {
+                Ok(Some(n)) => Some(n),
+                Ok(None) => {
+                    self.state().reserved.remove(id);
+                    return Ok(Some(Step::Waiting(condition::Reason::EgressPending)));
+                }
+                Err(f) => {
+                    self.state().reserved.remove(id);
+                    return Err(f);
+                }
+            },
+        };
+        if let Err(f) = rt.restore(spec, net.as_ref()).await {
+            // A restore that got as far as running the machine took its image with it: the
+            // machine is lost and boots afresh next, which is told, never silent.
+            if !matches!(rt.observe(id).await, Ok(Observed::Suspended)) {
+                self.update_status(id, |s| {
+                    s.last_restore = Some(Restore {
+                        generation: record.generation(),
+                        cold_boot: true,
+                        reason: format!(
+                            "the restore failed once the machine ran: {}",
+                            f.detail.message
+                        ),
+                        at: Some(now()),
+                    });
+                });
+            }
+            return Err(f);
+        }
+        // The clock first: it stood still while the machine was suspended. Until it is set,
+        // the running machine's reconciles try again (`clock_checked`).
+        self.inner.clock_checked.lock().unwrap().remove(id);
+        self.check_clock(rt, id).await;
+        if let (Some(n), Some(e)) = (&net, self.egress_of(spec)) {
+            // Not running until it holds; but suspended again rather than stopped, so its
+            // processes are not lost to a check that may pass later.
+            if let Err(f) = self.egress_check(rt, e, id, n.addr).await {
+                let again = match self.inner.suspends.acquire().await {
+                    Ok(_turn) => rt.suspend(id).await,
+                    Err(_) => Err(Failure::retry(
+                        ErrorKind::Internal,
+                        "the node is shutting down",
+                    )),
+                };
+                if let Err(s) = again {
+                    tracing::warn!(machine = %id, error = %s.detail.message, "suspending again after a failed egress check; stopping it");
+                    if let Err(s) = rt.stop(id).await {
+                        tracing::warn!(machine = %id, error = %s.detail.message, "stopping after a failed egress check");
+                    }
+                }
+                return Err(f);
+            }
+        }
+        self.update_status(id, |s| {
+            s.last_restore = Some(Restore {
+                generation: record.generation(),
+                cold_boot: false,
+                reason: String::new(),
+                at: Some(now()),
+            });
+        });
+        Ok(None)
+    }
+
+    /// Sets a running machine's clock to the host's once under this process, if its guest can:
+    /// after a restore, and after a towa-node restart (which may have resumed a VM that a
+    /// restore left paused, before it was told). A failure is tried again at the next reconcile.
+    async fn check_clock(&self, rt: &Arc<dyn Runtime>, id: &str) {
+        if self.inner.clock_checked.lock().unwrap().contains(id) {
+            return;
+        }
+        let can = match rt.guest_capabilities(id).await {
+            Ok(caps) => caps
+                .iter()
+                .any(|c| c == towa_guest_proto::capability::RESTORE),
+            Err(_) => return,
+        };
+        if can && let Err(f) = rt.notify_restored(id).await {
+            tracing::warn!(machine = %id, error = %f.detail.message, "setting the guest's clock; trying again later");
+            return;
+        }
+        self.inner
+            .clock_checked
+            .lock()
+            .unwrap()
+            .insert(id.to_owned());
+    }
+
+    async fn refresh_phase(&self, record: &MachineRecord) {
+        if let Some(rt) = self.inner.runtimes.get(&record.spec.runtime_class)
+            && let Ok(o) = rt.observe(record.id()).await
+        {
+            self.update_status(record.id(), |s| s.phase = phase_of(o) as i32);
+        }
+    }
+
+    /// Reserves room for the machine's disk, if it can be made now.
+    fn reserve_create(&self, spec: &MachineSpec) -> Result<Option<Step>, Failure> {
+        let mut st = self.state();
+        let image = st.store.image(&spec.image_id).map_err(|e| Failure {
+            detail: internal(e),
+            permanent: false,
+        })?;
+        match image {
+            Some(img) if img.state() == ImageState::Ready => {
+                // A machine that waited for its image (being committed) learns only now.
+                self.check_image_class(&st, spec)
+                    .map_err(|detail| Failure {
+                        detail,
+                        permanent: true,
+                    })?;
+                let disk = spec.resources.map(|r| r.disk_bytes).unwrap_or(0);
+                if disk < img.size_bytes {
+                    return Err(Failure::permanent(
+                        ErrorKind::InvalidSpec,
+                        "the disk is smaller than the image",
+                    ));
+                }
+            }
+            Some(_) => {
+                return Err(Failure::permanent(
+                    ErrorKind::ImageNotFound,
+                    "the image is being deleted",
+                ));
+            }
+            None if st.importing.contains(&spec.image_id) => {
+                return Ok(Some(Step::Waiting(condition::Reason::ImagePending)));
+            }
+            None => {
+                return Err(Failure::permanent(
+                    ErrorKind::ImageNotFound,
+                    "the node has no such image",
+                ));
+            }
+        }
+        let used = allocated(&st);
+        let cap = &self.inner.config.capacity;
+        let disk = spec.resources.map(|r| r.disk_bytes).unwrap_or(0);
+        if used.machines >= cap.machines || used.disk_bytes + disk > cap.disk_bytes {
+            return Err(Failure::retry(
+                ErrorKind::NoCapacity,
+                "not enough disk or machine slots on the node",
+            ));
+        }
+        st.reserved
+            .insert(spec.id.clone(), Reservation::Create(disk));
+        Ok(None)
+    }
+
+    /// Reserves room to run the machine.
+    fn reserve_start(&self, spec: &MachineSpec) -> Result<(), Failure> {
+        let mut st = self.state();
+        let used = allocated(&st);
+        let cap = &self.inner.config.capacity;
+        let res = spec.resources.unwrap_or_default();
+        if used.vcpus + res.vcpus > cap.vcpus
+            || used.memory_bytes + res.memory_bytes > cap.memory_bytes
+        {
+            return Err(Failure::retry(
+                ErrorKind::NoCapacity,
+                "not enough vcpus or memory on the node",
+            ));
+        }
+        st.reserved.insert(spec.id.clone(), Reservation::Start(res));
+        Ok(())
+    }
+
+    /// Turns the machine into a tombstone, unless a newer declaration came
+    /// in the meantime. Returns whether it did.
+    fn finish_deletion(&self, record: &MachineRecord) -> bool {
+        let mut st = self.state();
+        let id = record.id().to_owned();
+        match st.store.machine(&id) {
+            Ok(Some(cur)) if cur.generation() == record.generation() => {}
+            Ok(_) => return false,
+            Err(e) => {
+                internal(e);
+                return false;
+            }
+        }
+        let tomb = MachineRecord {
+            spec: record.spec.clone(),
+            deleted: true,
+        };
+        let Some(mut status) = st.statuses.get(&id).cloned() else {
+            return false;
+        };
+        status.phase = Phase::Deleted as i32;
+        status.observed_generation = record.generation();
+        status.error = None;
+        status.conditions.clear();
+        let revision = match st.store.write(|tx| {
+            tx.put_machine(&tomb)?;
+            Ok(tx.bump())
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                internal(e);
+                return false;
+            }
+        };
+        st.statuses.insert(id, status.clone());
+        Self::emit(&mut st, revision, event::Object::Machine(status));
+        drop(st);
+        self.inner.machines_changed.notify_waiters();
+        true
+    }
+}
+
+enum Step {
+    Done,
+    Waiting(condition::Reason),
+}
+
+enum Action {
+    Create,
+    Start,
+    Stop,
+    Delete,
+    Suspend,
+    Restore,
+    Discard,
+}

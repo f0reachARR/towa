@@ -1,0 +1,332 @@
+//! The core of towa-node: takes declarations, keeps them, reconciles machines
+//! to them and reports what it sees. The gRPC server is a thin layer on top.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
+
+use prost_types::Timestamp;
+use tokio::sync::{Notify, watch};
+use towa_node_proto::condition;
+use towa_node_proto::v1::{
+    Capacity, ErrorDetail, ErrorKind, Event, MachineStatus, Phase, event, operation_spec,
+};
+
+use crate::events::EventLog;
+use crate::runtime::{ImageBackend, Observed, Runtime};
+use crate::store::{Store, StoreError};
+
+mod api;
+mod egress;
+mod operations;
+mod reconcile;
+mod status;
+
+pub const MIB: u64 = 1024 * 1024;
+
+pub const COND_RECONCILING: condition::Type = condition::Type::Reconciling;
+
+/// The runtime class capability for `EgressMode::Managed` (stage 1e).
+pub use towa_node_proto::capability::CLASS_EGRESS_MANAGED as CAP_EGRESS_MANAGED;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub capacity: Capacity,
+    pub storage_capabilities: Vec<String>,
+    /// How often a machine is looked at again without a new declaration.
+    pub resync: Duration,
+    pub max_backoff: Duration,
+    /// How long finished operations stay in `GetState`.
+    pub operation_retention: Duration,
+    pub event_history: usize,
+    /// The data plane's address, told to towa-api in Hello.
+    pub data_endpoint: String,
+    /// Machines that go out through kanata (stage 1e); without it, `EgressMode::Managed` is
+    /// refused.
+    pub egress: Option<EgressSettings>,
+    /// At most this many machines are suspended at once: each writes its memory to the node's
+    /// disk, and suspends that share the disk slow each other down (PoC item 2).
+    pub max_suspends: usize,
+    /// At most this many machines are restored at once (PoC item 7). The node's memory is
+    /// checked as for a start too.
+    pub max_restores: usize,
+}
+
+/// The node's egress: kanata, and what a machine's start needs.
+#[derive(Clone)]
+pub struct EgressSettings {
+    pub egress: crate::egress::Egress,
+    /// The machines' host-side links start with this.
+    pub link_prefix: String,
+    /// kanata's CA, put in each guest's trust stores.
+    pub ca_pem: Vec<u8>,
+    /// kanata's name for its own endpoints (`proxy.internal`).
+    pub internal_host: String,
+    /// nftables tables (`family name`) that must be loaded before a machine with egress
+    /// starts: kanata's interception and towa's own drops.
+    pub tables: Vec<String>,
+}
+
+impl std::fmt::Debug for EgressSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EgressSettings")
+            .field("link_prefix", &self.link_prefix)
+            .field("internal_host", &self.internal_host)
+            .field("tables", &self.tables)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            capacity: Capacity {
+                vcpus: 4,
+                memory_bytes: 8 * 1024 * MIB,
+                disk_bytes: 100 * 1024 * MIB,
+                machines: 64,
+            },
+            storage_capabilities: vec![],
+            resync: Duration::from_secs(10),
+            max_backoff: Duration::from_secs(60),
+            operation_retention: Duration::from_secs(3600),
+            event_history: 4096,
+            data_endpoint: String::new(),
+            egress: None,
+            max_suspends: 2,
+            max_restores: 4,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Node {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    node_id: String,
+    config: Config,
+    runtimes: HashMap<String, Arc<dyn Runtime>>,
+    images: Arc<dyn ImageBackend>,
+    state: Mutex<State>,
+    /// Wakes the reconciler of each machine.
+    wakers: Mutex<HashMap<String, Arc<Notify>>>,
+    /// Wakes operations waiting for machines to go away.
+    machines_changed: Notify,
+    /// Set to stop every task of this node.
+    shutdown: watch::Sender<bool>,
+    /// Machines with egress whose guest was configured and checked since they started under
+    /// this process. One running without it (towa-node restarted between its start and the
+    /// check) is configured and checked again.
+    egress_checked: Mutex<HashSet<String>>,
+    /// Running machines whose clock was checked under this process (see `check_clock`).
+    clock_checked: Mutex<HashSet<String>>,
+    suspends: tokio::sync::Semaphore,
+    restores: tokio::sync::Semaphore,
+}
+
+struct State {
+    store: Store,
+    log: EventLog,
+    statuses: HashMap<String, MachineStatus>,
+    /// Images being imported or committed by an unfinished operation.
+    importing: HashSet<String>,
+    /// Images being committed by an unfinished operation, and the machine each is from.
+    committing: HashMap<String, String>,
+    /// Room taken by a create or start in progress.
+    reserved: HashMap<String, Reservation>,
+}
+
+enum Reservation {
+    Create(u64),
+    Start(towa_node_proto::v1::Resources),
+}
+
+/// The most actions one pass takes before backing off.
+const MAX_ACTIONS: usize = 4;
+
+fn err(kind: ErrorKind, message: impl Into<String>) -> ErrorDetail {
+    ErrorDetail::new(kind, message)
+}
+
+fn internal(e: StoreError) -> ErrorDetail {
+    tracing::error!(error = %e, "state store failed");
+    err(ErrorKind::Internal, "the node could not update its state")
+}
+
+fn now() -> Timestamp {
+    Timestamp::from(SystemTime::now())
+}
+
+fn phase_of(observed: Observed) -> Phase {
+    match observed {
+        Observed::Absent => Phase::Absent,
+        Observed::Stopped => Phase::Stopped,
+        Observed::Running => Phase::Running,
+        Observed::Suspended => Phase::Suspended,
+    }
+}
+
+impl Node {
+    /// Opens the node on `store`, adopts what exists and starts reconciling.
+    pub async fn start(
+        mut store: Store,
+        runtimes: Vec<Arc<dyn Runtime>>,
+        images: Arc<dyn ImageBackend>,
+        config: Config,
+    ) -> Result<Node, StoreError> {
+        let node_id = store.node_id()?;
+        let runtimes: HashMap<_, _> = runtimes.into_iter().map(|r| (r.class().name, r)).collect();
+
+        let records = store.machines()?;
+        let mut statuses = HashMap::new();
+        for r in &records {
+            let phase = if r.deleted {
+                Phase::Deleted
+            } else {
+                match runtimes.get(&r.spec.runtime_class) {
+                    Some(rt) => rt
+                        .observe(r.id())
+                        .await
+                        .map(phase_of)
+                        .unwrap_or(Phase::Absent),
+                    None => Phase::Absent,
+                }
+            };
+            statuses.insert(
+                r.id().to_owned(),
+                MachineStatus {
+                    id: r.id().to_owned(),
+                    generation: r.generation(),
+                    // Nothing is known to be reconciled until it is looked at again.
+                    observed_generation: if r.deleted { r.generation() } else { 0 },
+                    phase: phase as i32,
+                    conditions: vec![],
+                    error: None,
+                    last_restore: None,
+                },
+            );
+        }
+        let unfinished = store.unfinished_operations()?;
+        let importing = unfinished
+            .iter()
+            .filter_map(|op| match op.spec.as_ref()?.kind.as_ref()? {
+                operation_spec::Kind::ImportImage(i) => Some(i.image_id.clone()),
+                operation_spec::Kind::CommitImage(c) => Some(c.image_id.clone()),
+                _ => None,
+            })
+            .collect();
+        let committing = unfinished
+            .iter()
+            .filter_map(|op| match op.spec.as_ref()?.kind.as_ref()? {
+                operation_spec::Kind::CommitImage(c) => {
+                    Some((c.image_id.clone(), c.machine_id.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        // Statuses rebuilt at start are reported under a fresh revision.
+        let revision = store.write(|tx| Ok(tx.bump()))?;
+        let log = EventLog::new(revision, config.event_history);
+        let config_limits = (config.max_suspends, config.max_restores);
+
+        let node = Node {
+            inner: Arc::new(Inner {
+                node_id,
+                config,
+                runtimes,
+                images,
+                state: Mutex::new(State {
+                    store,
+                    log,
+                    statuses,
+                    importing,
+                    committing,
+                    reserved: HashMap::new(),
+                }),
+                wakers: Mutex::new(HashMap::new()),
+                machines_changed: Notify::new(),
+                shutdown: watch::channel(false).0,
+                egress_checked: Mutex::new(HashSet::new()),
+                clock_checked: Mutex::new(HashSet::new()),
+                suspends: tokio::sync::Semaphore::new(config_limits.0.max(1)),
+                restores: tokio::sync::Semaphore::new(config_limits.1.max(1)),
+            }),
+        };
+        if let Some(e) = &node.inner.config.egress {
+            node.spawn(e.egress.clone().run());
+            // Watchers learn how the configuration was applied (towa-api shows it).
+            let (n, mut applied) = (node.clone(), e.egress.subscribe_applied());
+            node.spawn(async move {
+                let mut last = None;
+                while applied.changed().await.is_ok() {
+                    n.egress_status_changed(&mut last);
+                }
+            });
+        }
+        for r in records.iter().filter(|r| !r.deleted) {
+            node.spawn_reconciler(r.id());
+        }
+        for op in unfinished {
+            node.spawn_operation(op);
+        }
+        Ok(node)
+    }
+
+    /// Stops every task of this node. Machines keep running.
+    pub fn shutdown(&self) {
+        let _ = self.inner.shutdown.send(true);
+    }
+
+    /// Runs `fut` until it ends or the node shuts down.
+    fn spawn(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut stop = self.inner.shutdown.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = stop.wait_for(|s| *s) => {}
+                _ = fut => {}
+            }
+        });
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.inner.state.lock().unwrap()
+    }
+
+    pub fn node_id(&self) -> &str {
+        &self.inner.node_id
+    }
+
+    /// Records a status change and reports it, if anything changed.
+    fn update_status(&self, id: &str, f: impl FnOnce(&mut MachineStatus)) {
+        let mut st = self.state();
+        let Some(old) = st.statuses.get(id).cloned() else {
+            return;
+        };
+        let mut new = old.clone();
+        f(&mut new);
+        if new == old {
+            return;
+        }
+        let revision = match st.store.write(|tx| Ok(tx.bump())) {
+            Ok(r) => r,
+            Err(e) => {
+                internal(e);
+                return;
+            }
+        };
+        st.statuses.insert(id.to_owned(), new.clone());
+        st.log.push(Event {
+            revision,
+            object: Some(event::Object::Machine(new)),
+        });
+    }
+
+    fn emit(st: &mut State, revision: u64, object: event::Object) {
+        st.log.push(Event {
+            revision,
+            object: Some(object),
+        });
+    }
+}
