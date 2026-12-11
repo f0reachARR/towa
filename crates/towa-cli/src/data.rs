@@ -12,9 +12,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 use towa_node_proto::v1::data_client::DataClient;
 use towa_node_proto::v1::{
-    CloseStdin, ErrorDetail, ExecAttach, ExecRequest, ExecStart, OutputStream, ReadFileRequest,
-    Resize, StatFileRequest, Tty, WriteFileHeader, WriteFileRequest, exec_exit, exec_request,
-    exec_response, write_file_request,
+    CloseStdin, ErrorDetail, ExecAttach, ExecInfo, ExecRequest, ExecStart, ExecState,
+    ListExecsRequest, OutputStream, ReadFileRequest, Resize, StatFileRequest, Tty, WriteFileHeader,
+    WriteFileRequest, exec_exit, exec_request, exec_response, write_file_request,
 };
 
 /// What `POST /v1/machines/{id}/connect` answered.
@@ -128,6 +128,7 @@ pub async fn run(a: Access, first: exec_request::Msg, tty: bool) -> ! {
                 "\r\ntowa: detached; come back with: towa attach {} {exec_id} --offset {offset} --tty",
                 a.machine
             );
+            eprintln!("towa: {}", list_hint(&a.machine));
             std::process::exit(0);
         }
         let m = tokio::select! {
@@ -179,11 +180,16 @@ pub async fn run(a: Access, first: exec_request::Msg, tty: bool) -> ! {
                         "towa: disconnected; come back with: towa attach {} {exec_id} --offset {offset}{rest}",
                         a.machine
                     );
+                    eprintln!("towa: {}", list_hint(&a.machine));
                 }
                 status(s);
             }
         }
     }
+}
+
+fn list_hint(machine: &str) -> String {
+    format!("the machine's execs and where their output ends: towa execs {machine}")
 }
 
 /// Stdin to the exec until it ends (then its stdin is closed), or for a terminal until Ctrl-]
@@ -332,4 +338,48 @@ pub async fn stat(a: Access, path: String) -> serde_json::Value {
         "gid": i.gid,
         "mtime_ms": i.mtime_ms,
     })
+}
+
+fn exec_json(i: ExecInfo) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "exec_id": i.exec_id,
+        "argv": i.argv,
+        "tty": i.tty,
+        "user": i.user,
+        "cwd": i.cwd,
+        "state": i.state().name(),
+        "started_ms": i.started_ms,
+        "stdout_end": i.stdout_end,
+        "stderr_end": i.stderr_end,
+    });
+    if i.argv_truncated {
+        v["argv_truncated"] = true.into();
+    }
+    match i.exit.and_then(|e| e.status) {
+        Some(exec_exit::Status::Code(c)) => v["exit_code"] = c.into(),
+        Some(exec_exit::Status::Signal(s)) => v["signal"] = s.into(),
+        None => {}
+    }
+    v
+}
+
+/// The machine's execs, the newest first; with `running`, only those still running.
+pub async fn list(a: Access, running: bool) -> serde_json::Value {
+    let mut c = client(&a).await;
+    let req = ListExecsRequest {
+        machine_id: a.machine.clone(),
+    };
+    let execs = match c.list_execs(authorized(&a, req)).await {
+        Ok(r) => r.into_inner().execs,
+        Err(s) if s.code() == tonic::Code::Unimplemented => {
+            fail("the machine's node cannot list execs (a towa-node older than ListExecs)")
+        }
+        Err(s) => status(s),
+    };
+    let execs: Vec<_> = execs
+        .into_iter()
+        .filter(|i| !running || i.state() == ExecState::Running)
+        .map(exec_json)
+        .collect();
+    serde_json::json!({ "execs": execs })
 }

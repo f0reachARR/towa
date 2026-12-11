@@ -73,6 +73,14 @@ pub enum Cmd {
         #[arg(long, default_value = "/bin/sh")]
         shell: String,
     },
+    /// A machine's execs, the newest first: the running ones and the finished ones it keeps
+    /// (until it stops), with where each output ends, to attach to one again.
+    Execs {
+        machine: String,
+        /// Only the running ones.
+        #[arg(long)]
+        running: bool,
+    },
     /// Back to an exec: its output from --offset on.
     Attach {
         machine: String,

@@ -129,6 +129,10 @@ fn run(c: &Client, cmd: Cmd) -> Value {
             let first = data::attach(&machine, &exec, offset, stderr_offset, tty);
             runtime().block_on(data::run(a, first, tty))
         }
+        Cmd::Execs { machine, running } => {
+            let a = c.access(&machine, &[Op::Exec]);
+            runtime().block_on(data::list(a, running))
+        }
         Cmd::File(cmd) => file(c, cmd),
         Cmd::Lease(cmd) => lease(c, cmd),
         Cmd::Operation { id } => c.get(&format!("/v1/operations/{id}")),
