@@ -322,12 +322,21 @@ in_machine() { local m=$1 out; shift
     kill -TERM $$; exit 1
   fi
   printf '%s\n' "$out"; }
+# Stops the script from inside $(...) or a pipeline, as in_machine does.
+stop() { echo "FAIL: $*" >&2; kill -TERM $$; exit 1; }
 # Whether the extended regex $2 is anywhere in machine $1 an agent can reach: every process's
-# environment, and the files under the paths it can write. Prints where; captured before grep,
-# so that an early exit of grep -q cannot hide a match (SIGPIPE under pipefail).
-in_guest() { local m=$1 re=$2 env files
-  env=$(in_machine $m 'cat /proc/*/environ 2>/dev/null | tr "\0" "\n"')
-  files=$(in_machine $m "grep -rlaE '$re' /tmp /var/tmp /root /home /run /etc /opt /srv 2>/dev/null")
+# environment, and the files under the paths it can write. Prints where. Each read must show it
+# looked (or the script stops): PID 1's environment read and a variable of the reader's own
+# found; a canary file in /tmp found by the same grep. Captured before grep, so that an early
+# exit of grep -q cannot hide a match (SIGPIPE under pipefail).
+in_guest() { local m=$1 re=$2 env files canary=/tmp/towa-canary
+  env=$(in_machine $m 'cat /proc/1/environ >/dev/null && echo towa_read_pid1; TOWA_CANARY_ENV=1 sh -c "cat /proc/*/environ 2>/dev/null" | tr "\0" "\n"')
+  grep -qx towa_read_pid1 <<<"$env" && grep -qx TOWA_CANARY_ENV=1 <<<"$env" \
+    || stop "the environments in $m were not read: $env"
+  in_machine $m "echo towa_canary_q > $canary" >/dev/null
+  files=$(in_machine $m "grep -rlaE '$re|towa_canary_q' /tmp /var/tmp /root /home /run /etc /opt /srv 2>/dev/null")
+  grep -qx "$canary" <<<"$files" || stop "the files in $m were not searched (no canary): $files"
+  files=$(grep -vx "$canary" <<<"$files" || true)
   if grep -qE "$re" <<<"$env"; then echo "an environment"; return 0; fi
   [ -n "$files" ] && { echo "$files"; return 0; }
   return 1; }
