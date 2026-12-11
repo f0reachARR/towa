@@ -9,7 +9,8 @@ use sqlx::Row;
 
 use crate::api::{AppState, Begun, Reply, field, idempotent, opt_field};
 use crate::auth::{Caller, Scope};
-use crate::db::now_ms;
+use crate::broker::Broker;
+use crate::db::{Tx, now_ms};
 use crate::egress::{Fields, ResourceKind, World, bump};
 use crate::error::{ApiError, ApiResult, Kind};
 use crate::events::{EventKind, emit};
@@ -27,6 +28,14 @@ fn credential_json(r: &sqlx::any::AnyRow) -> Value {
         "revoked": r.get::<i64, _>("revoked") != 0,
         "created_ms": r.get::<i64, _>("created_ms"),
     })
+}
+
+/// A slot's ruleset and name: `<ruleset>.<slot>`.
+fn split_slot(slot: &str) -> ApiResult<(String, String)> {
+    let Some((ruleset, slot_name)) = slot.split_once('.') else {
+        return Err(ApiError::invalid("slot", "<ruleset>.<slot>"));
+    };
+    Ok((ruleset.to_owned(), slot_name.to_owned()))
 }
 
 /// Registers a Credential for its owner (an operator's in stage 1: a `ref` points at a value
@@ -57,10 +66,7 @@ pub(super) async fn create_credential(
     }
     let reference = field(&body, "ref")?.to_owned();
     let slot = field(&body, "slot")?.to_owned();
-    let Some((ruleset, slot_name)) = slot.split_once('.') else {
-        return Err(ApiError::invalid("slot", "<ruleset>.<slot>"));
-    };
-    let (ruleset, slot_name) = (ruleset.to_owned(), slot_name.to_owned());
+    let (ruleset, slot_name) = split_slot(&slot)?;
     let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
@@ -188,7 +194,7 @@ fn held_value(body: &Value, slot: &Value) -> ApiResult<BTreeMap<String, String>>
 /// Registers a Credential whose value towa-broker holds (ADR 6): its owner sends their own
 /// value (`credentials:write`), so no one can name another's. Sharing it with a project
 /// takes that project's admin.
-pub(super) async fn create_held_credential(
+async fn create_held_credential(
     s: AppState,
     caller: Caller,
     headers: HeaderMap,
@@ -212,43 +218,15 @@ pub(super) async fn create_held_credential(
             ));
         }
     }
-    let owner = match opt_field(&body, "owner")? {
-        None => caller.authority.clone(),
-        Some(o) if o == caller.authority => caller.authority.clone(),
-        Some(o) => {
-            // Only an operator registers a value as someone else's; asked before the lookup,
-            // so that no one learns which names exist.
-            caller.require_operator()?;
-            let id: String = sqlx::query("SELECT id FROM principals WHERE id = $1 OR name = $1")
-                .bind(o)
-                .fetch_optional(&s.db.pool)
-                .await?
-                .ok_or_else(|| ApiError::invalid("owner", "no such principal"))?
-                .get(0);
-            id
-        }
+    let c = Held {
+        owner: held_owner(&s, &caller, &body).await?,
+        project: shared_with(&s, &caller, &body).await?,
+        description: opt_field(&body, "description")?
+            .unwrap_or_default()
+            .to_owned(),
+        slot: field(&body, "slot")?.to_owned(),
     };
-    let project: Option<String> = match opt_field(&body, "project")? {
-        None => None,
-        Some(p) => {
-            let id: String = sqlx::query("SELECT id FROM projects WHERE id = $1 OR name = $1")
-                .bind(p)
-                .fetch_optional(&s.db.pool)
-                .await?
-                .ok_or_else(|| ApiError::not_found("project"))?
-                .get(0);
-            caller.require(&s.db, &id, Scope::ProjectsAdmin).await?;
-            Some(id)
-        }
-    };
-    let description = opt_field(&body, "description")?
-        .unwrap_or_default()
-        .to_owned();
-    let slot = field(&body, "slot")?.to_owned();
-    let Some((ruleset, slot_name)) = slot.split_once('.') else {
-        return Err(ApiError::invalid("slot", "<ruleset>.<slot>"));
-    };
-    let (ruleset, slot_name) = (ruleset.to_owned(), slot_name.to_owned());
+    let (ruleset, slot_name) = split_slot(&c.slot)?;
     // What is kept for a replay: the request without the value.
     let mut keyed = body.clone();
     for f in ["value", "fields"] {
@@ -264,56 +242,26 @@ pub(super) async fn create_held_credential(
     let result: ApiResult<Reply> = async move {
         bump(tx).await?;
         let w = World::load(tx).await?;
-        let grpc = w
-            .of(ResourceKind::SecretSources)
-            .get(&broker.source)
-            .is_some_and(|b| b["type"] == crate::broker::SOURCE_TYPE);
-        if !grpc {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                Kind::Unsupported,
-                format!(
-                    "towa-broker's egress secret source {} is not registered as a {} source",
-                    broker.source,
-                    crate::broker::SOURCE_TYPE
-                ),
-            ));
-        }
+        check_broker_source(&w, &broker)?;
         let Some(slot_body) = w
             .of(ResourceKind::Rulesets)
             .get(&ruleset)
             .and_then(|r| r["slots"].get(&slot_name))
         else {
-            return Err(ApiError::invalid("slot", "no such slot in the egress rulesets"));
+            return Err(ApiError::invalid(
+                "slot",
+                "no such slot in the egress rulesets",
+            ));
         };
         let value = held_value(&body, slot_body)?;
         let id = new_id("crd");
-        sqlx::query(
-            "INSERT INTO credentials (id, owner, project, description, source, ref, slot, revoked, created_ms) \
-             VALUES ($1, $2, $3, $4, $5, $1, $6, 0, $7)",
-        )
-        .bind(&id)
-        .bind(&owner)
-        .bind(project.as_deref())
-        .bind(&description)
-        .bind(&broker.source)
-        .bind(&slot)
-        .bind(now_ms())
-        .execute(&mut **tx)
-        .await?;
-        let plain = serde_json::to_vec(&value).map_err(ApiError::internal)?;
-        sqlx::query("INSERT INTO credential_values (credential, sealed, created_ms) VALUES ($1, $2, $3)")
-            .bind(&id)
-            .bind(broker.vault.seal(&id, &plain))
-            .bind(now_ms())
-            .execute(&mut **tx)
-            .await?;
+        insert_held(tx, &broker, &id, &c, &value).await?;
         emit(
             tx,
-            project.as_deref(),
+            c.project.as_deref(),
             EventKind::CredentialCreated,
             &id,
-            json!({"owner": owner, "slot": slot, "shared": project.is_some(), "held": true}),
+            json!({"owner": c.owner, "slot": c.slot, "shared": c.project.is_some(), "held": true}),
             &caller.actor(),
         )
         .await?;
@@ -325,6 +273,104 @@ pub(super) async fn create_held_credential(
     }
     .await;
     p.finish(result).await
+}
+
+/// A Credential with a value, as asked for.
+struct Held {
+    owner: String,
+    project: Option<String>,
+    description: String,
+    slot: String,
+}
+
+/// The owner of a value sent: the caller, unless an operator names another.
+async fn held_owner(s: &AppState, caller: &Caller, body: &Value) -> ApiResult<String> {
+    Ok(match opt_field(body, "owner")? {
+        None => caller.authority.clone(),
+        Some(o) if o == caller.authority => caller.authority.clone(),
+        Some(o) => {
+            // Only an operator registers a value as someone else's; asked before the lookup,
+            // so that no one learns which names exist.
+            caller.require_operator()?;
+            let id: String = sqlx::query("SELECT id FROM principals WHERE id = $1 OR name = $1")
+                .bind(o)
+                .fetch_optional(&s.db.pool)
+                .await?
+                .ok_or_else(|| ApiError::invalid("owner", "no such principal"))?
+                .get(0);
+            id
+        }
+    })
+}
+
+/// The project a value is shared with, if any: its admin's to share.
+async fn shared_with(s: &AppState, caller: &Caller, body: &Value) -> ApiResult<Option<String>> {
+    Ok(match opt_field(body, "project")? {
+        None => None,
+        Some(p) => {
+            let id: String = sqlx::query("SELECT id FROM projects WHERE id = $1 OR name = $1")
+                .bind(p)
+                .fetch_optional(&s.db.pool)
+                .await?
+                .ok_or_else(|| ApiError::not_found("project"))?
+                .get(0);
+            caller.require(&s.db, &id, Scope::ProjectsAdmin).await?;
+            Some(id)
+        }
+    })
+}
+
+/// towa-broker's source must be registered as a source of its type.
+fn check_broker_source(w: &World, broker: &Broker) -> ApiResult<()> {
+    let grpc = w
+        .of(ResourceKind::SecretSources)
+        .get(&broker.source)
+        .is_some_and(|b| b["type"] == crate::broker::SOURCE_TYPE);
+    if !grpc {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            Kind::Unsupported,
+            format!(
+                "towa-broker's egress secret source {} is not registered as a {} source",
+                broker.source,
+                crate::broker::SOURCE_TYPE
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The Credential (its `ref` its own ID) and its value, sealed.
+async fn insert_held(
+    tx: &mut Tx<'_>,
+    broker: &Broker,
+    id: &str,
+    c: &Held,
+    value: &BTreeMap<String, String>,
+) -> ApiResult<()> {
+    sqlx::query(
+        "INSERT INTO credentials (id, owner, project, description, source, ref, slot, revoked, created_ms) \
+         VALUES ($1, $2, $3, $4, $5, $1, $6, 0, $7)",
+    )
+    .bind(id)
+    .bind(&c.owner)
+    .bind(c.project.as_deref())
+    .bind(&c.description)
+    .bind(&broker.source)
+    .bind(&c.slot)
+    .bind(now_ms())
+    .execute(&mut **tx)
+    .await?;
+    let plain = serde_json::to_vec(value).map_err(ApiError::internal)?;
+    sqlx::query(
+        "INSERT INTO credential_values (credential, sealed, created_ms) VALUES ($1, $2, $3)",
+    )
+    .bind(id)
+    .bind(broker.vault.seal(id, &plain))
+    .bind(now_ms())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Whether the caller may see a Credential: an operator, its owner, or one who sees the
@@ -418,37 +464,7 @@ pub(super) async fn revoke_credential(
         .execute(&mut *tx)
         .await?;
     // The bindings go too, so that the machines' fields say what is in effect.
-    let rows = sqlx::query(
-        "SELECT id, project, egress FROM machines WHERE forgotten = 0 AND egress LIKE $1",
-    )
-    .bind(format!("%{id}%"))
-    .fetch_all(&mut *tx)
-    .await?;
-    let mut changed = vec![];
-    for m in rows {
-        let Some(text) = m.get::<Option<String>, _>("egress") else {
-            continue;
-        };
-        let mut fields: Fields = serde_json::from_str(&text).map_err(ApiError::internal)?;
-        let slots: Vec<String> = fields
-            .credentials
-            .iter()
-            .filter(|(_, c)| **c == id)
-            .map(|(s, _)| s.clone())
-            .collect();
-        if slots.is_empty() {
-            continue;
-        }
-        fields.credentials.retain(|_, c| *c != id);
-        let mid: String = m.get("id");
-        sqlx::query("UPDATE machines SET egress = $1, updated_ms = $2 WHERE id = $3")
-            .bind(serde_json::to_string(&fields).expect("JSON"))
-            .bind(now_ms())
-            .bind(&mid)
-            .execute(&mut *tx)
-            .await?;
-        changed.push((mid, m.get::<String, _>("project"), slots));
-    }
+    let changed = unbind(&mut tx, &id).await?;
     emit(
         &mut tx,
         r.get::<Option<String>, _>("project").as_deref(),
@@ -472,4 +488,41 @@ pub(super) async fn revoke_credential(
     tx.commit().await?;
     s.db.events.notify_waiters();
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Takes the Credential out of the machines bound to it: each one's ID, project and the slots
+/// it was bound to.
+async fn unbind(tx: &mut Tx<'_>, id: &str) -> ApiResult<Vec<(String, String, Vec<String>)>> {
+    let rows = sqlx::query(
+        "SELECT id, project, egress FROM machines WHERE forgotten = 0 AND egress LIKE $1",
+    )
+    .bind(format!("%{id}%"))
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut changed = vec![];
+    for m in rows {
+        let Some(text) = m.get::<Option<String>, _>("egress") else {
+            continue;
+        };
+        let mut fields: Fields = serde_json::from_str(&text).map_err(ApiError::internal)?;
+        let slots: Vec<String> = fields
+            .credentials
+            .iter()
+            .filter(|(_, c)| *c == id)
+            .map(|(s, _)| s.clone())
+            .collect();
+        if slots.is_empty() {
+            continue;
+        }
+        fields.credentials.retain(|_, c| c != id);
+        let mid: String = m.get("id");
+        sqlx::query("UPDATE machines SET egress = $1, updated_ms = $2 WHERE id = $3")
+            .bind(serde_json::to_string(&fields).expect("JSON"))
+            .bind(now_ms())
+            .bind(&mid)
+            .execute(&mut **tx)
+            .await?;
+        changed.push((mid, m.get::<String, _>("project"), slots));
+    }
+    Ok(changed)
 }
