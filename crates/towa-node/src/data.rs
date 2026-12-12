@@ -330,13 +330,14 @@ async fn port_up(
                 return Err(Some(invalid("open after the first message")));
             }
         };
-        // A guest call that ended is reported by the other direction.
+        // A guest call that ended is reported by the other direction: this one ends without an
+        // error of its own, so that the guest's status reaches the client.
         if to_guest
             .send(guest::PortRequest { msg: Some(m) })
             .await
             .is_err()
         {
-            return Err(None);
+            return Ok(());
         }
         if last {
             return Ok(());
