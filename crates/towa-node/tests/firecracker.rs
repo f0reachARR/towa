@@ -30,7 +30,7 @@ use towa_node::runtime::firecracker::{self, Firecracker};
 use towa_node::runtime::gvisor::{self, Gvisor};
 use towa_node::runtime::oci::Oci;
 use towa_node::runtime::thin::ThinPool;
-use towa_node::runtime::thin_images::{Fetch, Fetched, LocalFiles, ThinImages};
+use towa_node::runtime::thin_images::{Fetch, Fetched, LocalFiles, Resolved, ThinImages};
 use towa_node::runtime::{ImageBackend, Runtime};
 use towa_node_proto::v1::{CloseStdin, ExecStart, OciSource, exec_exit, exec_request};
 
@@ -181,6 +181,14 @@ impl Host {
         );
     }
 
+    /// The pool's data blocks in use.
+    fn used_blocks(&self) -> u64 {
+        let status = sh(&format!("dmsetup status {}", self.pool()));
+        // <start> <len> thin-pool <transaction> <meta used>/<total> <data used>/<total> ...
+        let data = status.split_whitespace().nth(5).unwrap();
+        data.split_once('/').unwrap().0.parse().unwrap()
+    }
+
     /// The dm devices of this run, but the pool.
     fn volumes(&self) -> Vec<String> {
         sh("dmsetup ls")
@@ -296,21 +304,70 @@ fn fc_node_config() -> Config {
 }
 
 /// `file://` from the host for speed, anything else from its registry.
+///
+/// `file://PATH#TAG` stands for content named by a digest (as an OCI manifest is): it resolves
+/// to `sha256:TAG`, so imports of one tag share. The fetches of each tag (of each path for a
+/// plain `file://`) are counted in [`FETCHES`].
 struct TestFetch;
+
+static FETCHES: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
+
+fn fetches(tag: &str) -> u32 {
+    FETCHES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(t, _)| t == tag)
+        .map_or(0, |(_, n)| *n)
+}
 
 #[async_trait::async_trait]
 impl Fetch for TestFetch {
+    async fn resolve(&self, source: &OciSource) -> towa_node::runtime::Result<Option<Resolved>> {
+        if let Some((_, tag)) = source
+            .reference
+            .strip_prefix("file://")
+            .and_then(|r| r.split_once('#'))
+        {
+            return Ok(Some(Resolved {
+                key: format!("test/{tag}"),
+                digest: format!("sha256:{tag}"),
+            }));
+        }
+        if source.reference.starts_with("file://") {
+            return Ok(None);
+        }
+        Oci.resolve(source).await
+    }
+
     async fn fetch(
         &self,
         source: &OciSource,
+        pinned: Option<&str>,
         work: &Path,
         progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> towa_node::runtime::Result<Fetched> {
-        if source.reference.starts_with("file://") {
-            LocalFiles.fetch(source, work, progress).await
-        } else {
-            Oci.fetch(source, work, progress).await
+        let Some(file) = source.reference.strip_prefix("file://") else {
+            return Oci.fetch(source, pinned, work, progress).await;
+        };
+        let (path, tag) = file.split_once('#').unwrap_or((file, ""));
+        {
+            let counted = if tag.is_empty() { path } else { tag };
+            let mut f = FETCHES.lock().unwrap();
+            match f.iter_mut().find(|(t, _)| t == counted) {
+                Some((_, n)) => *n += 1,
+                None => f.push((counted.to_owned(), 1)),
+            }
         }
+        let plain = OciSource {
+            reference: format!("file://{path}"),
+            ..source.clone()
+        };
+        let mut fetched = LocalFiles.fetch(&plain, None, work, progress).await?;
+        if !tag.is_empty() {
+            fetched.digest = format!("sha256:{tag}");
+        }
+        Ok(fetched)
     }
 }
 
@@ -1680,6 +1737,151 @@ async fn both_classes_share_a_node_and_an_image() {
     }
     assert!(h.host.volumes().is_empty());
     h.host.assert_no_leftovers("after deleting both");
+}
+
+/// Imports of the same content, by any image id, share one copy of its blocks and fetch it
+/// once, also when they run at once and across a restart; each image still has a disk of its
+/// own and is deleted alone. A source that cannot be named by its content is never shared.
+#[tokio::test]
+async fn imports_of_one_content_share_their_blocks() {
+    if !enabled() {
+        return;
+    }
+    let mut h = Fc::new().await;
+    let image = env("TOWA_FC_IMAGE");
+    let one = format!("file://{}#one-{}", image.display(), h.host.prefix);
+    let tag_one = format!("one-{}", h.host.prefix);
+    let a = import(&mut h, "a", &one).await;
+    assert_eq!(fetches(&tag_one), 1);
+    let before = h.host.used_blocks();
+    let b = import(&mut h, "b", &one).await;
+    assert_eq!(fetches(&tag_one), 1, "b was fetched again");
+    assert_eq!(
+        (&b.digest, b.size_bytes, &b.user),
+        (&a.digest, a.size_bytes, &a.user)
+    );
+    let grew = h.host.used_blocks() - before;
+    assert!(grew < 16, "b took {grew} blocks of its own");
+
+    // At once: the second waits for the first, and snapshots it.
+    let two = format!("file://{}#two-{}", image.display(), h.host.prefix);
+    for id in ["c", "d"] {
+        h.client
+            .start_operation(StartOperationRequest {
+                id: format!("import-{id}"),
+                spec: Some(import_op(id, &two)),
+            })
+            .await
+            .unwrap();
+    }
+    for id in ["c", "d"] {
+        import(&mut h, id, &two).await;
+    }
+    assert_eq!(fetches(&format!("two-{}", h.host.prefix)), 1);
+
+    // A plain file can change under its name: fetched each time.
+    let plain = h.host.dir.join("plain.ext4");
+    std::os::unix::fs::symlink(&image, &plain).unwrap();
+    let plain_ref = format!("file://{}", plain.display());
+    import(&mut h, "p", &plain_ref).await;
+    import(&mut h, "q", &plain_ref).await;
+    assert_eq!(fetches(&plain.display().to_string()), 2);
+
+    // A disk of each image's own.
+    for (m, img) in [("ma", "a"), ("mb", "b")] {
+        h.put(MachineSpec {
+            image_id: img.into(),
+            ..fc_spec(m, 1, DesiredState::Running)
+        })
+        .await;
+        h.wait_machine(m, "running", |s| reconciled(s, 1, Phase::Running))
+            .await;
+    }
+    exec_on(&mut h, "ma", &["sh", "-c", "echo a > /root/mark && sync"]).await;
+    assert_eq!(
+        exec_on(
+            &mut h,
+            "mb",
+            &["sh", "-c", "cat /root/mark 2>/dev/null || echo none"]
+        )
+        .await,
+        "none\n"
+    );
+
+    // a goes alone; b and its machine stay.
+    h.put(MachineSpec {
+        id: "ma".into(),
+        generation: 9,
+        desired: DesiredState::Deleted as i32,
+        ..Default::default()
+    })
+    .await;
+    h.wait_machine("ma", "deleted", |m| m.phase() == Phase::Deleted)
+        .await;
+    h.client
+        .start_operation(StartOperationRequest {
+            id: "delete-a".into(),
+            spec: Some(delete_op("a")),
+        })
+        .await
+        .unwrap();
+    h.wait_for("a deleted", 60, |s| {
+        !s.images.iter().any(|i| i.id == "a")
+            && op(s, "delete-a").is_some_and(|o| o.finished_at.is_some())
+    })
+    .await;
+    // Read from the disk, not the page cache.
+    assert_eq!(
+        exec_on(
+            &mut h,
+            "mb",
+            &[
+                "sh",
+                "-c",
+                "echo 3 > /proc/sys/vm/drop_caches && cat /etc/os-release > /dev/null && echo ok"
+            ]
+        )
+        .await,
+        "ok\n"
+    );
+
+    // Across a restart, from b now that a is gone; the new image boots.
+    h.restart().await;
+    let e = import(&mut h, "e", &one).await;
+    assert_eq!(fetches(&tag_one), 1, "e was fetched again");
+    assert_eq!(e.digest, a.digest);
+    h.put(MachineSpec {
+        image_id: "e".into(),
+        ..fc_spec("me", 1, DesiredState::Running)
+    })
+    .await;
+    h.wait_machine("me", "running", |s| reconciled(s, 1, Phase::Running))
+        .await;
+    assert_eq!(
+        exec_on(
+            &mut h,
+            "me",
+            &["sh", "-c", "cat /root/mark 2>/dev/null || echo none"]
+        )
+        .await,
+        "none\n"
+    );
+
+    for m in ["mb", "me"] {
+        h.put(MachineSpec {
+            id: m.into(),
+            generation: 9,
+            desired: DesiredState::Deleted as i32,
+            ..Default::default()
+        })
+        .await;
+    }
+    for m in ["mb", "me"] {
+        h.wait_machine(m, "deleted", |s| s.phase() == Phase::Deleted)
+            .await;
+    }
+    assert!(h.host.volumes().is_empty());
+    h.host.assert_no_leftovers("after deleting the machines");
 }
 
 /// The sandbox can write where its agent's socket is. A link put there in

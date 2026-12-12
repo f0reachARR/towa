@@ -23,7 +23,7 @@ use tokio::process::Command;
 use towa_node_proto::v1::ErrorKind;
 
 use super::{Failure, Result};
-use crate::store::Store;
+use crate::store::{Content, Store};
 
 /// 64 KiB blocks, as in the PoC.
 pub const BLOCK_SECTORS: u64 = 128;
@@ -233,6 +233,43 @@ impl ThinPool {
             .map_err(store_failure)
     }
 
+    /// Like [`ThinPool::complete`], recording in the same write what the volume holds, for
+    /// [`ThinPool::volume_with`] to find.
+    pub fn complete_holding(
+        &self,
+        owner: &str,
+        thin_id: u64,
+        sectors: u64,
+        content: &Content,
+    ) -> Result<()> {
+        self.store
+            .lock()
+            .unwrap()
+            .write(|tx| {
+                tx.put_content(owner, content)?;
+                tx.put_volume(owner, thin_id, sectors)
+            })
+            .map_err(store_failure)
+    }
+
+    /// What `owner`'s volume was recorded to hold.
+    pub fn content(&self, owner: &str) -> Result<Option<Content>> {
+        self.store
+            .lock()
+            .unwrap()
+            .content(owner)
+            .map_err(store_failure)
+    }
+
+    /// A complete volume holding `key`: (owner, thin id, sectors, content).
+    pub fn volume_with(&self, key: &str) -> Result<Option<(String, u64, u64, Content)>> {
+        self.store
+            .lock()
+            .unwrap()
+            .volume_with(key)
+            .map_err(store_failure)
+    }
+
     /// Activates a volume; idempotent. Returns its device.
     pub async fn activate(&self, thin_id: u64, sectors: u64) -> Result<PathBuf> {
         let name = self.device_name(thin_id);
@@ -261,8 +298,8 @@ impl ThinPool {
             .is_ok()
     }
 
-    /// Removes `owner`'s volume, complete or not; idempotent. Its snapshots
-    /// stay usable.
+    /// Removes `owner`'s volume, complete or not, and what it was recorded to hold;
+    /// idempotent. Its snapshots stay usable.
     pub async fn remove(&self, owner: &str) -> Result<()> {
         let Some(id) = self.allocated(owner)? else {
             return Ok(());

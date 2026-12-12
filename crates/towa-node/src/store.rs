@@ -61,6 +61,18 @@ CREATE TABLE IF NOT EXISTS blobs (
   key   TEXT PRIMARY KEY,
   value BLOB NOT NULL
 );
+-- What an image volume holds, for an import of the same content to snapshot it instead of
+-- fetching it again: only images made from content-addressed sources (an OCI manifest by its
+-- digest), never a commit. A row counts only while its owner's volume is complete; it is
+-- removed with the volume. Added in schema version 1 (an older towa-node ignores it).
+CREATE TABLE IF NOT EXISTS image_contents (
+  owner      TEXT PRIMARY KEY,
+  key        TEXT NOT NULL,
+  digest     TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  user       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS image_contents_key ON image_contents (key);
 CREATE TABLE IF NOT EXISTS allocations (
   kind  TEXT NOT NULL,
   value INTEGER NOT NULL,
@@ -68,6 +80,26 @@ CREATE TABLE IF NOT EXISTS allocations (
   PRIMARY KEY (kind, value)
 );
 "#;
+
+/// What an image volume holds (table `image_contents`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Content {
+    /// Equal for two sources exactly when importing them makes the same image.
+    pub key: String,
+    pub digest: String,
+    pub size_bytes: u64,
+    /// The default user of exec; empty for root.
+    pub user: String,
+}
+
+fn content_of(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Content> {
+    Ok(Content {
+        key: r.get(at)?,
+        digest: r.get(at + 1)?,
+        size_bytes: r.get::<_, i64>(at + 2)? as u64,
+        user: r.get(at + 3)?,
+    })
+}
 
 /// A machine as the store keeps it.
 #[derive(Clone, Debug, PartialEq)]
@@ -299,6 +331,39 @@ impl Store {
             .optional()?)
     }
 
+    /// The content recorded for `owner`'s volume, complete or not.
+    pub fn content(&self, owner: &str) -> Result<Option<Content>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT key, digest, size_bytes, user FROM image_contents WHERE owner = ?1",
+                [owner],
+                |r| content_of(r, 0),
+            )
+            .optional()?)
+    }
+
+    /// A complete volume holding `key`: (owner, thin id, sectors, content).
+    pub fn volume_with(&self, key: &str) -> Result<Option<(String, u64, u64, Content)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT c.owner, v.thin_id, v.sectors, c.key, c.digest, c.size_bytes, c.user
+                 FROM image_contents c JOIN volumes v ON v.owner = c.owner
+                 WHERE c.key = ?1 ORDER BY c.owner LIMIT 1",
+                [key],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, i64>(2)? as u64,
+                        content_of(r, 3)?,
+                    ))
+                },
+            )
+            .optional()?)
+    }
+
     /// The value of `kind` owned by `owner`, if any.
     pub fn allocation_of(&self, kind: &str, owner: &str) -> Result<Option<u64>> {
         Ok(self
@@ -421,9 +486,23 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Removes the volume's row, and what it was recorded to hold.
     pub fn remove_volume(&mut self, owner: &str) -> Result<()> {
         self.tx
             .execute("DELETE FROM volumes WHERE owner = ?1", [owner])?;
+        self.tx
+            .execute("DELETE FROM image_contents WHERE owner = ?1", [owner])?;
+        Ok(())
+    }
+
+    pub fn put_content(&mut self, owner: &str, c: &Content) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO image_contents (owner, key, digest, size_bytes, user)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(owner) DO UPDATE SET key = excluded.key, digest = excluded.digest,
+               size_bytes = excluded.size_bytes, user = excluded.user",
+            params![owner, c.key, c.digest, c.size_bytes as i64, c.user],
+        )?;
         Ok(())
     }
 
@@ -507,5 +586,33 @@ mod tests {
             s.allocations("slot").unwrap(),
             vec![(1, "a".into()), (2, "e".into()), (3, "c".into())]
         );
+    }
+
+    fn content(key: &str) -> Content {
+        Content {
+            key: key.into(),
+            digest: "sha256:aa".into(),
+            size_bytes: 1000,
+            user: "nobody".into(),
+        }
+    }
+
+    #[test]
+    fn contents_count_only_with_a_complete_volume_and_go_with_it() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.write(|tx| tx.put_content("image:a", &content("k")))
+            .unwrap();
+        // Half-made: recorded, but no volume to snapshot.
+        assert_eq!(s.content("image:a").unwrap(), Some(content("k")));
+        assert!(s.volume_with("k").unwrap().is_none());
+        s.write(|tx| tx.put_volume("image:a", 7, 128)).unwrap();
+        assert_eq!(
+            s.volume_with("k").unwrap(),
+            Some(("image:a".into(), 7, 128, content("k")))
+        );
+        assert!(s.volume_with("other").unwrap().is_none());
+        s.write(|tx| tx.remove_volume("image:a")).unwrap();
+        assert!(s.volume_with("k").unwrap().is_none());
+        assert!(s.content("image:a").unwrap().is_none());
     }
 }

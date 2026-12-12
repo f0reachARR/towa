@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use towa_node_proto::v1::{ErrorKind, OciSource};
 
-use super::thin_images::{Fetch, Fetched};
+use super::thin_images::{Fetch, Fetched, Resolved};
 use super::{Failure, Result};
 
 mod ext4;
@@ -50,6 +50,11 @@ const EXT4_ROOM: u64 = 256 << 20;
 /// sizes say little (a layer of zeros compresses to almost nothing).
 const MAX_UNPACKED_BYTES: u64 = 64 << 30;
 const MAX_ENTRIES: u64 = 5_000_000;
+/// How an ext4 file is made of a manifest's layers, in the key two imports share by
+/// ([`Resolved::key`]). Raise it when the same layers would make a different file (how they
+/// are unpacked, `EXT4_ROOM`, how `make_ext4` runs): an image made the old way is then not
+/// shared with new imports.
+const BUILD: u32 = 1;
 /// Progress is reported at most this often.
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
@@ -87,27 +92,55 @@ fn host_platform() -> String {
 /// Pulls images from OCI registries.
 pub struct Oci;
 
+fn parse(source: &OciSource) -> Result<(Reference, String)> {
+    let r = Reference::parse(&source.reference).ok_or_else(|| {
+        unavailable(
+            true,
+            format!("{:?} is not an image reference", source.reference),
+        )
+    })?;
+    let platform = if source.platform.is_empty() {
+        host_platform()
+    } else {
+        source.platform.clone()
+    };
+    Ok((r, platform))
+}
+
 #[async_trait]
 impl Fetch for Oci {
+    /// The manifest for the platform, by the digest of its bytes as downloaded: what the
+    /// registry serves to whoever asks with this reference, now.
+    async fn resolve(&self, source: &OciSource) -> Result<Option<Resolved>> {
+        let (r, platform) = parse(source)?;
+        let mut reg = Registry::new(&r)?;
+        let (_, digest) = reg.manifest(&r.reference, &platform).await?;
+        Ok(Some(Resolved {
+            key: format!("oci/{BUILD}/{platform}/{digest}"),
+            digest,
+        }))
+    }
+
     async fn fetch(
         &self,
         source: &OciSource,
+        pinned: Option<&str>,
         work: &Path,
         progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<Fetched> {
-        let r = Reference::parse(&source.reference).ok_or_else(|| {
-            unavailable(
-                true,
-                format!("{:?} is not an image reference", source.reference),
-            )
-        })?;
-        let platform = if source.platform.is_empty() {
-            host_platform()
-        } else {
-            source.platform.clone()
-        };
+        let (r, platform) = parse(source)?;
         let mut reg = Registry::new(&r)?;
-        let (manifest, digest) = reg.manifest(&r.reference, &platform).await?;
+        let (manifest, digest) = reg
+            .manifest(pinned.unwrap_or(&r.reference), &platform)
+            .await?;
+        if let Some(want) = pinned
+            && want != digest
+        {
+            return Err(unavailable(
+                true,
+                format!("the registry served {digest} for {want}"),
+            ));
+        }
         let config = manifest
             .config
             .clone()

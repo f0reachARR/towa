@@ -1,9 +1,17 @@
 //! Images as thin volumes (ADR 4): an ext4 file, however it was made, is
 //! written once into a new thin volume, which machines' disks snapshot.
 //!
-//! Making the ext4 file is a [`Fetch`]: from an OCI image (to come), or a
+//! Making the ext4 file is a [`Fetch`]: from an OCI image ([`super::oci::Oci`]), or a
 //! local file for tests ([`LocalFiles`]).
+//!
+//! **Images of the same content share their blocks.** A source the fetch can name by its
+//! content ([`Resolved`]) is recorded with the volume made from it. An import of the same
+//! content, by any image id (of any project), makes its volume as a snapshot of that one
+//! instead of fetching again: the pool keeps the blocks while any volume uses them, so each
+//! image keeps a volume of its own and is deleted alone. Imports and deletes of one content
+//! run one at a time, so a snapshot's origin is not removed under it.
 
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,6 +21,7 @@ use towa_node_proto::v1::{ErrorKind, Image, OciSource};
 
 use super::thin::{self, ThinPool};
 use super::{Failure, ImageBackend, Imported, Result};
+use crate::store::Content;
 
 /// An image made into an ext4 file.
 pub struct Fetched {
@@ -24,12 +33,30 @@ pub struct Fetched {
     pub temporary: bool,
 }
 
+/// What a source names now, by its content, before anything is downloaded.
+pub struct Resolved {
+    /// Equal for two sources exactly when fetching them makes the same image (the content,
+    /// and how the ext4 is made of it).
+    pub key: String,
+    /// The content's digest, to fetch exactly it ([`Fetch::fetch`]'s `pinned`).
+    pub digest: String,
+}
+
 #[async_trait]
 pub trait Fetch: Send + Sync + 'static {
-    /// Makes the image as an ext4 file, in `work` if it needs room.
+    /// The content `source` names now; `None` when it cannot be named by its content (a
+    /// file that can change under its name), and its image is never shared. Asks the source
+    /// every time: a tag moves, and only the source can say whether the caller may have it.
+    async fn resolve(&self, _source: &OciSource) -> Result<Option<Resolved>> {
+        Ok(None)
+    }
+
+    /// Makes the image as an ext4 file, in `work` if it needs room. With `pinned` (a digest
+    /// from [`Fetch::resolve`]), exactly that content, whatever the source names by now.
     async fn fetch(
         &self,
         source: &OciSource,
+        pinned: Option<&str>,
         work: &Path,
         progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<Fetched>;
@@ -47,6 +74,7 @@ impl Fetch for LocalFiles {
     async fn fetch(
         &self,
         source: &OciSource,
+        _pinned: Option<&str>,
         _work: &Path,
         _progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<Fetched> {
@@ -75,6 +103,24 @@ pub struct ThinImages {
     pool: Arc<ThinPool>,
     fetch: Arc<dyn Fetch>,
     work: PathBuf,
+    locks: Locks,
+}
+
+/// A lock for each content key ([`Resolved::key`]), held while a volume holding it is made or
+/// removed.
+#[derive(Default)]
+struct Locks(std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>);
+
+impl Locks {
+    async fn lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let m = {
+            let mut map = self.0.lock().unwrap();
+            // Held or waited for only while a guard or a waiter has it.
+            map.retain(|_, m| Arc::strong_count(m) > 1);
+            map.entry(key.to_owned()).or_default().clone()
+        };
+        m.lock_owned().await
+    }
 }
 
 impl ThinImages {
@@ -88,7 +134,12 @@ impl ThinImages {
         {
             tracing::warn!(work = %work.display(), error = %e, "emptying the import work area");
         }
-        ThinImages { pool, fetch, work }
+        ThinImages {
+            pool,
+            fetch,
+            work,
+            locks: Locks::default(),
+        }
     }
 }
 
@@ -171,14 +222,32 @@ impl ImageBackend for ThinImages {
         progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<Imported> {
         let owner = thin::image_owner(image_id);
-        // An image is ready only once its operation finishes, so nothing
-        // uses a volume left by an earlier try: start again.
-        self.pool.remove(&owner).await?;
+        // An image is ready only once its operation finishes, so nothing uses a volume left by an
+        // earlier try: start again.
+        self.remove(&owner).await?;
         self.pool.check_health().await?;
+        let resolved = self.fetch.resolve(source).await?;
+        let _held = match &resolved {
+            Some(r) => Some(self.locks.lock(&r.key).await),
+            None => None,
+        };
+        if let Some(r) = &resolved
+            && let Some(made) = self.snapshot(&owner, &r.key).await?
+        {
+            return Ok(made);
+        }
         std::fs::create_dir_all(&self.work)
             .map_err(|e| Failure::retry(ErrorKind::Internal, format!("work dir: {e}")))?;
-        let fetched = self.fetch.fetch(source, &self.work, progress).await?;
-        let result = self.write(image_id, &fetched, progress).await;
+        let pinned = resolved.as_ref().map(|r| r.digest.as_str());
+        let fetched = self
+            .fetch
+            .fetch(source, pinned, &self.work, progress)
+            .await?;
+        // Recorded only as what was fetched: never under a key it may not hold.
+        let key = resolved
+            .filter(|r| r.digest == fetched.digest)
+            .map(|r| r.key);
+        let result = self.write(image_id, &fetched, key, progress).await;
         if fetched.temporary {
             let _ = std::fs::remove_file(&fetched.ext4);
         }
@@ -217,16 +286,46 @@ impl ImageBackend for ThinImages {
     }
 
     async fn delete(&self, image: &Image) -> Result<()> {
-        self.pool.remove(&thin::image_owner(&image.id)).await
+        self.remove(&thin::image_owner(&image.id)).await
     }
 }
 
 impl ThinImages {
-    /// Writes the ext4 file into a new volume; returns its size.
+    /// Removes an image's volume; an import snapshotting it finishes first.
+    async fn remove(&self, owner: &str) -> Result<()> {
+        let _held = match self.pool.content(owner)? {
+            Some(c) => Some(self.locks.lock(&c.key).await),
+            None => None,
+        };
+        self.pool.remove(owner).await
+    }
+
+    /// Makes `owner`'s volume as a snapshot of a complete image volume holding `key`, if there
+    /// is one. Call with `key`'s lock held.
+    async fn snapshot(&self, owner: &str, key: &str) -> Result<Option<Imported>> {
+        let Some((_, origin, sectors, content)) = self.pool.volume_with(key)? else {
+            return Ok(None);
+        };
+        // A snapshot is taken only of an inactive origin (PoC item 5); an image's volume is
+        // active only while it is written.
+        self.pool.deactivate(origin).await?;
+        let thin_id = self.pool.make(owner, Some(origin)).await?;
+        self.pool
+            .complete_holding(owner, thin_id, sectors, &content)?;
+        Ok(Some(Imported {
+            digest: content.digest,
+            size_bytes: content.size_bytes,
+            user: content.user,
+        }))
+    }
+
+    /// Writes the ext4 file into a new volume, recorded as holding `key` if given; returns its
+    /// size.
     async fn write(
         &self,
         image_id: &str,
         fetched: &Fetched,
+        key: Option<String>,
         progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<u64> {
         let owner = thin::image_owner(image_id);
@@ -255,7 +354,20 @@ impl ThinImages {
         self.pool.deactivate(thin_id).await?;
         copied
             .map_err(|e| Failure::retry(ErrorKind::Internal, format!("writing the image: {e}")))?;
-        self.pool.complete(&owner, thin_id, sectors)?;
+        match key {
+            Some(key) => self.pool.complete_holding(
+                &owner,
+                thin_id,
+                sectors,
+                &Content {
+                    key,
+                    digest: fetched.digest.clone(),
+                    size_bytes: size,
+                    user: fetched.user.clone(),
+                },
+            )?,
+            None => self.pool.complete(&owner, thin_id, sectors)?,
+        }
         Ok(size)
     }
 }
