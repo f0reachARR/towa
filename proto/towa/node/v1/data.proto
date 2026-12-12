@@ -1,6 +1,6 @@
 // データプレーン：マシンの中の操作。上位層が towa-api の発行した短い期限のトークンで直接つなぐ。
 // トークンは gRPC のメタデータ "authorization: Bearer <token>" で渡す（docs/design/machine-ops.md）。
-// 段階 1d で PTY セッションとファイルを加えた。exec の一覧はそのあとに加えた。ポートの転送はまだない。
+// 段階 1d で PTY セッションとファイルを加えた。exec の一覧とポートの転送はそのあとに加えた。
 syntax = "proto3";
 
 package towa.node.v1;
@@ -17,6 +17,11 @@ service Data {
   // マシンの exec の一覧：動いているものと、残している終わったもの。新しく始めたものから。
   // exec の操作と同じトークン（exec）で呼べる。ほかの人が始めた exec も含む。
   rpc ListExecs(ListExecsRequest) returns (ListExecsResponse);
+  // マシンの中のループバックのポートへの TCP 接続を一本中継する（ポートの転送）。
+  // 最初のメッセージが open、続けて data と close_write（クライアントが書き終えた）。
+  // 応答は opened（つながった）、data、eof（マシンの中の相手が書き終えた）。両方の向きが終わると流れが終わる。
+  // トークンの操作 port が要る。何も待ち受けていなければ CONNECTION_REFUSED。
+  rpc ConnectPort(stream PortRequest) returns (stream PortResponse);
 }
 
 message ExecRequest {
@@ -180,3 +185,33 @@ enum ExecState {
   EXEC_STATE_RUNNING = 1;
   EXEC_STATE_EXITED = 2;
 }
+
+message PortRequest {
+  oneof msg {
+    PortOpen open = 1;               // 最初のメッセージ。
+    bytes data = 2;                  // マシンの中の接続に書くバイト列（64 KiB まで）。
+    // クライアントが書き終えた。マシンの中の接続の書く側を閉じ、読む側は続ける。
+    // close_write なしに送る側が終わったら、クライアントが去ったとして接続を捨てる。
+    PortCloseWrite close_write = 3;
+  }
+}
+
+message PortOpen {
+  string machine_id = 1;
+  uint32 port = 2;                   // 1 から 65535。マシンの中のループバック（127.0.0.1、断られたら [::1]）につなぐ。
+}
+
+message PortCloseWrite {}
+
+message PortResponse {
+  oneof msg {
+    PortOpened opened = 1;           // 最初のメッセージ。マシンの中でつながった。
+    bytes data = 2;                  // マシンの中の接続から読んだバイト列（64 KiB まで）。
+    // マシンの中の相手が書き終えた（EOF）。流れはクライアントの close_write まで続く。
+    PortEof eof = 3;
+  }
+}
+
+message PortOpened {}
+
+message PortEof {}

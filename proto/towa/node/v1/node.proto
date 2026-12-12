@@ -405,4 +405,8 @@ enum ErrorKind {
   ERROR_KIND_RESTORE_INCOMPATIBLE = 21;
   // commit するマシンが stopped でない（段階 1g）。
   ERROR_KIND_MACHINE_NOT_STOPPED = 22;
+  // ConnectPort：マシンの中のそのポートで何も待ち受けていない。
+  ERROR_KIND_CONNECTION_REFUSED = 23;
+  // ConnectPort：マシンの中の接続が途中で切られた。
+  ERROR_KIND_CONNECTION_RESET = 24;
 }

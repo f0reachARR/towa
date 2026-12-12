@@ -11,9 +11,9 @@ use towa_guest_proto::v1::{
     ConfigureRequest, ConfigureResponse, ErrorDetail, ErrorKind, ExecExit, ExecInfo, ExecRequest,
     ExecResponse, ExecStarted, ExecState, FileChunk, FileInfo, HelloRequest, HelloResponse,
     ListExecsRequest, ListExecsResponse, NotifyRestoredRequest, NotifyRestoredResponse, Output,
-    OutputStream, ReadFileRequest, ShutdownRequest, ShutdownResponse, StatFileRequest, Tty,
-    WriteFileRequest, WriteFileResponse, exec_exit, exec_request, exec_response,
-    write_file_request,
+    OutputStream, PortRequest, PortResponse, ReadFileRequest, ShutdownRequest, ShutdownResponse,
+    StatFileRequest, Tty, WriteFileRequest, WriteFileResponse, exec_exit, exec_request,
+    exec_response, write_file_request,
 };
 
 use crate::exec::{self, Event, Execs, Exit};
@@ -27,6 +27,8 @@ pub struct GuestService {
     cut: watch::Sender<u64>,
     /// One Hello at a time makes the machine's identity.
     identity: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Capabilities not reported in Hello (tests play an older agent with it).
+    lacking: Vec<String>,
 }
 
 impl GuestService {
@@ -36,7 +38,15 @@ impl GuestService {
             init: None,
             cut: watch::Sender::new(0),
             identity: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            lacking: vec![],
         }
+    }
+
+    /// Hello leaves out `capabilities`, as an agent from before them would (for tests: the
+    /// requests still work if made).
+    pub fn lacking(mut self, capabilities: &[String]) -> Self {
+        self.lacking = capabilities.to_vec();
+        self
     }
 
     /// Ends the open exec streams; their processes and output stay, to be attached again.
@@ -115,6 +125,7 @@ fn response(ev: Event) -> ExecResponse {
 
 type ExecStream = Pin<Box<dyn Stream<Item = Result<ExecResponse, Status>> + Send>>;
 type FileStream = Pin<Box<dyn Stream<Item = Result<FileChunk, Status>> + Send>>;
+type PortStream = Pin<Box<dyn Stream<Item = Result<PortResponse, Status>> + Send>>;
 
 /// A terminal size from the wire: within reason, 24x80 when unset.
 fn tty_size(t: &Tty) -> exec::TtySize {
@@ -129,7 +140,15 @@ fn tty_size(t: &Tty) -> exec::TtySize {
 pub const CAPABILITIES: &[&str] = {
     use towa_guest_proto::capability::*;
     &[
-        EXEC, EXEC_TTY, EXEC_LIST, FILES, CONFIGURE, EGRESS, RESTORE, IDENTITY,
+        EXEC,
+        EXEC_TTY,
+        EXEC_LIST,
+        FILES,
+        CONFIGURE,
+        EGRESS,
+        RESTORE,
+        IDENTITY,
+        PORT_CONNECT,
     ]
 };
 
@@ -176,7 +195,11 @@ impl guest_server::Guest for GuestService {
         };
         Ok(Response::new(HelloResponse {
             agent_version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
+            capabilities: CAPABILITIES
+                .iter()
+                .filter(|c| !self.lacking.iter().any(|l| l == *c))
+                .map(|c| c.to_string())
+                .collect(),
             previous_machine_id: previous,
             boot_id,
         }))
@@ -441,6 +464,27 @@ impl guest_server::Guest for GuestService {
     ) -> Result<Response<ListExecsResponse>, Status> {
         let execs = self.execs.list().into_iter().map(exec_info).collect();
         Ok(Response::new(ListExecsResponse { execs }))
+    }
+
+    type ConnectPortStream = PortStream;
+
+    /// One TCP connection to a port on the guest's loopback (`crate::port`). The connection is
+    /// made before the call is answered, so a refusal is the call's error.
+    async fn connect_port(
+        &self,
+        req: Request<Streaming<PortRequest>>,
+    ) -> Result<Response<PortStream>, Status> {
+        let mut input = req.into_inner();
+        let Some(towa_guest_proto::v1::port_request::Msg::Open(open)) =
+            input.message().await?.and_then(|m| m.msg)
+        else {
+            return Err(invalid("the first message must be open"));
+        };
+        let port = crate::port::number(open.port)?;
+        let stream = crate::port::connect(port).await?;
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(crate::port::relay(stream, input, tx, self.cut.subscribe()));
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 
     async fn shutdown(

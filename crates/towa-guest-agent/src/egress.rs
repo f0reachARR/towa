@@ -91,6 +91,11 @@ impl Drop for Sock {
     }
 }
 
+/// Brings the loopback up (a VM's kernel leaves it down).
+pub fn loopback_up() -> Result<(), String> {
+    Sock::new()?.up("lo")
+}
+
 /// Gives `dev` the address (`a.b.c.d/len`), the MTU and a default route through `gateway`, and
 /// brings it and the loopback up.
 pub fn configure_network(dev: &str, cidr: &str, gateway: &str, mtu: u32) -> Result<(), String> {

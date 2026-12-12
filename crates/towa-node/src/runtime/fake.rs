@@ -46,6 +46,8 @@ pub struct FakeRuntime {
     fingerprint: Mutex<Option<String>>,
     /// Machines whose guest agent predates stage 1f (no `restore` capability).
     old_guests: Mutex<std::collections::HashSet<String>>,
+    /// Guest capabilities a machine's agent does not report (an agent from before them).
+    lacking: Mutex<HashMap<String, Vec<String>>>,
     /// Machines told they were restored, in order.
     notified: Mutex<Vec<String>>,
     /// Fail the next `suspend` calls with this.
@@ -100,6 +102,25 @@ impl FakeRuntime {
     /// The machine's guest agent is from before stage 1f.
     pub fn set_old_guest(&self, id: &str) {
         self.old_guests.lock().unwrap().insert(id.into());
+    }
+
+    /// The machine's guest agent does not report `capability` (it is from before it).
+    pub fn set_guest_lacking(&self, id: &str, capability: &str) {
+        self.lacking
+            .lock()
+            .unwrap()
+            .entry(id.into())
+            .or_default()
+            .push(capability.into());
+    }
+
+    fn lacking_of(&self, id: &str) -> Vec<String> {
+        self.lacking
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Machines told they were restored, in order.
@@ -262,9 +283,11 @@ impl Runtime for FakeRuntime {
             return Err(Failure::retry(ErrorKind::GuestUnreachable, "not running"));
         }
         let old = self.old_guests.lock().unwrap().contains(id);
+        let lacking = self.lacking_of(id);
         Ok(towa_guest_agent::service::CAPABILITIES
             .iter()
             .filter(|c| !(old && **c == towa_guest_proto::capability::RESTORE))
+            .filter(|c| !lacking.iter().any(|l| l == *c))
             .map(|c| c.to_string())
             .collect())
     }
@@ -438,6 +461,7 @@ impl Runtime for FakeRuntime {
         // for both sides, whatever tasks the server spawned.
         let (client, wire_a) = tokio::io::duplex(64 * 1024);
         let (mut wire_b, server) = tokio::io::duplex(64 * 1024);
+        let lacking = self.lacking_of(id);
         {
             let mut guests = self.guests.lock().unwrap();
             let Some(g) = guests.get_mut(id) else {
@@ -446,7 +470,9 @@ impl Runtime for FakeRuntime {
                     "the machine is not running",
                 ));
             };
-            let service = GuestService::new(g.execs.clone()).into_server();
+            let service = GuestService::new(g.execs.clone())
+                .lacking(&lacking)
+                .into_server();
             let serve = Server::builder()
                 .add_service(service)
                 .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(server)));

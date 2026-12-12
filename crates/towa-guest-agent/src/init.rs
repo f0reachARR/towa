@@ -126,6 +126,11 @@ pub fn boot() -> io::Result<()> {
     ) {
         say!("towa-guest-agent: {e}");
     }
+    // The loopback, with or without a network: servers in the machine listen on it, and
+    // forwarded ports reach them there.
+    if let Err(e) = crate::egress::loopback_up() {
+        say!("towa-guest-agent: the loopback: {e}");
+    }
     // SAFETY: setting the environment before any other thread exists.
     unsafe {
         std::env::set_var("HOME", "/root");

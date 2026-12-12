@@ -66,6 +66,8 @@ pub mod capability {
     pub const DATA_FILES: &str = "data.files";
     /// The node: ListExecs on the data plane.
     pub const DATA_EXEC_LIST: &str = "data.exec.list";
+    /// The node: ConnectPort (port forwarding) on the data plane.
+    pub const DATA_PORT: &str = "data.port";
     /// The node: kanata is configured (stage 1e).
     pub const EGRESS: &str = "egress";
     /// A runtime class: machines with managed egress.
@@ -111,7 +113,9 @@ pub mod v1 {
                 }
                 ErrorKind::NodeUnhealthy
                 | ErrorKind::GuestUnreachable
-                | ErrorKind::SourceUnavailable => Code::Unavailable,
+                | ErrorKind::SourceUnavailable
+                | ErrorKind::ConnectionRefused => Code::Unavailable,
+                ErrorKind::ConnectionReset => Code::Aborted,
                 ErrorKind::RevisionExpired => Code::OutOfRange,
                 ErrorKind::Internal | ErrorKind::Unspecified => Code::Internal,
             }

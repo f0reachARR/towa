@@ -620,6 +620,8 @@ async fn lives_its_whole_life(class: &'static str) {
     cases::all(&mut h.data, "m").await;
     // Not in `all`: an older agent (below) does not list.
     cases::execs_are_listed_newest_first(&mut h.data, "m").await;
+    // Port forwarding to the machine's loopback (an older agent, below, cannot).
+    common::port::all(&mut h.data, "m").await;
 
     // The guest writes its console full: the host keeps at most the
     // console's tmpfs, and the machine goes on (gVisor: PID 1's stdout;
@@ -1678,6 +1680,12 @@ async fn an_older_guest_agent_still_works() {
     match list_execs(&mut h.data, "m").await {
         Ok(_) => {}
         Err(e) => assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}"),
+    }
+    // And from before ConnectPort, a port connection is refused at once too.
+    match common::port::connect(&mut h.data, "m", 1).await {
+        Err(e) if e.kind() == ErrorKind::Unsupported => {}
+        Err(e) => assert_eq!(e.kind(), ErrorKind::ConnectionRefused, "{e:?}"),
+        Ok(_) => panic!("something listens on port 1"),
     }
     h.put(fc_spec("m", 2, DesiredState::Stopped)).await;
     h.wait_machine("m", "stopped", |m| reconciled(m, 2, Phase::Stopped))

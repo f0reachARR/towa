@@ -1,4 +1,4 @@
-//! The data plane: exec, PTY sessions and files in a running machine.
+//! The data plane: exec, PTY sessions, files and port forwarding in a running machine.
 //!
 //! towa-node keeps no exec state. It checks the token and the machine, then
 //! relays the stream to towa-guest-agent, which holds the exec ids and the
@@ -23,27 +23,53 @@ use towa_node_proto::data_token;
 use towa_node_proto::v1::data_server::{self, DataServer};
 use towa_node_proto::v1::{
     ErrorDetail, ErrorKind, ExecExit, ExecInfo, ExecRequest, ExecResponse, ExecStarted, FileChunk,
-    FileInfo, ListExecsRequest, ListExecsResponse, Output, ReadFileRequest, Resize, Signal,
-    StatFileRequest, Tty, WriteFileRequest, WriteFileResponse, exec_exit, exec_request,
-    exec_response, write_file_request,
+    FileInfo, ListExecsRequest, ListExecsResponse, Output, PortEof, PortOpened, PortRequest,
+    PortResponse, ReadFileRequest, Resize, Signal, StatFileRequest, Tty, WriteFileRequest,
+    WriteFileResponse, exec_exit, exec_request, exec_response, port_request, port_response,
+    write_file_request,
 };
 
 use crate::node::Node;
 
-/// Streams one machine may have open at once.
+/// Streams one machine may have open at once (exec, files), forwarded ports apart.
 pub const MAX_STREAMS: usize = 64;
+/// Forwarded port connections one machine may have open at once: counted apart from the other
+/// streams, so that connections a browser holds open do not keep execs out (nor the other way).
+pub const MAX_PORT_STREAMS: usize = 64;
+
+/// Open streams per machine.
+type Counts = Arc<Mutex<HashMap<String, usize>>>;
 
 pub struct DataService {
     node: Node,
     /// towa-api's public keys (more than one while keys are changed).
     keys: Vec<ed25519_dalek::VerifyingKey>,
-    open: Arc<Mutex<HashMap<String, usize>>>,
+    open: Counts,
+    ports: Counts,
 }
 
 /// One open stream of a machine, counted while it lives.
 struct Open {
-    open: Arc<Mutex<HashMap<String, usize>>>,
+    open: Counts,
     machine: String,
+}
+
+/// Counts a new stream of `machine` in `counts`, if it has room under `max`.
+fn count(counts: &Counts, machine: &str, max: usize, what: &str) -> Result<Open, Status> {
+    let mut open = counts.lock().unwrap();
+    let n = open.entry(machine.to_owned()).or_default();
+    if *n >= max {
+        return Err(ErrorDetail::new(
+            ErrorKind::NoCapacity,
+            format!("{machine} has {max} {what} open"),
+        )
+        .into());
+    }
+    *n += 1;
+    Ok(Open {
+        open: counts.clone(),
+        machine: machine.to_owned(),
+    })
 }
 
 impl Drop for Open {
@@ -71,6 +97,7 @@ impl DataService {
             node,
             keys,
             open: Arc::default(),
+            ports: Arc::default(),
         }
     }
 
@@ -107,20 +134,7 @@ impl DataService {
 
     /// Counts a new stream of `machine`, if it has room.
     fn open(&self, machine: &str) -> Result<Open, Status> {
-        let mut open = self.open.lock().unwrap();
-        let n = open.entry(machine.to_owned()).or_default();
-        if *n >= MAX_STREAMS {
-            return Err(ErrorDetail::new(
-                ErrorKind::NoCapacity,
-                format!("{machine} has {MAX_STREAMS} streams open"),
-            )
-            .into());
-        }
-        *n += 1;
-        Ok(Open {
-            open: self.open.clone(),
-            machine: machine.to_owned(),
-        })
+        count(&self.open, machine, MAX_STREAMS, "streams")
     }
 
     /// The machine's guest, if it can do `capability` (an older agent
@@ -181,6 +195,8 @@ fn from_guest(status: Status) -> Status {
                 guest::ErrorKind::InvalidArgument => ErrorKind::InvalidArgument,
                 guest::ErrorKind::ExecNotFound => ErrorKind::ExecNotFound,
                 guest::ErrorKind::SpawnFailed => ErrorKind::SpawnFailed,
+                guest::ErrorKind::ConnectionRefused => ErrorKind::ConnectionRefused,
+                guest::ErrorKind::ConnectionReset => ErrorKind::ConnectionReset,
                 guest::ErrorKind::Internal | guest::ErrorKind::Unspecified => ErrorKind::Internal,
             };
             let mut e = ErrorDetail::new(kind, d.message);
@@ -287,6 +303,91 @@ fn from_guest_info(i: guest::FileInfo) -> FileInfo {
 
 type ExecStream = Pin<Box<dyn Stream<Item = Result<ExecResponse, Status>> + Send>>;
 type FileStream = Pin<Box<dyn Stream<Item = Result<FileChunk, Status>> + Send>>;
+type PortStream = Pin<Box<dyn Stream<Item = Result<PortResponse, Status>> + Send>>;
+
+/// Why one direction of a forwarded port stopped short: an error for the client, or none when
+/// the client is gone.
+type Stop = Option<Status>;
+
+/// The client's side to the guest's, until `close_write` (passed on). The client's side ending
+/// without it means the client went away: the guest call is dropped, and the guest, which also
+/// sees no `close_write`, drops its connection.
+async fn port_up(
+    mut input: Streaming<PortRequest>,
+    to_guest: mpsc::Sender<guest::PortRequest>,
+) -> Result<(), Stop> {
+    use guest::port_request::Msg as G;
+    loop {
+        let m = match input.message().await {
+            Ok(Some(PortRequest { msg: Some(m) })) => m,
+            Ok(Some(_)) => continue,
+            Ok(None) | Err(_) => return Err(None),
+        };
+        let (m, last) = match m {
+            port_request::Msg::Data(d) => (G::Data(d), false),
+            port_request::Msg::CloseWrite(_) => (G::CloseWrite(guest::PortCloseWrite {}), true),
+            port_request::Msg::Open(_) => {
+                return Err(Some(invalid("open after the first message")));
+            }
+        };
+        // A guest call that ended is reported by the other direction.
+        if to_guest
+            .send(guest::PortRequest { msg: Some(m) })
+            .await
+            .is_err()
+        {
+            return Err(None);
+        }
+        if last {
+            return Ok(());
+        }
+    }
+}
+
+/// The guest's side to the client's, until the guest's ends: it ends cleanly once both
+/// directions have.
+async fn port_down(
+    mut from: Streaming<guest::PortResponse>,
+    tx: mpsc::Sender<Result<PortResponse, Status>>,
+) -> Result<(), Stop> {
+    use guest::port_response::Msg as G;
+    loop {
+        let r = match from.message().await {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(()),
+            Err(s) => return Err(Some(from_guest(s))),
+        };
+        let msg = match r.msg {
+            Some(G::Opened(_)) => port_response::Msg::Opened(PortOpened {}),
+            Some(G::Data(d)) => port_response::Msg::Data(d),
+            Some(G::Eof(_)) => port_response::Msg::Eof(PortEof {}),
+            None => continue,
+        };
+        if tx.send(Ok(PortResponse { msg: Some(msg) })).await.is_err() {
+            return Err(None);
+        }
+    }
+}
+
+/// Relays a forwarded port's streams both ways until both ended, one broke, or the client went
+/// away; the stream stays counted against its machine until then.
+async fn port_relay(
+    input: Streaming<PortRequest>,
+    to_guest: mpsc::Sender<guest::PortRequest>,
+    from: Streaming<guest::PortResponse>,
+    tx: mpsc::Sender<Result<PortResponse, Status>>,
+    opened: Open,
+) {
+    let _opened = opened;
+    let both = async { tokio::try_join!(port_up(input, to_guest), port_down(from, tx.clone())) };
+    let stop = tokio::select! {
+        r = both => r.err().flatten(),
+        _ = tx.closed() => None,
+    };
+    if let Some(s) = stop {
+        tx.send(Err(s)).await.ok();
+    }
+}
 
 #[tonic::async_trait]
 impl data_server::Data for DataService {
@@ -552,5 +653,52 @@ impl data_server::Data for DataService {
         Ok(Response::new(ListExecsResponse {
             execs: execs.into_iter().map(from_guest_exec_info).collect(),
         }))
+    }
+
+    type ConnectPortStream = PortStream;
+
+    /// One TCP connection to a port on the machine's loopback, relayed to the guest agent,
+    /// which connects in the machine. The guest's refusal is the call's error.
+    async fn connect_port(
+        &self,
+        req: Request<Streaming<PortRequest>>,
+    ) -> Result<Response<PortStream>, Status> {
+        let metadata = req.metadata().clone();
+        let mut input = req.into_inner();
+        let Some(port_request::Msg::Open(open)) =
+            first_message(&mut input).await?.and_then(|m| m.msg)
+        else {
+            return Err(invalid("the first message must be open"));
+        };
+        if !(1..=u32::from(u16::MAX)).contains(&open.port) {
+            return Err(invalid(&format!("port {}: not 1 to 65535", open.port)));
+        }
+        self.authorize(&metadata, &open.machine_id, data_token::Op::Port)?;
+        let opened = count(
+            &self.ports,
+            &open.machine_id,
+            MAX_PORT_STREAMS,
+            "forwarded port connections",
+        )?;
+        let (mut client, _) = self
+            .guest(
+                &open.machine_id,
+                Some(towa_guest_proto::capability::PORT_CONNECT),
+            )
+            .await?;
+        let (to_guest, to_guest_rx) = mpsc::channel(4);
+        let first = guest::port_request::Msg::Open(guest::PortOpen { port: open.port });
+        to_guest
+            .send(guest::PortRequest { msg: Some(first) })
+            .await
+            .ok();
+        let from = client
+            .connect_port(ReceiverStream::new(to_guest_rx))
+            .await
+            .map_err(from_guest)?
+            .into_inner();
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(port_relay(input, to_guest, from, tx, opened));
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 }

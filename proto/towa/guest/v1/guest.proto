@@ -29,6 +29,10 @@ service Guest {
   rpc StatFile(StatFileRequest) returns (FileInfo);
   // 動いている exec と、残している終わった exec。capabilities に "exec.list" を申告したゲストだけ。
   rpc ListExecs(ListExecsRequest) returns (ListExecsResponse);
+  // ゲストの中のループバック（127.0.0.1、断られたら [::1]）のポートへの TCP 接続を一本中継する。
+  // capabilities に "port.connect" を申告したゲストだけ。最初のメッセージは open。
+  // つなげなければ、呼び出しの誤り（何も待ち受けていなければ CONNECTION_REFUSED）で答える。
+  rpc ConnectPort(stream PortRequest) returns (stream PortResponse);
 
   // ファイルシステムを書き出してから電源を切る。開いている exec の流れは、プロセスを止める前に切る
   // （towa-node は、マシンの停止で終わった流れを GUEST_UNREACHABLE として上位層に返す）。
@@ -197,6 +201,8 @@ enum ErrorKind {
   ERROR_KIND_EXEC_NOT_FOUND = 3;     // attach した exec_id がない（再起動で消えたなど）。
   ERROR_KIND_SPAWN_FAILED = 4;       // コマンドが見つからない、ユーザーがいないなど。
   ERROR_KIND_INTERNAL = 5;
+  ERROR_KIND_CONNECTION_REFUSED = 6; // ConnectPort：そのポートで何も待ち受けていない。
+  ERROR_KIND_CONNECTION_RESET = 7;   // ConnectPort：つないだ接続が途中で切られた。
 }
 
 message ReadFileRequest {
@@ -274,3 +280,32 @@ enum ExecState {
   EXEC_STATE_RUNNING = 1;
   EXEC_STATE_EXITED = 2;             // プロセスが終わり、出力をバッファに入れ終えた。
 }
+
+message PortRequest {
+  oneof msg {
+    PortOpen open = 1;               // 最初のメッセージ。
+    bytes data = 2;                  // 接続に書くバイト列（64 KiB まで）。
+    // 送る側の終わり。towa-guest-agent は接続の書く側を閉じ（shutdown(SHUT_WR)）、読み続ける。
+    // close_write なしに流れが終わったら、相手が去ったとして接続を捨てる。
+    PortCloseWrite close_write = 3;
+  }
+}
+
+message PortOpen {
+  uint32 port = 1;                   // 1 から 65535。宛先はループバックだけで、アドレスは選べない。
+}
+
+message PortCloseWrite {}
+
+message PortResponse {
+  oneof msg {
+    PortOpened opened = 1;           // 最初のメッセージ。接続できた。
+    bytes data = 2;                  // 接続から読んだバイト列（64 KiB まで）。
+    // 接続の相手が書き終えた（EOF）。流れはまだ終わらず、close_write まで data を受け付ける。
+    PortEof eof = 3;
+  }
+}
+
+message PortOpened {}
+
+message PortEof {}

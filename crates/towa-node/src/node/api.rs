@@ -28,6 +28,7 @@ impl Node {
                 capability::DATA_EXEC_TTY,
                 capability::DATA_FILES,
                 capability::DATA_EXEC_LIST,
+                capability::DATA_PORT,
             ]
             .into_iter()
             .chain(

@@ -14,6 +14,8 @@ pub mod capability {
     pub const FILES: &str = "files";
     /// ListExecs: the running execs and the finished ones kept.
     pub const EXEC_LIST: &str = "exec.list";
+    /// ConnectPort: TCP connections to ports on the guest's loopback.
+    pub const PORT_CONNECT: &str = "port.connect";
     pub const CONFIGURE: &str = "configure";
     /// Configures the guest's network, DNS, kanata's CA and placeholders (stage 1e).
     pub const EGRESS: &str = "egress";
@@ -74,6 +76,8 @@ pub mod v1 {
                 ErrorKind::InvalidArgument => Code::InvalidArgument,
                 ErrorKind::ExecNotFound => Code::NotFound,
                 ErrorKind::SpawnFailed => Code::FailedPrecondition,
+                ErrorKind::ConnectionRefused => Code::Unavailable,
+                ErrorKind::ConnectionReset => Code::Aborted,
                 ErrorKind::Internal | ErrorKind::Unspecified => Code::Internal,
             }
         }
