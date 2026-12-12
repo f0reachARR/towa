@@ -200,7 +200,8 @@ message Image {
   uint64 size_bytes = 3;
   ImageState state = 4;
   google.protobuf.Timestamp created_at = 5;
-  // exec の既定のユーザー（OCI のイメージの設定の User）。空なら root。
+  // exec の既定のユーザー。作る操作が user を指定していればそれ、なければ取り込みでは OCI の
+  // イメージの設定の User、commit では元の Image の user。空なら root。
   string user = 6;
   // ゲストがディスクのブロックを直接書いたことがある（capability "disk.guest_blocks" の
   // runtime class のマシンから commit した、またはその子孫）。この capability を申告しない
@@ -238,6 +239,9 @@ message CommitImage {
   string image_id = 1;
   string machine_id = 2;
   uint64 generation = 3;
+  // 空でなければ、元の Image の user の代わりに作る Image の user にする（capability
+  // "image.user"）。書き方は ImportImage.user と同じ。
+  string user = 4;
 }
 
 message ImportImage {
@@ -246,6 +250,12 @@ message ImportImage {
     OciSource oci = 2;
     // 3: tar（段階 3、towa-build）
   }
+  // 空でなければ、イメージの設定の User の代わりに Image.user にする（capability "image.user"。
+  // 申告しないノードはこの欄を知らずに無視する）。"name"、"uid"、"name:group"、"uid:gid" の
+  // どれか（towa_node_proto::user_spec_ok）。ほかは INVALID_ARGUMENT。名前がイメージの
+  // /etc/passwd にあるかは確かめない（exec のときに SPAWN_FAILED）。同じ中身の取り込みで
+  // ブロックを分け合っても、この欄はその Image だけのもの。
+  string user = 4;
 }
 
 message OciSource {

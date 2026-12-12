@@ -101,11 +101,15 @@ async fn start_import(
 ) -> anyhow::Result<Option<Operation>> {
     let r = img.row;
     let reference: String = r.get("reference");
+    let user = r
+        .get::<Option<String>, _>("user_override")
+        .unwrap_or_default();
     let kind = match r.get::<Option<String>, _>("source_machine") {
         Some(machine) => operation_spec::Kind::CommitImage(CommitImage {
             image_id: img.id.clone(),
             machine_id: machine,
             generation: r.get::<i64, _>("source_generation") as u64,
+            user,
         }),
         None => operation_spec::Kind::ImportImage(ImportImage {
             image_id: img.id.clone(),
@@ -113,6 +117,7 @@ async fn start_import(
                 reference,
                 platform: String::new(),
             })),
+            user,
         }),
     };
     let spec = OperationSpec { kind: Some(kind) };

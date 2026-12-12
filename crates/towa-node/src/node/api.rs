@@ -25,6 +25,7 @@ impl Node {
             capabilities: [
                 capability::IMAGE_IMPORT_OCI,
                 capability::IMAGE_COMMIT,
+                capability::IMAGE_USER,
                 capability::DATA_EXEC_TTY,
                 capability::DATA_FILES,
                 capability::DATA_EXEC_LIST,

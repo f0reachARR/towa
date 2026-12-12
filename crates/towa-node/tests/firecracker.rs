@@ -2740,6 +2740,7 @@ async fn machines_from_a_commit_are_machines_of_their_own() {
                     image_id: image.into(),
                     machine_id: machine.into(),
                     generation,
+                    user: String::new(),
                 },
             )),
         }),

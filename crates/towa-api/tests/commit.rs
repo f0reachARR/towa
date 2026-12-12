@@ -321,3 +321,164 @@ async fn an_image_a_guest_wrote_is_marked_so() {
         .await;
     }
 }
+
+/// The user an import or a commit names is the image's default user (`user`), kept as
+/// `user_override`; one a commit does not name is the parent's. A user that is not one, or a
+/// node that would ignore it, is refused.
+#[tokio::test]
+async fn an_image_takes_the_user_its_import_or_commit_names() {
+    for (name, db, _d) in common::dbs().await {
+        let mut node = TestNode::start().await;
+        let api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        let images = format!("/v1/projects/{}/images", s.project);
+        assert_eq!(
+            api.get(&format!("/v1/images/{}", s.image)).await["user_override"],
+            json!(null)
+        );
+        for (i, bad) in [json!("a b"), json!("a:b:c"), json!(""), json!(1000)]
+            .into_iter()
+            .enumerate()
+        {
+            let (st, v) = api
+                .call(
+                    &api.token,
+                    Method::POST,
+                    &images,
+                    Some(&format!("bad-{i}")),
+                    Some(json!({"reference": "registry.example/base:1", "user": bad})),
+                )
+                .await;
+            assert_eq!(
+                (st, v["error"]["kind"].as_str()),
+                (400, Some("INVALID_SPEC")),
+                "{name}: {v}"
+            );
+        }
+        let i = api
+            .post(&images, "i-u", json!({"name": "as-ubuntu", "reference": "registry.example/base:1", "user": "ubuntu"}))
+            .await;
+        assert_eq!(
+            (&i["image"]["user"], &i["image"]["user_override"]),
+            (&json!("ubuntu"), &json!("ubuntu")),
+            "{name}: {i}"
+        );
+        let image = i["image"]["id"].as_str().unwrap().to_owned();
+        let img = api
+            .wait("ready", &format!("/v1/images/{image}"), |v| {
+                v["state"] == "ready"
+            })
+            .await;
+        // As the node reported it once ready.
+        assert_eq!(img["user"], "ubuntu", "{name}: {img}");
+
+        let t = api
+            .post(
+                &format!("/v1/projects/{}/templates", s.project),
+                "t-u",
+                json!({"name": "as-ubuntu", "image": image, "runtime_class": CLASS,
+                       "resources": {"vcpus": 1, "memory_bytes": 256 * MIB, "disk_bytes": 1024 * MIB}}),
+            )
+            .await;
+        let m = api
+            .post(
+                &format!("/v1/projects/{}/machines", s.project),
+                "m-u",
+                json!({"template": t["id"], "desired_state": "stopped"}),
+            )
+            .await;
+        let id = m["id"].as_str().unwrap().to_owned();
+        api.wait("stopped", &format!("/v1/machines/{id}"), |v| {
+            observed(v, "stopped", 1)
+        })
+        .await;
+        let inherit = api
+            .post(&format!("/v1/machines/{id}/commit"), "c-1", json!({}))
+            .await;
+        assert_eq!(
+            (
+                &inherit["image"]["user"],
+                &inherit["image"]["user_override"]
+            ),
+            (&json!("ubuntu"), &json!(null)),
+            "{name}: {inherit}"
+        );
+        let c1 = inherit["image"]["id"].as_str().unwrap().to_owned();
+        api.wait("ready", &format!("/v1/images/{c1}"), |v| {
+            v["state"] == "ready"
+        })
+        .await;
+        let named = api
+            .post(
+                &format!("/v1/machines/{id}/commit"),
+                "c-2",
+                json!({"user": "root"}),
+            )
+            .await;
+        assert_eq!(named["image"]["user"], "root", "{name}: {named}");
+        assert_eq!(
+            named["operation"]["args"]["user"], "root",
+            "{name}: {named}"
+        );
+        let c2 = named["image"]["id"].as_str().unwrap().to_owned();
+        let img = api
+            .wait("ready", &format!("/v1/images/{c2}"), |v| {
+                v["state"] == "ready"
+            })
+            .await;
+        assert_eq!(
+            (&img["user"], &img["user_override"]),
+            (&json!("root"), &json!("root")),
+            "{name}: {img}"
+        );
+        let img = api.get(&format!("/v1/images/{c1}")).await;
+        assert_eq!(
+            img["user"], "ubuntu",
+            "{name}: the parent's, from the node: {img}"
+        );
+
+        // A node that does not report image.user would ignore the field: refused.
+        node.down().await;
+        sqlx::query("UPDATE nodes SET hello = REPLACE(hello, $1, 'image.nothing') WHERE id = $2")
+            .bind(towa_node_proto::capability::IMAGE_USER)
+            .bind(&s.node)
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        let (st, v) = api
+            .call(
+                &api.token,
+                Method::POST,
+                &images,
+                Some("i-old"),
+                Some(json!({"reference": "registry.example/base:1", "user": "ubuntu"})),
+            )
+            .await;
+        assert_eq!(
+            (st, v["error"]["kind"].as_str()),
+            (409, Some("UNSUPPORTED")),
+            "{name}: {v}"
+        );
+        let (st, v) = api
+            .call(
+                &api.token,
+                Method::POST,
+                &format!("/v1/machines/{id}/commit"),
+                Some("c-old"),
+                Some(json!({"user": "ubuntu"})),
+            )
+            .await;
+        assert_eq!(
+            (st, v["error"]["kind"].as_str()),
+            (409, Some("UNSUPPORTED")),
+            "{name}: {v}"
+        );
+        // Without one, it goes on as before.
+        api.post(
+            &images,
+            "i-plain",
+            json!({"reference": "registry.example/base:1"}),
+        )
+        .await;
+    }
+}

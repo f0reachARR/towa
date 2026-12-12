@@ -66,6 +66,9 @@ Checkpoint の作成、フォーク、Image の取り込み、commit は、ADR 3
 段階 1g で `CommitImage`（stopped のマシンのディスクから Image を作る）を足した。マシンの宣言がその世代で `STOPPED` で、phase も `STOPPED` に寄せ終えていなければ `MACHINE_NOT_STOPPED` で断る。操作が終わるまで、ノードはそのマシンを起動も削除もしない（condition の理由は `Committing`）。ノードは capability `image.commit` を申告する。commit した Image は、元のマシンの runtime class が `disk.guest_blocks` を申告していれば（Firecracker）、またはその親が `guest_written` なら、`Image.guest_written` になる。`disk.guest_blocks` を申告しない class のマシンには、`guest_written` の Image を断る（`UNSUPPORTED`）。
 取り込み元を指定できる者は、ノードに任意の URL へ GET させられる（registry が返す `WWW-Authenticate` の realm とリダイレクトを含む）。towa-node は取り込み元を絞らないので、許す registry を絞るのは towa-api の責任とする。
 取り込みは、イメージの設定の `User` を `Image.user` に記録する。`Env` と `WorkingDir` はまだ使わない。
+`ImportImage.user` と `CommitImage.user` が空でなければ、イメージの設定の `User`（commit では元の Image の `user`）の代わりに、それを `Image.user` にする（2026-12-12 に追加。ノードは capability `image.user` を申告する）。書き方は名前、`uid`、`名前:group`、`uid:gid` で、ほかは `INVALID_SPEC` で断る（判定は `towa_node_proto::user_spec_ok` を towa-api と共有する）。名前がイメージの `/etc/passwd` にあるかは確かめない。
+指定した値はその Image だけのもので、同じ中身の取り込みのブロックを分け合う記録（中身の鍵ごとの記録）には入れない。入れると、同じイメージを取り込んだほかの Project の Image が、その値を引き継いでしまう。
+この capability を申告しない古いノードは、欄を知らずに無視するので、towa-api が指定を断る。
 `Env` は後で渡せるようにする（2026-12-09 に決定）。経路はゲストのプロトコルの `Configure` の `env` で、exec の `env` がそれに重なる。そのときに、Image の `Env` を取り込みで記録するか、towa-api の宣言から渡すかを決める。
 使っているマシンがある Image を消す操作は、Image を `DELETING` にして、マシンがなくなるまで待つ。
 同じ中身の Image が既にノードにあれば、取り込みはダウンロードせず、そのディスクの thin のスナップショットとして Image を作る（2026-12-12。[ADR 4 の改訂の記録](../adr/0004-images.md#改訂の記録)）。このときの `Image.digest`、`size_bytes`、`user` は元の Image と同じになる。Image はそれぞれ自分のディスクを持つので、消す操作は今までどおり Image ごとに行う。
@@ -87,7 +90,7 @@ exec の流れの約束は次のとおりである。
 - `exit` は最後のメッセージで、両方の出力を出し切ってから送る。プロセスが終わったあとも、残したものが出力の管を開けたままなら、1 秒待って打ち切る。
 - 終わった exec にも `attach` でき、残りの出力と `exit` を返す。終わった exec は、マシンごとに新しいものから一定の数だけ残す。
 - マシンが止まると、開いている流れは `GUEST_UNREACHABLE` で終わり、そのマシンの exec はすべて消える。そのあとの `attach` は `EXEC_NOT_FOUND` になる。
-- `user` が空の `start` は、Image の既定のユーザー（OCI のイメージの設定の `User`。取り込みで `Image.user` に記録する）で動かす。それも空なら root である。ユーザーは名前、`uid`、`名前:gid`、`uid:gid` で書ける。
+- `user` が空の `start` は、Image の既定のユーザー（`Image.user`。取り込みや commit が指定した値、なければイメージの設定の `User` か元の Image のもの）で動かす。それも空なら root である。ユーザーは名前、`uid`、`名前:gid`、`uid:gid` で書ける。
 - `signal` は、exec のプロセスと、それが始めたもの（同じプロセスグループ）に送る。stdin を読まないプロセスに書き込みが詰まっているあいだは、同じ流れの `signal` も届かないので、別の `attach` から送る。
 
 `ListExecs` は、マシンの exec の一覧を返す。

@@ -170,7 +170,9 @@ impl Node {
                     size_bytes: imported.size_bytes,
                     state: ImageState::Ready as i32,
                     created_at: op.finished_at,
-                    user: imported.user,
+                    // The override is this image's alone: the content's row keeps the config's
+                    // user, so another import of the same content does not take it.
+                    user: chosen_user(&imp.user, imported.user),
                     guest_written: false,
                 };
                 op.state = OperationState::Succeeded as i32;
@@ -217,8 +219,12 @@ impl Node {
                     size_bytes: made.size_bytes,
                     state: ImageState::Ready as i32,
                     created_at: op.finished_at,
-                    // What the machine ran as by default, it still does.
-                    user: parent.as_ref().map(|p| p.user.clone()).unwrap_or_default(),
+                    // What the machine ran as by default, it still does, unless the commit
+                    // names another.
+                    user: chosen_user(
+                        &c.user,
+                        parent.as_ref().map(|p| p.user.clone()).unwrap_or_default(),
+                    ),
                     guest_written: guest_blocks || parent.as_ref().is_none_or(|p| p.guest_written),
                 };
                 op.state = OperationState::Succeeded as i32;
@@ -285,11 +291,32 @@ enum ImageChange {
     Remove(String),
 }
 
-/// An import's image id and source, and that the node has no image with the id yet.
+/// The user an operation named for its image, else `otherwise`.
+fn chosen_user(named: &str, otherwise: String) -> String {
+    if named.is_empty() {
+        otherwise
+    } else {
+        named.to_owned()
+    }
+}
+
+/// A user an operation names for its image: none, or one as images name them.
+fn check_user(user: &str) -> Result<(), ErrorDetail> {
+    if user.is_empty() || towa_node_proto::user_spec_ok(user) {
+        return Ok(());
+    }
+    Err(err(
+        ErrorKind::InvalidSpec,
+        "the user must be name, uid, name:group or uid:gid",
+    ))
+}
+
+/// An import's image id, source and user, and that the node has no image with the id yet.
 fn check_import(st: &State, imp: &ImportImage) -> Result<(), ErrorDetail> {
     if imp.image_id.is_empty() {
         return Err(err(ErrorKind::InvalidSpec, "the image id is missing"));
     }
+    check_user(&imp.user)?;
     let reference = match &imp.source {
         Some(towa_node_proto::v1::import_image::Source::Oci(oci)) => &oci.reference,
         None => return Err(err(ErrorKind::InvalidSpec, "the source is missing")),
@@ -311,7 +338,7 @@ fn check_import(st: &State, imp: &ImportImage) -> Result<(), ErrorDetail> {
     Ok(())
 }
 
-/// A commit's ids, a new image id, and a machine stopped at the generation committed.
+/// A commit's ids and user, a new image id, and a machine stopped at the generation committed.
 fn check_commit(st: &State, c: &CommitImage) -> Result<(), ErrorDetail> {
     if c.image_id.is_empty() || c.machine_id.is_empty() {
         return Err(err(
@@ -319,6 +346,7 @@ fn check_commit(st: &State, c: &CommitImage) -> Result<(), ErrorDetail> {
             "the image id and the machine id are needed",
         ));
     }
+    check_user(&c.user)?;
     if st.store.image(&c.image_id).map_err(internal)?.is_some()
         || st.importing.contains(&c.image_id)
     {

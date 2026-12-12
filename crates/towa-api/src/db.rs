@@ -397,6 +397,11 @@ CREATE TABLE source_clients (
 );
 INSERT INTO counters (id, n) VALUES ('source_clients', 0);
 "#,
+    // The default user an import or a commit named for its image, in place of the config's or
+    // the parent's (sent to the node as ImportImage.user, CommitImage.user). None: not named.
+    r#"
+ALTER TABLE images ADD COLUMN user_override TEXT;
+"#,
 ];
 
 pub fn now_ms() -> i64 {

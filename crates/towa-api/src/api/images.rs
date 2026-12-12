@@ -47,7 +47,10 @@ pub(crate) fn image_json(r: &sqlx::any::AnyRow) -> Value {
         "state": r.get::<String, _>("state"),
         "digest": r.get::<String, _>("digest"),
         "size_bytes": r.get::<i64, _>("size_bytes"),
+        // The default user of exec: the one the import or the commit named (user_override),
+        // else the image config's or the parent's. Empty: root.
         "user": r.get::<String, _>("user_name"),
+        "user_override": r.get::<Option<String>, _>("user_override"),
         "error": r.get::<Option<String>, _>("error").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
         "node": r.get::<String, _>("node"),
         "created_ms": r.get::<i64, _>("created_ms"),
@@ -107,6 +110,40 @@ pub fn registry_of(reference: &str) -> Option<String> {
     })
 }
 
+/// The `user` of an import or a commit: the image's default user in place of the config's or
+/// the parent's, checked as the node checks it. None when not given.
+pub(crate) fn user_field(body: &Value) -> ApiResult<Option<String>> {
+    let Some(u) = opt_field(body, "user")? else {
+        return Ok(None);
+    };
+    if !towa_node_proto::user_spec_ok(u) {
+        return Err(ApiError::invalid(
+            "user",
+            format!(
+                "name, uid, name:group or uid:gid, of letters, digits, _, . and -, not starting with -, at most {} characters",
+                towa_node_proto::USER_SPEC_MAX
+            ),
+        ));
+    }
+    Ok(Some(u.to_owned()))
+}
+
+/// Refuses a user for an image on a node that would ignore it (its images would run as the
+/// config's or the parent's user instead).
+pub(crate) fn user_supported(hello: &Value, user: Option<&str>) -> ApiResult<()> {
+    let has = hello["capabilities"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|c| c == capability::IMAGE_USER));
+    if user.is_none() || has {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        Kind::Unsupported,
+        "the node cannot give an image a user: import or commit without one, or upgrade towa-node",
+    )
+    .with("field", "user"))
+}
+
 /// The node new things go to. Stage 1c has one node; placement is stage 4.
 pub(crate) async fn pick_node(tx: &mut Tx<'_>) -> ApiResult<(String, Value)> {
     let r = sqlx::query(
@@ -164,6 +201,7 @@ async fn import(
     if let Some(n) = &name {
         check_name("name", n)?;
     }
+    let user = user_field(&body)?;
     let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
@@ -183,12 +221,14 @@ async fn import(
             return Err(ApiError::denied(format!("images may not come from {host}: the registry is not allowed"))
                 .with("registry", host));
         }
-        let (node, _) = pick_node(tx).await?;
+        let (node, hello) = pick_node(tx).await?;
+        user_supported(&hello, user.as_deref())?;
         let id = new_id("img");
-        let op = new_operation(tx, &project, OperationKind::ImportImage, &id, &json!({"reference": reference})).await?;
+        let op = new_operation(tx, &project, OperationKind::ImportImage, &id, &json!({"reference": reference, "user": user})).await?;
         let r = sqlx::query(
             "INSERT INTO images (id, project, name, reference, node, state, digest, size_bytes, user_name, error, \
-             import_op, delete_op, created_ms) VALUES ($1, $2, $3, $4, $5, $8, '', 0, '', NULL, $6, NULL, $7)",
+             import_op, delete_op, created_ms, user_override) \
+             VALUES ($1, $2, $3, $4, $5, $8, '', 0, $9, NULL, $6, NULL, $7, $10)",
         )
         .bind(&id)
         .bind(&project)
@@ -198,6 +238,8 @@ async fn import(
         .bind(&op)
         .bind(now_ms())
         .bind(ImageState::Importing.as_str())
+        .bind(user.clone().unwrap_or_default())
+        .bind(user.as_deref())
         .execute(&mut **tx)
         .await;
         if let Err(e) = r {

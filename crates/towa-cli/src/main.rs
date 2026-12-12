@@ -226,9 +226,10 @@ fn image(c: &Client, cmd: ImageCmd) -> Value {
             project,
             reference,
             name,
+            user,
         } => c.post(
             &format!("/v1/projects/{project}/images"),
-            json!({"reference": reference, "name": name}),
+            json!({"reference": reference, "name": name, "user": user}),
         ),
         ImageCmd::List { project } => c.get(&format!("/v1/projects/{project}/images")),
         ImageCmd::Show { id } => c.get(&format!("/v1/images/{id}")),
@@ -311,9 +312,14 @@ fn machine(c: &Client, cmd: MachineCmd) -> Value {
             &format!("/v1/machines/{id}"),
             json!({"desired_state": spelled(Desired::Suspended)}),
         ),
-        MachineCmd::Commit { id, name, tag } => c.post(
+        MachineCmd::Commit {
+            id,
+            name,
+            tag,
+            user,
+        } => c.post(
             &format!("/v1/machines/{id}/commit"),
-            json!({"name": name, "tag": tag}),
+            json!({"name": name, "tag": tag, "user": user}),
         ),
         MachineCmd::SetSuspend {
             id,

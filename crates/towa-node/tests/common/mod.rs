@@ -273,6 +273,11 @@ pub fn spec(id: &str, generation: u64, desired: DesiredState) -> MachineSpec {
 }
 
 pub fn import_op(image_id: &str, reference: &str) -> OperationSpec {
+    import_op_as(image_id, reference, "")
+}
+
+/// An import naming `user` as the image's default user (none when empty).
+pub fn import_op_as(image_id: &str, reference: &str, user: &str) -> OperationSpec {
     OperationSpec {
         kind: Some(operation_spec::Kind::ImportImage(ImportImage {
             image_id: image_id.into(),
@@ -280,6 +285,7 @@ pub fn import_op(image_id: &str, reference: &str) -> OperationSpec {
                 reference: reference.into(),
                 platform: String::new(),
             })),
+            user: user.into(),
         })),
     }
 }

@@ -150,7 +150,7 @@ Principal とトークンの作成は、冪等キーの対象にしない。
 
 ### commit とタグ（段階 1g）
 
-- `POST /v1/machines/{id}/commit`（`{"name"?, "tag"?}`）は、stopped のマシン（望む状態が `stopped` で、ノードがその世代で stopped と報告している）のディスクから Image を作る。ほかは `409`。トークンには `images:write` と、マシンの中身を読むことになるので `machines:exec` の両方が要る。
+- `POST /v1/machines/{id}/commit`（`{"name"?, "tag"?, "user"?}`。`user` は「Image の既定のユーザー」の節）は、stopped のマシン（望む状態が `stopped` で、ノードがその世代で stopped と報告している）のディスクから Image を作る。ほかは `409`。トークンには `images:write` と、マシンの中身を読むことになるので `machines:exec` の両方が要る。
 - commit が終わるまで（Image が `ready` か `failed` になるまで）、そのマシンの望む状態と `restore_policy` は変えられない（`409`）。commit を受けた UPDATE が `machines.committing` を数え、望む状態を変える UPDATE が同じ行の `committing = 0` を条件にするので、PostgreSQL の READ COMMITTED でもどちらかが先に決まる。ノードの側でも、commit の操作が終わるまで、そのマシンを起動も削除もしない。
 - Image は、親の Image（`parent`）、元のマシン（`source_machine`）、作った Principal（`created_by`）、ゲストがブロックを書いたか（`guest_written`）を持つ。`guest_written` の Image は、capability `disk.guest_blocks` を申告しない runtime class の Template とマシンには使えない（`400`、`UNSUPPORTED`。[ADR 4](../adr/0004-images.md)）。
 - タグは Project の中の名前で、`PUT /v1/projects/{p}/image-tags/{tag}`（`{"image"}`、`ready` の Image だけ）で付け替え、`DELETE` で外す。commit の `tag` は、Image が `ready` になったときに付け替える。
@@ -269,6 +269,18 @@ Image の削除と、その Image を使う Template や Machine の作成は、
 参照の registry は、towa-node が取りに行くときと同じパーサー（`towa_node_proto::reference`）で読む。別々に読むと、二つの読み方のずれを使って許可リストを抜けられる。
 registry に書けるのはホストとポートだけで、`user@host` のような形は断る（URL にしたとき、`@` の前は利用者情報になり、別のホストに行くため）。
 許可は、その registry を信頼するという意味である。registry はリダイレクトで別のホストから中身を返せ、認証の realm も registry が指定する。towa-node はそれに従う。
+
+### Image の既定のユーザー
+
+Image の `user` は、そのマシンの exec とファイルの書き込みが、ユーザーを指定しないときに使うユーザーである（空なら root）。
+取り込み（`POST /v1/projects/{p}/images`）と commit は、省ける `user` を受け取り、イメージの設定の `User`（commit では元の Image の `user`）の代わりにする。
+
+- **書き方**：名前、`uid`、`名前:group`、`uid:gid` のどれかで、英数字と `_`、`.`、`-` だけ（`-` で始めない）、65 文字まで。ほかは `400`（`INVALID_SPEC`）。`root` や `0` を指定すれば、イメージの設定が root でないユーザーを指していても root にできる。
+- **名前は確かめない**：名前がイメージの `/etc/passwd` にあるかは、exec のときにゲストが確かめる。ないと、ユーザーを指定しない exec がすべて `SPAWN_FAILED` になる。
+- **作るときだけ**：あとから変える API はない。同じ中身を取り込み直してもノードはブロックを分け合う（[ADR 4](../adr/0004-images.md) の 2026-12-12 の改訂の記録）ので、別のユーザーの Image は安く作れる。
+- **記録**：Image の `user_override` に、取り込みや commit が指定した値を残す（指定しなければ `null`）。`user` は、指定した値か、イメージの設定の `User` か、元の Image の `user` である。commit で指定しなければ、`user_override` は `null` のまま、`user` は元の Image のものを引き継ぐ。
+- **古いノード**：capability `image.user` を申告しないノードは、この欄を知らずに無視する。towa-api は、そのノードに置く取り込みと commit で `user` を指定されると `409`（`UNSUPPORTED`）で断る。黙って別のユーザー（多くは root）で動かさないためである。
+- **権限の境界ではない**：既定を変えるだけで、exec を呼べる者はどのユーザーでも指定できる（root を含む）。
 
 ## 制御ループ
 

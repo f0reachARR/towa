@@ -167,6 +167,7 @@ towa machine rm $m
 
 gVisor のマシンは、Template の `--class gvisor` で作ります。
 止まっているマシンのディスクは、`towa machine commit` で Image にできます。
+exec とファイルの書き込みの既定のユーザーは、イメージの設定の `User`（なければ root）です。取り込みや commit の `--user ubuntu` のように指定すると、その Image ではそのユーザーになります。
 同じイメージを別の Project で（同じ Project でも）取り込み直すと、ノードはダウンロードせず、ディスクのブロックを分け合います。参照は取り込みのたびにレジストリで解決するので、タグの付け替えは反映されます。
 起きたことは、`towa events`（`--follow` で流し続ける）で読めます。
 どのコマンドも、`--help` で使い方が出ます。

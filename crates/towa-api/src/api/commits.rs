@@ -66,8 +66,9 @@ pub(crate) fn check_guest_written(
     Ok(())
 }
 
-/// `POST /v1/machines/{id}/commit`: `{"name"?, "tag"?}`. The machine must be stopped, declared
-/// and observed; it then neither starts nor goes until the image is ready or failed.
+/// `POST /v1/machines/{id}/commit`: `{"name"?, "tag"?, "user"?}`. The machine must be stopped,
+/// declared and observed; it then neither starts nor goes until the image is ready or failed.
+/// `user` is the image's default user, in place of the parent's.
 async fn commit(
     State(s): State<AppState>,
     caller: Caller,
@@ -89,6 +90,7 @@ async fn commit(
     if let Some(t) = &tag {
         check_name("tag", t)?;
     }
+    let user = super::images::user_field(&body)?;
     let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
@@ -97,6 +99,7 @@ async fn commit(
     let result: ApiResult<Reply> = async move {
         hold_machine(tx, &id).await?;
         let m = source(tx, &id).await?;
+        super::images::user_supported(&m.hello, user.as_deref())?;
         let image = new_id("img");
         let tag_was = tag_now(tx, &project, tag.as_deref()).await?;
         let op = new_operation(
@@ -104,13 +107,14 @@ async fn commit(
             &project,
             OperationKind::CommitImage,
             &image,
-            &json!({"machine": id, "generation": m.generation, "tag": tag, "tag_was": tag_was}),
+            &json!({"machine": id, "generation": m.generation, "tag": tag, "tag_was": tag_was, "user": user}),
         )
         .await?;
         let r = sqlx::query(
             "INSERT INTO images (id, project, name, reference, node, state, digest, size_bytes, user_name, error, \
-             import_op, delete_op, created_ms, parent, source_machine, source_generation, created_by, guest_written) \
-             VALUES ($1, $2, $3, $4, $5, $6, '', 0, $7, NULL, $8, NULL, $9, $10, $11, $12, $13, $14)",
+             import_op, delete_op, created_ms, parent, source_machine, source_generation, created_by, guest_written, \
+             user_override) \
+             VALUES ($1, $2, $3, $4, $5, $6, '', 0, $7, NULL, $8, NULL, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(&image)
         .bind(&project)
@@ -118,7 +122,7 @@ async fn commit(
         .bind(commit_reference(&id))
         .bind(&m.node)
         .bind(ImageState::Importing.as_str())
-        .bind(&m.user_name)
+        .bind(user.as_ref().unwrap_or(&m.user_name))
         .bind(&op)
         .bind(now_ms())
         .bind(&m.parent)
@@ -126,6 +130,7 @@ async fn commit(
         .bind(m.generation)
         .bind(&caller.authority)
         .bind(m.guest_written as i64)
+        .bind(user.as_deref())
         .execute(&mut **tx)
         .await;
         if let Err(e) = r {
@@ -195,6 +200,8 @@ struct Source {
     node: String,
     user_name: String,
     guest_written: bool,
+    /// The node's Hello.
+    hello: Value,
 }
 
 /// The held machine's image and node, which must commit images.
@@ -232,6 +239,7 @@ async fn source(tx: &mut Tx<'_>, id: &str) -> ApiResult<Source> {
         node,
         user_name: m.get("user_name"),
         guest_written,
+        hello,
     })
 }
 

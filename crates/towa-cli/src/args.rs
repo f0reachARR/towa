@@ -213,6 +213,10 @@ pub enum ImageCmd {
         reference: String,
         #[arg(long)]
         name: Option<String>,
+        /// The default user of exec and file writes in its machines (name, uid, name:group or
+        /// uid:gid), in place of the image config's User.
+        #[arg(long)]
+        user: Option<String>,
     },
     List {
         project: String,
@@ -370,6 +374,10 @@ pub enum MachineCmd {
         /// Points this tag at the image once it is ready.
         #[arg(long)]
         tag: Option<String>,
+        /// The image's default user (name, uid, name:group or uid:gid), in place of the
+        /// machine's image's.
+        #[arg(long)]
+        user: Option<String>,
     },
     /// Changes the restore policy or the idle suspend.
     SetSuspend {

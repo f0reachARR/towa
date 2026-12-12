@@ -188,6 +188,9 @@ pub struct Commit {
     pub name: Option<String>,
     /// A tag of the project to point at the new image once it is ready.
     pub tag: Option<String>,
+    /// The new image's default user for exec and file writes (name, uid, name:group or
+    /// uid:gid), in place of the machine's image's.
+    pub user: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -487,6 +490,9 @@ impl Towa {
         }
         if let Some(t) = p.tag {
             body["tag"] = json!(t);
+        }
+        if let Some(u) = p.user {
+            body["user"] = json!(u);
         }
         let path = format!("/v1/machines/{}/commit", take!(seg(&p.machine)));
         reply(

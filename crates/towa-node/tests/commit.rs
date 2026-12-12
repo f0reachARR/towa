@@ -8,11 +8,17 @@ use towa_node_proto::condition;
 use towa_node_proto::v1::CommitImage;
 
 fn commit_op(image_id: &str, machine_id: &str, generation: u64) -> OperationSpec {
+    commit_op_as(image_id, machine_id, generation, "")
+}
+
+/// A commit naming `user` as the new image's default user (none when empty).
+fn commit_op_as(image_id: &str, machine_id: &str, generation: u64, user: &str) -> OperationSpec {
     OperationSpec {
         kind: Some(operation_spec::Kind::CommitImage(CommitImage {
             image_id: image_id.into(),
             machine_id: machine_id.into(),
             generation,
+            user: user.into(),
         })),
     }
 }
@@ -244,5 +250,71 @@ impl Driver {
             assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+    }
+}
+
+/// The user an image's import or commit names is its default user; one not named is the
+/// config's (the fake's: none) or the parent's. Kept across a restart.
+#[tokio::test]
+async fn an_image_takes_the_user_its_import_or_commit_names() {
+    let mut h = Harness::new().await;
+    let reference = "docker.io/library/ubuntu:24.04";
+    let ready = |s: &NodeState, id: &str| {
+        s.images
+            .iter()
+            .find(|i| i.id == id && i.state() == ImageState::Ready)
+            .map(|i| i.user.clone())
+    };
+    for bad in ["a b", "a:b:c", "-a", ":"] {
+        let e = h
+            .start_op(&format!("bad-{bad}"), import_op_as("bad", reference, bad))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidSpec, "{bad:?}");
+    }
+    h.start_op("i-a", import_op_as("a", reference, "ubuntu"))
+        .await
+        .unwrap();
+    // The same content without one: the override was the first image's alone.
+    h.start_op("i-b", import_op("b", reference)).await.unwrap();
+    let s = h
+        .wait_for("both imports", |s| {
+            ready(s, "a").is_some() && ready(s, "b").is_some()
+        })
+        .await;
+    assert_eq!(ready(&s, "a").unwrap(), "ubuntu");
+    assert_eq!(ready(&s, "b").unwrap(), "");
+
+    let mut m = spec("m1", 1, DesiredState::Running);
+    m.image_id = "a".into();
+    h.put(m).await.unwrap();
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    let mut m = spec("m1", 2, DesiredState::Stopped);
+    m.image_id = "a".into();
+    h.put(m).await.unwrap();
+    h.wait_machine("m1", "stopped", |m| reconciled(m, 2, Phase::Stopped))
+        .await;
+    let e = h
+        .start_op("c-bad", commit_op_as("bad", "m1", 2, "a b"))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidSpec);
+    h.start_op("c-1", commit_op("c1", "m1", 2)).await.unwrap();
+    h.wait_for("the first commit", |s| ready(s, "c1").is_some())
+        .await;
+    h.start_op("c-2", commit_op_as("c2", "m1", 2, "0:0"))
+        .await
+        .unwrap();
+    let s = h
+        .wait_for("the second commit", |s| ready(s, "c2").is_some())
+        .await;
+    assert_eq!(ready(&s, "c1").unwrap(), "ubuntu", "the parent's");
+    assert_eq!(ready(&s, "c2").unwrap(), "0:0", "the one named");
+
+    h.restart().await;
+    let s = h.state().await;
+    for (id, user) in [("a", "ubuntu"), ("b", ""), ("c1", "ubuntu"), ("c2", "0:0")] {
+        assert_eq!(ready(&s, id).as_deref(), Some(user), "{id}");
     }
 }
