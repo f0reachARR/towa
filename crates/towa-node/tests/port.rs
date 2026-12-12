@@ -8,7 +8,34 @@ mod common;
 use common::exec::*;
 use common::port::{self as cases, connect, connect_with};
 use common::*;
+use tokio::io::AsyncReadExt;
 use towa_node_proto::data_token::Op;
+use towa_node_proto::v1::{PortRequest, port_request};
+
+/// Reads `sock` until it ends: whether it ended with a reset (true) or an EOF (false).
+async fn ends_with_reset(mut sock: tokio::net::TcpStream) -> bool {
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), sock.read(&mut buf))
+            .await
+            .expect("the connection ends")
+        {
+            Ok(0) => return false,
+            Ok(_) => {}
+            Err(e) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}");
+                return true;
+            }
+        }
+    }
+}
+
+/// A listener on the machine's loopback (the host's, for the fake) and its port.
+async fn listener() -> (tokio::net::TcpListener, u32) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port().into();
+    (l, port)
+}
 
 async fn running_machine(h: &mut Harness, id: &str) {
     h.import("img").await;
@@ -176,4 +203,86 @@ async fn stopping_the_machine_ends_its_port_connections() {
     h.put(spec("m", 2, DesiredState::Stopped)).await.unwrap();
     let e = c.next().await.err().unwrap();
     assert_eq!(e.kind(), ErrorKind::GuestUnreachable, "{e:?}");
+}
+
+/// Only close_write reaches the server in the machine as an EOF; a client that leaves without
+/// it, and a machine that stops, reach it as a reset, so a cut upload is not taken for a whole
+/// one.
+#[tokio::test]
+async fn an_abnormal_end_reaches_the_machine_as_a_reset() {
+    let mut h = Harness::new().await;
+    running_machine(&mut h, "m").await;
+    let (l, port) = listener().await;
+    // A clean end, for comparison: an EOF.
+    let mut c = connect(&mut h.data, "m", port).await.unwrap();
+    let (sock, _) = l.accept().await.unwrap();
+    c.send(b"whole").await;
+    c.close_write().await;
+    assert!(
+        !ends_with_reset(sock).await,
+        "close_write reached the server as a reset"
+    );
+    // The client leaves without close_write.
+    let mut c = connect(&mut h.data, "m", port).await.unwrap();
+    let (sock, _) = l.accept().await.unwrap();
+    c.send(b"cut sho").await;
+    drop(c);
+    assert!(ends_with_reset(sock).await);
+    // The machine stops.
+    let _c = connect(&mut h.data, "m", port).await.unwrap();
+    let (sock, _) = l.accept().await.unwrap();
+    h.put(spec("m", 2, DesiredState::Stopped)).await.unwrap();
+    assert!(ends_with_reset(sock).await);
+}
+
+/// Data over 64 KiB in one message is refused as the proto says, by the node and by the guest
+/// agent (asked directly), and the connection in the machine is reset.
+#[tokio::test]
+async fn data_over_64_kib_in_one_message_is_refused() {
+    use towa_node::runtime::Runtime;
+    let mut h = Harness::new().await;
+    running_machine(&mut h, "m").await;
+    let (l, port) = listener().await;
+    let mut c = connect(&mut h.data, "m", port).await.unwrap();
+    let (sock, _) = l.accept().await.unwrap();
+    let big = port_request::Msg::Data(vec![1; towa_node_proto::PORT_DATA_MAX + 1]);
+    let tx = c.tx.as_ref().unwrap();
+    tx.send(PortRequest { msg: Some(big) }).await.unwrap();
+    let e = c.next().await.err().unwrap();
+    assert_eq!(e.kind(), ErrorKind::InvalidArgument, "{e:?}");
+    assert!(ends_with_reset(sock).await);
+    // Exactly 64 KiB goes.
+    let mut c = connect(&mut h.data, "m", port).await.unwrap();
+    let (sock, _) = l.accept().await.unwrap();
+    c.send(&vec![2; towa_node_proto::PORT_DATA_MAX]).await;
+    c.close_write().await;
+    assert!(!ends_with_reset(sock).await);
+
+    // The guest agent, past the node.
+    use towa_guest_proto::v1 as guest;
+    let channel = h.runtime.guest("m").await.unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    for m in [
+        guest::port_request::Msg::Open(guest::PortOpen { port }),
+        guest::port_request::Msg::Data(vec![3; towa_guest_proto::PORT_DATA_MAX + 1]),
+    ] {
+        tx.send(guest::PortRequest { msg: Some(m) }).await.unwrap();
+    }
+    let mut out = guest::guest_client::GuestClient::new(channel)
+        .connect_port(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let (sock, _) = l.accept().await.unwrap();
+    let s = loop {
+        match out.message().await {
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("the guest took data over 64 KiB"),
+            Err(s) => break s,
+        }
+    };
+    let d = guest::ErrorDetail::from_status(&s).unwrap();
+    assert_eq!(d.kind(), guest::ErrorKind::InvalidArgument, "{s:?}");
+    assert!(ends_with_reset(sock).await);
+    drop(tx);
 }

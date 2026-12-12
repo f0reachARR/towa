@@ -37,6 +37,13 @@ pub const MAX_STREAMS: usize = 64;
 /// streams, so that connections a browser holds open do not keep execs out (nor the other way).
 pub const MAX_PORT_STREAMS: usize = 64;
 
+/// The HTTP/2 window of each data plane stream (what a client may send on one stream before
+/// the node reads it).
+pub const STREAM_WINDOW: u32 = 256 * 1024;
+/// The HTTP/2 window of each data plane connection: room for 64 stalled streams' windows, so
+/// that a client's stalled streams (up to a machine's bound) do not stop its others.
+pub const CONNECTION_WINDOW: u32 = 64 * STREAM_WINDOW;
+
 /// Open streams per machine.
 type Counts = Arc<Mutex<HashMap<String, usize>>>;
 
@@ -324,6 +331,13 @@ async fn port_up(
             Ok(None) | Err(_) => return Err(None),
         };
         let (m, last) = match m {
+            port_request::Msg::Data(d) if d.len() > towa_node_proto::PORT_DATA_MAX => {
+                return Err(Some(invalid(&format!(
+                    "data of {} bytes: at most {} in one message",
+                    d.len(),
+                    towa_node_proto::PORT_DATA_MAX
+                ))));
+            }
             port_request::Msg::Data(d) => (G::Data(d), false),
             port_request::Msg::CloseWrite(_) => (G::CloseWrite(guest::PortCloseWrite {}), true),
             port_request::Msg::Open(_) => {

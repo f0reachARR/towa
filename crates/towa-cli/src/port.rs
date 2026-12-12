@@ -1,6 +1,12 @@
 //! `towa port-forward`: local TCP listeners, each connection relayed to a port on the machine's
 //! loopback through the node's data plane (ConnectPort), one stream per connection.
 //!
+//! Each connection has an HTTP/2 connection of its own to the node: on a shared one, a forward
+//! whose reader stalls would take the connection's flow-control window from the others.
+//!
+//! Only an EOF is passed on as a half-close (a FIN); a connection that breaks or is refused is
+//! reset, so that its peer does not take a cut transfer for a whole one.
+//!
 //! Data plane tokens live 60 s and are checked only when a stream opens: one is kept for
 //! `TOKEN_REUSE` and fetched again after it, or when the node refuses it.
 
@@ -9,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -25,7 +31,7 @@ use crate::client::Client;
 use crate::data::Access;
 
 /// The most read from a local connection into one message.
-const CHUNK: usize = 64 * 1024;
+const CHUNK: usize = towa_node_proto::PORT_DATA_MAX;
 /// How long a token is used before a new one is fetched (they live 60 s).
 const TOKEN_REUSE: Duration = Duration::from_secs(40);
 
@@ -62,11 +68,11 @@ pub fn parse_mapping(s: &str) -> Result<Mapping, String> {
     })
 }
 
-/// What the connections share: the channel to the node, and the token.
+/// What the connections share: where the node is, and the token.
 struct Forward {
     api: Client,
     machine: String,
-    channel: Channel,
+    endpoint: Endpoint,
     token: Mutex<(String, Instant)>,
 }
 
@@ -110,6 +116,7 @@ impl Forward {
 
     async fn open_with(
         &self,
+        channel: &Channel,
         token: &str,
         port: u16,
     ) -> Result<(mpsc::Sender<PortRequest>, tonic::Streaming<PortResponse>), tonic::Status> {
@@ -126,23 +133,28 @@ impl Forward {
                 .parse()
                 .map_err(|_| tonic::Status::internal("a token that is not ASCII"))?,
         );
-        let rx = DataClient::new(self.channel.clone())
+        let rx = DataClient::new(channel.clone())
             .connect_port(req)
             .await?
             .into_inner();
         Ok((tx, rx))
     }
 
-    /// A stream to `port`, answered `opened`; once more with a new token if the node refuses
-    /// the kept one.
+    /// A stream to `port` on a connection of its own, answered `opened`; once more with a new
+    /// token if the node refuses the kept one.
     async fn open(
         &self,
         port: u16,
     ) -> Result<(mpsc::Sender<PortRequest>, tonic::Streaming<PortResponse>), String> {
+        let channel = self
+            .endpoint
+            .connect()
+            .await
+            .map_err(|e| format!("port {port}: the node's data plane: {e}"))?;
         let mut stale = false;
         loop {
             let token = self.token(stale).await?;
-            let s = match self.open_with(&token, port).await {
+            let s = match self.open_with(&channel, &token, port).await {
                 Ok((tx, mut rx)) => match rx.message().await {
                     Ok(Some(PortResponse {
                         msg: Some(port_response::Msg::Opened(_)),
@@ -171,7 +183,7 @@ impl Forward {
 
 /// The local side to the machine's, until its EOF (then `close_write`). A read error leaves
 /// without it: the node drops the machine's connection.
-async fn up(mut rd: OwnedReadHalf, tx: mpsc::Sender<PortRequest>) -> Result<(), String> {
+async fn up(mut rd: ReadHalf<'_>, tx: mpsc::Sender<PortRequest>) -> Result<(), String> {
     let mut buf = vec![0; CHUNK];
     loop {
         let n = rd.read(&mut buf).await.map_err(|e| e.to_string())?;
@@ -194,7 +206,7 @@ async fn up(mut rd: OwnedReadHalf, tx: mpsc::Sender<PortRequest>) -> Result<(), 
 /// and the stream's end is the relay's.
 async fn down(
     mut rx: tonic::Streaming<PortResponse>,
-    mut wr: OwnedWriteHalf,
+    mut wr: WriteHalf<'_>,
     port: u16,
 ) -> Result<(), String> {
     loop {
@@ -210,12 +222,21 @@ async fn down(
     }
 }
 
-/// One local connection, relayed until both sides are done or one breaks.
-async fn relay(f: Arc<Forward>, conn: TcpStream, port: u16) -> Result<(), String> {
+/// One local connection, relayed until both sides are done or one breaks (then, or if the
+/// stream does not open, it is reset).
+async fn relay(f: Arc<Forward>, mut conn: TcpStream, port: u16) -> Result<(), String> {
     let _ = conn.set_nodelay(true);
-    let (tx, rx) = f.open(port).await?;
-    let (rd, wr) = conn.into_split();
-    tokio::try_join!(up(rd, tx), down(rx, wr, port)).map(|_| ())
+    let r = match f.open(port).await {
+        Ok((tx, rx)) => {
+            let (rd, wr) = conn.split();
+            tokio::try_join!(up(rd, tx), down(rx, wr, port)).map(|_| ())
+        }
+        Err(e) => Err(e),
+    };
+    if r.is_err() {
+        let _ = conn.set_zero_linger();
+    }
+    r
 }
 
 async fn accept(f: Arc<Forward>, listener: TcpListener, port: u16) {
@@ -241,13 +262,12 @@ async fn accept(f: Arc<Forward>, listener: TcpListener, port: u16) {
 /// Listens on every mapping, prints each (a JSON line on stdout, a sentence on stderr), and
 /// forwards until Ctrl-C.
 pub async fn forward(api: Client, first: Access, maps: Vec<Mapping>) -> ! {
-    let channel = Endpoint::from_shared(first.endpoint.clone())
-        .unwrap_or_else(|e| crate::fail(format!("{}: {e}", first.endpoint)))
-        .connect_lazy();
+    let endpoint = Endpoint::from_shared(first.endpoint.clone())
+        .unwrap_or_else(|e| crate::fail(format!("{}: {e}", first.endpoint)));
     let f = Arc::new(Forward {
         api,
         machine: first.machine.clone(),
-        channel,
+        endpoint,
         token: Mutex::new((first.token, Instant::now())),
     });
     for m in maps {

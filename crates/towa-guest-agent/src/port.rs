@@ -3,13 +3,17 @@
 //!
 //! Only the loopback: the protocol carries a port and no address, so the agent cannot be made
 //! to reach anything the machine's own network reaches.
+//!
+//! Only `close_write` shuts the connection's writing side (a FIN). Any other end (the client
+//! gone, an error, the agent letting go of its connections) resets the connection, so that a
+//! server reading to its EOF does not take a cut upload for a whole one.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, watch};
 use tonic::{Status, Streaming};
 use towa_guest_proto::v1::{
@@ -17,8 +21,8 @@ use towa_guest_proto::v1::{
     port_response,
 };
 
-/// The most read from the connection into one message.
-pub const CHUNK: usize = 64 * 1024;
+/// The most read from the connection into one message, and the most taken in one.
+pub const CHUNK: usize = towa_guest_proto::PORT_DATA_MAX;
 /// How long a connect may take (on the loopback it is answered at once unless the listener's
 /// backlog is full).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -88,10 +92,16 @@ type Stop = Option<Status>;
 /// The client's side to the connection, until `close_write`, which shuts the connection's
 /// writing side (the reading side goes on). The input ending without it means the client went
 /// away.
-async fn up(mut input: Streaming<PortRequest>, mut wr: OwnedWriteHalf) -> Result<(), Stop> {
+async fn up(mut input: Streaming<PortRequest>, mut wr: WriteHalf<'_>) -> Result<(), Stop> {
     loop {
         match input.message().await {
             Ok(Some(PortRequest { msg: Some(m) })) => match m {
+                port_request::Msg::Data(d) if d.len() > CHUNK => {
+                    return Err(Some(invalid(format!(
+                        "data of {} bytes: at most {CHUNK} in one message",
+                        d.len()
+                    ))));
+                }
                 port_request::Msg::Data(d) => wr.write_all(&d).await.map_err(|e| Some(reset(e)))?,
                 port_request::Msg::CloseWrite(_) => {
                     return wr.shutdown().await.map_err(|e| Some(reset(e)));
@@ -108,7 +118,7 @@ async fn up(mut input: Streaming<PortRequest>, mut wr: OwnedWriteHalf) -> Result
 
 /// The connection to the client, until the connection's EOF, passed on as `eof`.
 async fn down(
-    mut rd: OwnedReadHalf,
+    mut rd: ReadHalf<'_>,
     tx: mpsc::Sender<Result<PortResponse, Status>>,
 ) -> Result<(), Stop> {
     let mut buf = vec![0; CHUNK];
@@ -127,10 +137,10 @@ async fn down(
 }
 
 /// Relays `stream` and the client's stream until both directions ended (then the response ends
-/// cleanly), one broke (the response ends with its error, and the connection is dropped), the
+/// cleanly), one broke (the response ends with its error, and the connection is reset), the
 /// client went away, or the agent lets go of its connections (`cut`: shutdown or checkpoint).
 pub async fn relay(
-    stream: TcpStream,
+    mut stream: TcpStream,
     input: Streaming<PortRequest>,
     tx: mpsc::Sender<Result<PortResponse, Status>>,
     mut cut: watch::Receiver<u64>,
@@ -141,19 +151,31 @@ pub async fn relay(
         .await
         .is_err()
     {
+        reset_connection(stream);
         return;
     }
-    let (rd, wr) = stream.into_split();
-    let both = async { tokio::try_join!(up(input, wr), down(rd, tx.clone())) };
-    let stop = tokio::select! {
-        r = both => r.err().flatten(),
-        // Not a guest error: towa-node reports it as the guest going away, as for exec.
-        _ = cut.changed() => Some(Status::unavailable("the machine is shutting down or being suspended")),
-        _ = tx.closed() => None,
+    // None: both directions ended; Some: the relay stopped short (with an error to tell, or not).
+    let stop: Option<Stop> = {
+        let (rd, wr) = stream.split();
+        let both = async { tokio::try_join!(up(input, wr), down(rd, tx.clone())) };
+        tokio::select! {
+            r = both => r.err(),
+            // Not a guest error: towa-node reports it as the guest going away, as for exec.
+            _ = cut.changed() => Some(Some(Status::unavailable("the machine is shutting down or being suspended"))),
+            _ = tx.closed() => Some(None),
+        }
     };
+    let Some(stop) = stop else { return };
+    reset_connection(stream);
     if let Some(s) = stop {
         tx.send(Err(s)).await.ok();
     }
+}
+
+/// Closes `stream` with a reset (RST), not a FIN.
+fn reset_connection(stream: TcpStream) {
+    let _ = stream.set_zero_linger();
+    drop(stream);
 }
 
 #[cfg(test)]
