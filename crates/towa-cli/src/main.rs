@@ -2,12 +2,13 @@
 //! JSON.
 //!
 //! TOWA_URL and TOWA_TOKEN (or --url and --token) say where and as whom.
-//! exec, shell, attach and file get a token from towa-api, then talk to the
+//! exec, shell, attach, execs, file and port-forward get a token from towa-api, then talk to the
 //! machine's node directly.
 
 mod args;
 mod client;
 mod data;
+mod port;
 
 use clap::Parser;
 use serde_json::{Value, json};
@@ -132,6 +133,10 @@ fn run(c: &Client, cmd: Cmd) -> Value {
         Cmd::Execs { machine, running } => {
             let a = c.access(&machine, &[Op::Exec]);
             runtime().block_on(data::list(a, running))
+        }
+        Cmd::PortForward { machine, mappings } => {
+            let a = c.access(&machine, &[Op::Port]);
+            runtime().block_on(port::forward(c.clone(), a, mappings))
         }
         Cmd::File(cmd) => file(c, cmd),
         Cmd::Lease(cmd) => lease(c, cmd),

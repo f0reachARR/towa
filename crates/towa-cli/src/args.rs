@@ -93,6 +93,14 @@ pub enum Cmd {
         #[arg(long, short)]
         tty: bool,
     },
+    /// Forwards local TCP ports to ports on the machine's loopback: [ADDR:]LOCAL:REMOTE, ADDR
+    /// 127.0.0.1 unless given, LOCAL 0 for a free port (printed). Until Ctrl-C.
+    #[command(name = "port-forward")]
+    PortForward {
+        machine: String,
+        #[arg(required = true, value_name = "[ADDR:]LOCAL:REMOTE", value_parser = crate::port::parse_mapping)]
+        mappings: Vec<crate::port::Mapping>,
+    },
     #[command(subcommand)]
     File(FileCmd),
     #[command(subcommand)]

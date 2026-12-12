@@ -7,6 +7,7 @@ use towa_node_proto::data_token::Op;
 
 use crate::{data, fail};
 
+#[derive(Clone)]
 pub struct Client {
     pub http: reqwest::blocking::Client,
     pub url: String,
@@ -102,16 +103,38 @@ impl Client {
 }
 
 impl Client {
+    /// A token for `ops` on the machine, or why not (for a caller that goes on).
+    pub fn try_access(&self, machine: &str, ops: &[Op]) -> Result<data::Access, String> {
+        let ops: Vec<&str> = ops.iter().map(|o| o.as_str()).collect();
+        let resp = self
+            .http
+            .post(format!("{}/v1/machines/{machine}/connect", self.url))
+            .bearer_auth(&self.token)
+            .json(&json!({"ops": ops}))
+            .send()
+            .map_err(|e| format!("a data plane token: {e}"))?;
+        let status = resp.status();
+        let v: Value = resp.json().unwrap_or(Value::Null);
+        if !status.is_success() {
+            return Err(format!("a data plane token: {status}: {}", v["error"]));
+        }
+        Ok(access_from(machine, &v))
+    }
+
     pub fn access(&self, machine: &str, ops: &[Op]) -> data::Access {
         let ops: Vec<&str> = ops.iter().map(|o| o.as_str()).collect();
         let v = self.post_unkeyed(
             &format!("/v1/machines/{machine}/connect"),
             json!({"ops": ops}),
         );
-        data::Access {
-            machine: machine.to_owned(),
-            endpoint: v["endpoint"].as_str().unwrap_or_default().to_owned(),
-            token: v["token"].as_str().unwrap_or_default().to_owned(),
-        }
+        access_from(machine, &v)
+    }
+}
+
+fn access_from(machine: &str, v: &Value) -> data::Access {
+    data::Access {
+        machine: machine.to_owned(),
+        endpoint: v["endpoint"].as_str().unwrap_or_default().to_owned(),
+        token: v["token"].as_str().unwrap_or_default().to_owned(),
     }
 }
