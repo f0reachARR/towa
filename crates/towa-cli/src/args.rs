@@ -507,6 +507,9 @@ pub enum Scope {
     MachinesWrite,
     #[value(name = "machines:exec")]
     MachinesExec,
+    /// Port forwarding only (machines:exec implies it).
+    #[value(name = "machines:port")]
+    MachinesPort,
     #[value(name = "images:write")]
     ImagesWrite,
     #[value(name = "projects:admin")]

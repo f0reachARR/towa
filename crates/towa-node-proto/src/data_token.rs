@@ -21,15 +21,31 @@ pub enum Op {
     /// Exec and PTY sessions.
     Exec,
     Files,
+    /// TCP connections to a port on the machine's loopback (ConnectPort). A token without it
+    /// is refused there; a node older than ConnectPort ignores it (ops are strings, and one it
+    /// does not know allows nothing), so tokens carrying it still open exec and files there.
+    Port,
 }
 
 impl Op {
-    pub const ALL: &'static [Op] = &[Op::Exec, Op::Files];
+    pub const ALL: &'static [Op] = &[Op::Exec, Op::Files, Op::Port];
+    /// What a token allows when its asker names no ops: exec and files, as before ports.
+    pub const DEFAULT: &'static [Op] = &[Op::Exec, Op::Files];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Op::Exec => "exec",
             Op::Files => "files",
+            Op::Port => "port",
+        }
+    }
+
+    /// Every spelling, for messages: `a, b or c`.
+    pub fn choices() -> String {
+        let names: Vec<&str> = Op::ALL.iter().map(|o| o.as_str()).collect();
+        match names.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+            _ => names.join(""),
         }
     }
 
@@ -226,5 +242,27 @@ mod tests {
         assert!(verify(&[pk], &t, "n", "m", Op::Exec, 1000).is_ok());
         let sk = parse_signing_key(&signing_key_string(&key)).unwrap();
         assert_eq!(sk.to_bytes(), key.to_bytes());
+    }
+
+    /// A token naming an op a node does not know (as "port" to a node older than ConnectPort)
+    /// still allows the ops it knows there: the claims carry ops as strings.
+    #[test]
+    fn an_unknown_op_allows_nothing_and_breaks_nothing() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let keys = [key.verifying_key()];
+        let mut c = Claims::new("m", "n", &[Op::Exec], 1000, 60_000);
+        c.ops.push("from-a-later-version".into());
+        let t = sign(&key, &c);
+        assert!(verify(&keys, &t, "n", "m", Op::Exec, 1000).is_ok());
+        let port_only = sign(&key, &Claims::new("m", "n", &[Op::Port], 1000, 60_000));
+        assert!(verify(&keys, &port_only, "n", "m", Op::Port, 1000).is_ok());
+        for op in [Op::Exec, Op::Files] {
+            assert_eq!(
+                verify(&keys, &port_only, "n", "m", op, 1000),
+                Err(Refusal::NotAllowed(op))
+            );
+        }
+        assert_eq!(Op::parse("port"), Some(Op::Port));
+        assert_eq!(Op::choices(), "exec, files or port");
     }
 }

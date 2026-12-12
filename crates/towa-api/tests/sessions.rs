@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use common::stack::*;
 use reqwest::Method;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio_stream::wrappers::ReceiverStream;
 use towa_node_proto::v1::data_client::DataClient;
 use towa_node_proto::v1::{ExecRequest, ExecStart, exec_request, exec_response};
@@ -81,7 +81,11 @@ async fn a_stream_opened_with_a_token_outlives_towa_api() {
             c["endpoint"].as_str().unwrap().to_owned(),
             c["token"].as_str().unwrap().to_owned(),
         );
-        assert_eq!(c["ops"], json!(["exec", "files"]), "{name}");
+        assert_eq!(
+            c["ops"],
+            json!(["exec", "files"]),
+            "{name}: exec and files unless named"
+        );
         let (tx, mut rx) = exec(&endpoint, &token, &id, &["cat"]).await;
         tx.send(ExecRequest {
             msg: Some(exec_request::Msg::Stdin(b"before\n".to_vec())),
@@ -240,6 +244,133 @@ async fn only_tokens_with_machines_exec_get_in() {
             .post(&connect, "unused", json!({"ops": ["files"]}))
             .await;
         assert_eq!(c["ops"], json!(["files"]), "{name}");
+        let c = api
+            .post(&connect, "unused", json!({"ops": ["port", "exec"]}))
+            .await;
+        assert_eq!(c["ops"], json!(["port", "exec"]), "{name}");
+        api.down().await;
+    }
+}
+
+/// A token made from `from`'s with `scopes`.
+async fn mint(api: &TestApi, from: &str, scopes: Value) -> String {
+    let (st, t) = api
+        .call(
+            from,
+            Method::POST,
+            "/v1/tokens",
+            None,
+            Some(json!({"scopes": scopes})),
+        )
+        .await;
+    assert_eq!(st, 201, "{t}");
+    t["token"].as_str().unwrap().to_owned()
+}
+
+/// machines:port: data plane tokens for ports and nothing else, for a gateway that forwards
+/// ports but runs nothing. machines:exec implies it, so an exec token narrows to it.
+#[tokio::test]
+async fn a_port_token_forwards_ports_only() {
+    for (name, db, _d) in common::dbs().await {
+        let node = TestNode::start().await;
+        let mut api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        // A member of the project, whose machine it is.
+        let p = api
+            .post("/v1/principals", "unused", json!({"name": "pat"}))
+            .await;
+        let pat = p["token"]["token"].as_str().unwrap().to_owned();
+        api.call(
+            &api.token,
+            Method::PUT,
+            &format!(
+                "/v1/projects/{}/members/{}",
+                s.project,
+                p["principal"]["id"].as_str().unwrap()
+            ),
+            None,
+            Some(json!({"role": "member"})),
+        )
+        .await;
+        let (st, m) = api
+            .call(
+                &pat,
+                Method::POST,
+                &format!("/v1/projects/{}/machines", s.project),
+                Some("k-m"),
+                Some(json!({"template": "small"})),
+            )
+            .await;
+        assert_eq!(st, 201, "{m}");
+        let id = m["id"].as_str().unwrap().to_owned();
+        api.wait("running", &format!("/v1/machines/{id}"), |m| {
+            observed(m, "running", 1)
+        })
+        .await;
+        let connect = format!("/v1/machines/{id}/connect");
+        // Narrowed from a token with machines:exec but not machines:port.
+        let exec = mint(
+            &api,
+            &pat,
+            json!(["machines:exec", "machines:read", "tokens:write"]),
+        )
+        .await;
+        let port = mint(&api, &exec, json!(["machines:port", "machines:read"])).await;
+        let ask = |ops: Value| {
+            api.call(
+                &port,
+                Method::POST,
+                &connect,
+                None,
+                Some(json!({"ops": ops})),
+            )
+        };
+        let (st, c) = ask(json!(["port"])).await;
+        assert_eq!((st, &c["ops"]), (200, &json!(["port"])), "{name}: {c}");
+        for ops in [
+            json!(["exec"]),
+            json!(["files"]),
+            json!(["port", "files"]),
+            json!(null),
+        ] {
+            let (st, v) = ask(ops.clone()).await;
+            assert_eq!(
+                (st, v["error"]["kind"].as_str()),
+                (403, Some("PERMISSION_DENIED")),
+                "{name}: {ops}"
+            );
+        }
+        // Nor anything else machines:exec allows, such as a commit.
+        let (st, _) = api
+            .call(
+                &port,
+                Method::POST,
+                &format!("/v1/machines/{id}/commit"),
+                Some("k-commit"),
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(st, 403, "{name}: a commit with machines:port");
+        // On the node, the port token opens no exec.
+        let mut client = DataClient::connect(c["endpoint"].as_str().unwrap().to_owned())
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(ExecRequest {
+            msg: Some(exec_request::Msg::Start(ExecStart {
+                machine_id: id.clone(),
+                argv: vec!["true".into()],
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+        let mut req = tonic::Request::new(ReceiverStream::new(rx));
+        let t = c["token"].as_str().unwrap();
+        req.metadata_mut()
+            .insert("authorization", format!("Bearer {t}").parse().unwrap());
+        let e = client.exec(req).await.err().unwrap();
+        assert_eq!(e.code(), tonic::Code::Unauthenticated, "{name}");
         api.down().await;
     }
 }

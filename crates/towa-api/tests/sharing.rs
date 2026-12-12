@@ -164,6 +164,29 @@ impl Team {
         st
     }
 
+    /// What `connect` for ports answers a machines:port token narrowed from `token`.
+    async fn port(&self, token: &str, id: &str) -> u16 {
+        let (st, v) = call(
+            &self.api,
+            token,
+            Method::POST,
+            "/v1/tokens",
+            Some(json!({"scopes": ["machines:port", "machines:read"]})),
+        )
+        .await;
+        assert_eq!(st, 201, "{v}");
+        let (st, v) = call(
+            &self.api,
+            v["token"].as_str().unwrap(),
+            Method::POST,
+            &format!("/v1/machines/{id}/connect"),
+            Some(json!({"ops": ["port"]})),
+        )
+        .await;
+        assert!([200, 403, 404].contains(&st), "{st} {v}");
+        st
+    }
+
     async fn share(&self, token: &str, id: &str, list: Value) -> (u16, Value) {
         call(
             &self.api,
@@ -248,6 +271,17 @@ async fn personal_machines_are_their_principals_and_shared_ones_their_lists() {
         let a1 = id(&a1);
         assert_eq!(t.exec(bob, &a1).await, 403, "{name}: bob in a-1");
         assert_eq!(t.exec(alice, &a1).await, 200, "{name}: alice in a-1");
+        // Ports (machines:port alone) go by the same list.
+        assert_eq!(
+            t.port(bob, &a1).await,
+            403,
+            "{name}: bob's port token in a-1"
+        );
+        assert_eq!(
+            t.port(alice, &a1).await,
+            200,
+            "{name}: alice's port token in a-1"
+        );
         let (st, _) = call(
             &t.api,
             bob,

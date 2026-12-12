@@ -30,6 +30,28 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/leases/{id}", put(renew_lease).delete(release_lease))
 }
 
+/// The ops a connect asks for: those named, or exec and files.
+fn requested_ops(body: Option<&Value>) -> ApiResult<Vec<Op>> {
+    match body.and_then(|b| b.get("ops")) {
+        None | Some(Value::Null) => Ok(Op::DEFAULT.to_vec()),
+        Some(v) => serde_json::from_value::<Vec<String>>(v.clone())
+            .ok()
+            .and_then(|o| o.iter().map(|x| Op::parse(x)).collect::<Option<Vec<Op>>>())
+            .filter(|o| !o.is_empty())
+            .ok_or_else(|| ApiError::invalid("ops", format!("a list of {}", Op::choices()))),
+    }
+}
+
+/// The scope `ops` need: machines:port for ports only (which machines:exec implies), else
+/// machines:exec. Either way the machine's sharing list applies.
+fn scope_for(ops: &[Op]) -> Scope {
+    if ops.iter().all(|o| *o == Op::Port) {
+        Scope::MachinesPort
+    } else {
+        Scope::MachinesExec
+    }
+}
+
 /// A token for the machine's node, and where that node's data plane is.
 /// Not idempotent: the answer is a credential, not kept anywhere.
 async fn connect(
@@ -38,18 +60,11 @@ async fn connect(
     Path(id): Path<String>,
     body: Option<axum::Json<Value>>,
 ) -> ApiResult<Reply> {
-    let m = owned(&s, &caller, Table::Machines, &id, Scope::MachinesExec).await?;
+    let ops = requested_ops(body.as_ref().map(|b| &b.0))?;
+    let m = owned(&s, &caller, Table::Machines, &id, scope_for(&ops)).await?;
     if m.get::<i64, _>("forgotten") != 0 {
         return Err(ApiError::not_found("machine"));
     }
-    let ops: Vec<Op> = match body.as_ref().and_then(|b| b.get("ops")) {
-        None | Some(Value::Null) => Op::ALL.to_vec(),
-        Some(v) => serde_json::from_value::<Vec<String>>(v.clone())
-            .ok()
-            .and_then(|o| o.iter().map(|x| Op::parse(x)).collect::<Option<Vec<Op>>>())
-            .filter(|o| !o.is_empty())
-            .ok_or_else(|| ApiError::invalid("ops", "a list of exec and files"))?,
-    };
     let key = s
         .signing_key
         .clone()

@@ -28,6 +28,10 @@ crate::str_enum! {
         /// Exec, PTY sessions and files in a machine: root in it, so apart from
         /// machines:write (docs/design/machine-ops.md).
         MachinesExec = "machines:exec",
+        /// TCP connections to ports on a machine's loopback (data plane tokens for `port`
+        /// only): for a gateway that forwards ports but runs nothing. machines:exec implies it
+        /// (whoever may exec can run a relay).
+        MachinesPort = "machines:port",
         ImagesWrite = "images:write",
         ProjectsAdmin = "projects:admin",
         TokensWrite = "tokens:write",
@@ -86,6 +90,7 @@ pub fn role_for(scope: Scope) -> Role {
         Scope::ProjectsAdmin | Scope::EgressGrant => Role::Admin,
         Scope::MachinesWrite
         | Scope::MachinesExec
+        | Scope::MachinesPort
         | Scope::ImagesWrite
         | Scope::TokensWrite
         | Scope::CredentialsWrite
@@ -121,8 +126,10 @@ impl Caller {
         }
     }
 
+    /// The token has `scope`, or one that implies it (machines:exec implies machines:port).
     pub fn has_scope(&self, scope: Scope) -> bool {
         self.scopes.contains(&scope)
+            || (scope == Scope::MachinesPort && self.scopes.contains(&Scope::MachinesExec))
     }
 
     /// An operator acting as one: the scope, and an operator as the authority.
