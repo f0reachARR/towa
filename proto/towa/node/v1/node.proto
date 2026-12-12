@@ -252,7 +252,7 @@ message ImportImage {
   }
   // 空でなければ、イメージの設定の User の代わりに Image.user にする（capability "image.user"。
   // 申告しないノードはこの欄を知らずに無視する）。"name"、"uid"、"name:group"、"uid:gid" の
-  // どれか（towa_node_proto::user_spec_ok）。ほかは INVALID_ARGUMENT。名前がイメージの
+  // どれか（towa_node_proto::user_spec_ok）。ほかは INVALID_SPEC。名前がイメージの
   // /etc/passwd にあるかは確かめない（exec のときに SPAWN_FAILED）。同じ中身の取り込みで
   // ブロックを分け合っても、この欄はその Image だけのもの。
   string user = 4;

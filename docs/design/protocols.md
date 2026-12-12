@@ -68,10 +68,10 @@ Checkpoint の作成、フォーク、Image の取り込み、commit は、ADR 3
 取り込みは、イメージの設定の `User` を `Image.user` に記録する。`Env` と `WorkingDir` はまだ使わない。
 `ImportImage.user` と `CommitImage.user` が空でなければ、イメージの設定の `User`（commit では元の Image の `user`）の代わりに、それを `Image.user` にする（2026-12-12 に追加。ノードは capability `image.user` を申告する）。書き方は名前、`uid`、`名前:group`、`uid:gid` で、ほかは `INVALID_SPEC` で断る（判定は `towa_node_proto::user_spec_ok` を towa-api と共有する）。名前がイメージの `/etc/passwd` にあるかは確かめない。
 指定した値はその Image だけのもので、同じ中身の取り込みのブロックを分け合う記録（中身の鍵ごとの記録）には入れない。入れると、同じイメージを取り込んだほかの Project の Image が、その値を引き継いでしまう。
-この capability を申告しない古いノードは、欄を知らずに無視するので、towa-api が指定を断る。
+この capability を申告しない古いノードは、欄を知らずに無視するので、towa-api が指定を断る。受け付けたあと、ノードに送るまでのあいだにノードが古い版に戻ったときも、送る前に確かめ直し、Image を `UNSUPPORTED` で失敗にする。
 `Env` は後で渡せるようにする（2026-12-09 に決定）。経路はゲストのプロトコルの `Configure` の `env` で、exec の `env` がそれに重なる。そのときに、Image の `Env` を取り込みで記録するか、towa-api の宣言から渡すかを決める。
 使っているマシンがある Image を消す操作は、Image を `DELETING` にして、マシンがなくなるまで待つ。
-同じ中身の Image が既にノードにあれば、取り込みはダウンロードせず、そのディスクの thin のスナップショットとして Image を作る（2026-12-12。[ADR 4 の改訂の記録](../adr/0004-images.md#改訂の記録)）。このときの `Image.digest`、`size_bytes`、`user` は元の Image と同じになる。Image はそれぞれ自分のディスクを持つので、消す操作は今までどおり Image ごとに行う。
+同じ中身の Image が既にノードにあれば、取り込みはダウンロードせず、そのディスクの thin のスナップショットとして Image を作る（2026-12-12。[ADR 4 の改訂の記録](../adr/0004-images.md#改訂の記録)）。このときの `Image.digest` と `size_bytes` は元の Image と同じになる。`Image.user` は、その取り込みが `user` を指定していればそれ、なければイメージの設定の `User` で、元の Image に指定された値は引き継がない。Image はそれぞれ自分のディスクを持つので、消す操作は今までどおり Image ごとに行う。
 
 ### マシンの中の操作はデータプレーンに分ける
 

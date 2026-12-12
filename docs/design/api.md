@@ -279,7 +279,7 @@ Image の `user` は、そのマシンの exec とファイルの書き込みが
 - **名前は確かめない**：名前がイメージの `/etc/passwd` にあるかは、exec のときにゲストが確かめる。ないと、ユーザーを指定しない exec がすべて `SPAWN_FAILED` になる。
 - **作るときだけ**：あとから変える API はない。同じ中身を取り込み直してもノードはブロックを分け合う（[ADR 4](../adr/0004-images.md) の 2026-12-12 の改訂の記録）ので、別のユーザーの Image は安く作れる。
 - **記録**：Image の `user_override` に、取り込みや commit が指定した値を残す（指定しなければ `null`）。`user` は、指定した値か、イメージの設定の `User` か、元の Image の `user` である。commit で指定しなければ、`user_override` は `null` のまま、`user` は元の Image のものを引き継ぐ。
-- **古いノード**：capability `image.user` を申告しないノードは、この欄を知らずに無視する。towa-api は、そのノードに置く取り込みと commit で `user` を指定されると `409`（`UNSUPPORTED`）で断る。黙って別のユーザー（多くは root）で動かさないためである。
+- **古いノード**：capability `image.user` を申告しないノードは、この欄を知らずに無視する。towa-api は、そのノードに置く取り込みと commit で `user` を指定されると `409`（`UNSUPPORTED`）で断る。受け付けたあと、ノードに送る前にノードが古い版に戻っていれば、Image を `failed`（`UNSUPPORTED`）にする。黙って別のユーザー（多くは root）で動かさないためである。
 - **権限の境界ではない**：既定を変えるだけで、exec を呼べる者はどのユーザーでも指定できる（root を含む）。
 
 ## 制御ループ

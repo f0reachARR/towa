@@ -87,25 +87,42 @@ towa node add n1 http://127.0.0.1:$PN >/dev/null
 await "the node's hello" '.hello != null' 30 node show n1
 towa registry allow "${REF%%/*}"
 towa project create e2e >/dev/null
+# Another project first, with a default user of its own: the image's alone, not the content's,
+# which the next import of the same reference takes its blocks (and its user) from.
+towa project create e2e-other >/dev/null
+towa image import e2e-other "$REF" --name caps --user ubuntu >/dev/null
+await "the other project's image" '.images[0].state == "ready"' 600 image list e2e-other
+# The same reference in this project: one copy of its blocks on the node.
+pool_used() { dmsetup status $P-pool | awk '{print $6}' | cut -d/ -f1; }
+before=$(pool_used)
 towa image import e2e "$REF" --name caps >/dev/null
 await "the image" '.images[0].state == "ready"' 600 image list e2e
-# The same reference in another project: one copy of its blocks on the node.
-pool_used() { dmsetup status $P-pool | awk '{print $6}' | cut -d/ -f1; }
-towa project create e2e-other >/dev/null
-before=$(pool_used)
-towa image import e2e-other "$REF" --name caps >/dev/null
-await "the other project's image" '.images[0].state == "ready"' 600 image list e2e-other
 [ "$(towa image list e2e-other | jq -r '.images[0].digest')" = "$(towa image list e2e | jq -r '.images[0].digest')" ] \
   || { echo "FAIL: the same reference has another digest"; exit 1; }
 grew=$(( $(pool_used) - before ))
-[ "$grew" -lt 16 ] || { echo "FAIL: the other project's image took $grew blocks of its own"; exit 1; }
+[ "$grew" -lt 16 ] || { echo "FAIL: the second project's image took $grew blocks of its own"; exit 1; }
 log "the same reference in another project shares its blocks (+$grew)"
+[ "$(towa image list e2e-other | jq -c '.images[0] | [.user, .user_override]')" = '["ubuntu","ubuntu"]' ] \
+  || { echo "FAIL: the user named at import"; towa image list e2e-other; exit 1; }
+[ "$(towa image list e2e | jq -c '.images[0] | [.user, .user_override]')" = '["nobody:nogroup",null]' ] \
+  || { echo "FAIL: the shared image took the other's user"; towa image list e2e; exit 1; }
 towa template create e2e fc --image caps --class firecracker --memory-mib 512 --disk-gib 4 >/dev/null
 towa template create e2e gv --image caps --class gvisor --memory-mib 512 --disk-gib 4 >/dev/null
 f=$(towa machine create e2e --template fc --name f | jq -r .id)
 g=$(towa machine create e2e --template gv --name g | jq -r .id)
 running() { await "$1 running at generation $2" ".observed.phase == \"running\" and .observed.generation == $2" 120 machine show $1; }
 running $f 1; running $g 1
+# Exec without a user: the image's default, the config's here, the one named at import there.
+towa template create e2e-other gv --image caps --class gvisor --memory-mib 512 --disk-gib 4 >/dev/null
+u=$(towa machine create e2e-other --template gv --name u | jq -r .id)
+running $u 1
+[ "$(towa exec $u -- sh -c 'echo $(id -un) $HOME')" = "ubuntu /home/ubuntu" ] \
+  || { echo "FAIL: exec in the image with a user: $(towa exec $u -- sh -c 'id; echo $HOME')"; exit 1; }
+[ "$(towa exec $g -- id -un)" = "nobody" ] || { echo "FAIL: exec in the image without one: $(towa exec $g -- id)"; exit 1; }
+log "exec runs as the image's user: ubuntu where the import named it, nobody (the config's) where not"
+towa machine rm $u >/dev/null
+await "u forgotten" '.forgotten == true' 120 machine show $u
+for t in $(towa template list e2e-other | jq -r '.templates[].id'); do towa template rm $t >/dev/null; done
 fpid() { pgrep -f -- "[-]-id $P-m" || true; }
 gpid() { pgrep -f -- "[r]unsc-sandbox.*$D/" || true; }
 F=$(fpid); G=$(gpid)

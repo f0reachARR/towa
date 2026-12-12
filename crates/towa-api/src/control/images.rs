@@ -104,6 +104,16 @@ async fn start_import(
     let user = r
         .get::<Option<String>, _>("user_override")
         .unwrap_or_default();
+    if !user.is_empty() && !node_gives_users(db, r.get("node")).await? {
+        // Checked when asked for too; a node that went back to an older version since would
+        // ignore the user, and the image would run as the config's or the parent's.
+        let e = ErrorDetail::new(
+            ErrorKind::Unsupported,
+            "the node no longer gives images a user (capability image.user)",
+        );
+        image_failed(db, &img.project, &img.id, op_id, &e).await?;
+        return Ok(None);
+    }
     let kind = match r.get::<Option<String>, _>("source_machine") {
         Some(machine) => operation_spec::Kind::CommitImage(CommitImage {
             image_id: img.id.clone(),
@@ -147,6 +157,23 @@ async fn start_import(
             _ => Err(status.into()),
         },
     }
+}
+
+/// Whether the node, as it last said hello, takes ImportImage.user and CommitImage.user.
+async fn node_gives_users(db: &Db, node: String) -> anyhow::Result<bool> {
+    let hello: Option<String> = sqlx::query("SELECT hello FROM nodes WHERE id = $1")
+        .bind(node)
+        .fetch_optional(&db.pool)
+        .await?
+        .and_then(|r| r.get(0));
+    Ok(hello
+        .and_then(|h| serde_json::from_str::<Value>(&h).ok())
+        .is_some_and(|h| {
+            h["capabilities"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|c| c == towa_node_proto::capability::IMAGE_USER)
+            })
+        }))
 }
 
 /// A deletion: done once the node no longer has the image, failed with its operation, and
