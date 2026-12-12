@@ -68,6 +68,7 @@ Checkpoint の作成、フォーク、Image の取り込み、commit は、ADR 3
 取り込みは、イメージの設定の `User` を `Image.user` に記録する。`Env` と `WorkingDir` はまだ使わない。
 `Env` は後で渡せるようにする（2026-12-09 に決定）。経路はゲストのプロトコルの `Configure` の `env` で、exec の `env` がそれに重なる。そのときに、Image の `Env` を取り込みで記録するか、towa-api の宣言から渡すかを決める。
 使っているマシンがある Image を消す操作は、Image を `DELETING` にして、マシンがなくなるまで待つ。
+同じ中身の Image が既にノードにあれば、取り込みはダウンロードせず、そのディスクの thin のスナップショットとして Image を作る（2026-12-12。[ADR 4 の改訂の記録](../adr/0004-images.md#改訂の記録)）。このときの `Image.digest`、`size_bytes`、`user` は元の Image と同じになる。Image はそれぞれ自分のディスクを持つので、消す操作は今までどおり Image ごとに行う。
 
 ### マシンの中の操作はデータプレーンに分ける
 
@@ -190,6 +191,6 @@ exec のメッセージはノードの `Data.Exec` と同じ形にするが、�
 - gRPC と tonic で、宣言的なノードのプロトコルにする。インターフェースは `proto/` の案で進める。
 - 版はパッケージ名で表す。
 - tombstone は towa-api の `ForgetMachine` で捨てる。
-- Image の ID は towa-api が決める。digest から決めると、同じ中身の取り込みが一つにまとまる代わりに、タグや commit の系譜（ADR 4）を ID で区別できなくなる。
+- Image の ID は towa-api が決める。digest から決めると、同じ中身の取り込みが一つにまとまる代わりに、タグや commit の系譜（ADR 4）を ID で区別できなくなる。同じ中身のブロックは、ID を分けたまま、ノードの中で分け合う（2026-12-12）。
 
 KVM が要る試験は、当面は手元から sagit で回す。CI は GitHub Actions にする予定で、作るのは後にする（2026-12-09）。

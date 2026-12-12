@@ -89,6 +89,17 @@ towa registry allow "${REF%%/*}"
 towa project create e2e >/dev/null
 towa image import e2e "$REF" --name caps >/dev/null
 await "the image" '.images[0].state == "ready"' 600 image list e2e
+# The same reference in another project: one copy of its blocks on the node.
+pool_used() { dmsetup status $P-pool | awk '{print $6}' | cut -d/ -f1; }
+towa project create e2e-other >/dev/null
+before=$(pool_used)
+towa image import e2e-other "$REF" --name caps >/dev/null
+await "the other project's image" '.images[0].state == "ready"' 600 image list e2e-other
+[ "$(towa image list e2e-other | jq -r '.images[0].digest')" = "$(towa image list e2e | jq -r '.images[0].digest')" ] \
+  || { echo "FAIL: the same reference has another digest"; exit 1; }
+grew=$(( $(pool_used) - before ))
+[ "$grew" -lt 16 ] || { echo "FAIL: the other project's image took $grew blocks of its own"; exit 1; }
+log "the same reference in another project shares its blocks (+$grew)"
 towa template create e2e fc --image caps --class firecracker --memory-mib 512 --disk-gib 4 >/dev/null
 towa template create e2e gv --image caps --class gvisor --memory-mib 512 --disk-gib 4 >/dev/null
 f=$(towa machine create e2e --template fc --name f | jq -r .id)
@@ -143,7 +154,12 @@ towa image rm $img >/dev/null 2>&1 && { echo "FAIL: an image in use was deleted"
 for t in $(towa template list e2e | jq -r '.templates[].id'); do towa template rm $t; done
 towa image rm $img >/dev/null
 await "the image deleted" '.state == "deleted"' 60 image show $img
-used=$(dmsetup status $P-pool | awk '{print $6}' | cut -d/ -f1)
+# The other project's image still holds the blocks, and lets them go with it.
+[ "$(pool_used)" -gt 16 ] || { echo "FAIL: the blocks went with the first image"; exit 1; }
+other=$(towa image list e2e-other | jq -r '.images[0].id')
+towa image rm $other >/dev/null
+await "the other image deleted" '.state == "deleted"' 60 image show $other
+used=$(pool_used)
 [ "$used" = 0 ] || { echo "FAIL: the pool holds $used blocks"; exit 1; }
 towa events | jq -r '.events[].kind' | sort | uniq -c | sort -rn | head -20
 log "PASS"

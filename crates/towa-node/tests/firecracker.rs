@@ -1051,6 +1051,15 @@ async fn images_from_registries_boot_with_their_attributes() {
     let img = import(&mut h, "caps", &reference).await;
     assert_eq!(img.user, "nobody:nogroup");
     assert!(img.digest.starts_with("sha256:"), "{img:?}");
+    // The same reference again: asked of the registry, and shares what it names.
+    let before = h.host.used_blocks();
+    let again = import(&mut h, "caps-again", &reference).await;
+    assert_eq!(
+        (&again.digest, again.size_bytes, &again.user),
+        (&img.digest, img.size_bytes, &img.user)
+    );
+    let grew = h.host.used_blocks() - before;
+    assert!(grew < 16, "the second import took {grew} blocks of its own");
     let mut classes = vec![(FC_CLASS, "c")];
     if gvisor_enabled() {
         classes.push((GV_CLASS, "cg"));
