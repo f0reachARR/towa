@@ -1,7 +1,8 @@
 # Stage 1d's completion, sourced by 1c.sh while its machines run (f, g):
 # a terminal session is not cut by towa-api going away, and output is read
 # on from where a client left it (detached, or cut off by towa-node dying),
-# with nothing missing and nothing twice. Then files, exec, the listing of execs and Leases.
+# with nothing missing and nothing twice. Then files, exec, the listing of execs, port forwarding
+# and Leases.
 
 # A PTY session's client: stdin from a FIFO held open on fd 7.
 client() { local name=$1; shift
@@ -97,6 +98,57 @@ execs_listed() { local m=$1 t=$2
     || { echo "FAIL: $t: the exec is not listed as exited"; towa execs $m; exit 1; }
 }
 
+# A TCP client: sends stdin, shuts its writing side, and writes what came back to stdout. A
+# reset (towa port-forward drops a connection it could not forward) ends it like an EOF.
+PYCLIENT='
+import socket, sys
+host, port = sys.argv[1].rsplit(":", 1)
+s = socket.create_connection((host, int(port)))
+try:
+    s.sendall(sys.stdin.buffer.read())
+    s.shutdown(socket.SHUT_WR)
+    while True:
+        d = s.recv(65536)
+        if not d:
+            break
+        sys.stdout.buffer.write(d)
+except (ConnectionResetError, BrokenPipeError):
+    pass
+'
+# In the machine (perl-base): echoes what its client wrote once it is done writing, $1 times.
+PLSERVER='use IO::Socket::INET; $| = 1;
+my $l = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => 18080, Listen => 8, ReuseAddr => 1) or die "$!";
+print "listening\n";
+for (1 .. $ARGV[0]) { my $c = $l->accept or die "$!"; binmode $c; local $/; my $d = <$c>; print $c $d; close $c; }'
+
+# towa port-forward to a server in the machine: a round trip, several MiB both ways, and a port
+# nothing listens on (reported, and the listeners go on).
+ports_forwarded() { local m=$1 t=$2
+  log "$t: port forwarding"
+  towa exec $m -- perl -e "$PLSERVER" 3 < /dev/null > $D/$t-srv.out 2>&1 & local srv=$!
+  for _ in $(seq 150); do grep -q listening $D/$t-srv.out && break; sleep 0.2; done
+  grep -q listening $D/$t-srv.out || { echo "FAIL: $t: no server"; cat $D/$t-srv.out; exit 1; }
+  towa port-forward $m 0:18080 127.0.0.1:0:18081 > $D/$t-pf.out 2> $D/$t-pf.err & local pf=$!
+  for _ in $(seq 50); do [ "$(wc -l < $D/$t-pf.out)" -ge 2 ] && break; sleep 0.2; done
+  local to=$(jq -r 'select(.port == 18080) | .local' $D/$t-pf.out)
+  local none=$(jq -r 'select(.port == 18081) | .local' $D/$t-pf.out)
+  [ -n "$to" ] && [ -n "$none" ] || { echo "FAIL: $t: port-forward printed"; cat $D/$t-pf.out $D/$t-pf.err; exit 1; }
+  local got; got=$(printf 'ping-%s' $((6*7)) | python3 -c "$PYCLIENT" "$to")
+  [ "$got" = ping-42 ] || { echo "FAIL: $t: the round trip gave '$got'"; cat $D/$t-pf.err; exit 1; }
+  # Nothing on 18081: that connection ends, the listeners stay.
+  got=$(printf x | python3 -c "$PYCLIENT" "$none")
+  [ -z "$got" ] && grep -q 'nothing listens on port 18081 in the machine' $D/$t-pf.err \
+    || { echo "FAIL: $t: the refused port"; cat $D/$t-pf.err; exit 1; }
+  head -c $((6 * 1024 * 1024 + 3)) /dev/urandom > $D/pblob
+  python3 -c "$PYCLIENT" "$to" < $D/pblob > $D/pblob.back
+  cmp $D/pblob $D/pblob.back || { echo "FAIL: $t: the transfer came back changed"; ls -l $D/pblob*; cat $D/$t-pf.err; exit 1; }
+  got=$(printf again | python3 -c "$PYCLIENT" "$to")
+  [ "$got" = again ] || { echo "FAIL: $t: after the refusal and the transfer, '$got'"; cat $D/$t-pf.err; exit 1; }
+  local code=0; wait $srv || code=$?
+  [ $code = 0 ] || { echo "FAIL: $t: the server exited $code"; cat $D/$t-srv.out; exit 1; }
+  kill $pf; wait $pf 2>/dev/null || true
+}
+
 files_and_exec() { local m=$1 t=$2
   log "$t: files, exec"
   head -c $((5 * 1024 * 1024 + 7)) /dev/urandom > $D/blob
@@ -109,6 +161,7 @@ files_and_exec() { local m=$1 t=$2
   [ "$out" = out ] && [ $code = 7 ] && grep -q '^err$' $D/exec.err \
     || { echo "FAIL: $t: exec gave '$out', $code"; cat $D/exec.err; exit 1; }
   execs_listed $m $t
+  ports_forwarded $m $t
   local l; l=$(towa lease create $m --ttl-secs 60 --note e2e | jq -r .id)
   towa lease list $m | jq -e '.leases | length == 1' >/dev/null
   towa lease rm $l >/dev/null
