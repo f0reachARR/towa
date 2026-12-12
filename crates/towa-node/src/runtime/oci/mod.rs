@@ -110,13 +110,18 @@ fn parse(source: &OciSource) -> Result<(Reference, String)> {
 #[async_trait]
 impl Fetch for Oci {
     /// The manifest for the platform, by the digest of its bytes as downloaded: what the
-    /// registry serves to whoever asks with this reference, now.
+    /// registry serves to whoever asks with this reference, now. The key names the repository
+    /// too: serving the same manifest bytes from another repository proves nothing about
+    /// access to this one's layers.
     async fn resolve(&self, source: &OciSource) -> Result<Option<Resolved>> {
         let (r, platform) = parse(source)?;
         let mut reg = Registry::new(&r)?;
         let (_, digest) = reg.manifest(&r.reference, &platform).await?;
         Ok(Some(Resolved {
-            key: format!("oci/{BUILD}/{platform}/{digest}"),
+            key: format!(
+                "oci/{BUILD}/{platform}/{}/{}@{digest}",
+                r.registry, r.repository
+            ),
             digest,
         }))
     }

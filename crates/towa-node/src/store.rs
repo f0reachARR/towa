@@ -64,7 +64,9 @@ CREATE TABLE IF NOT EXISTS blobs (
 -- What an image volume holds, for an import of the same content to snapshot it instead of
 -- fetching it again: only images made from content-addressed sources (an OCI manifest by its
 -- digest), never a commit. A row counts only while its owner's volume is complete; it is
--- removed with the volume. Added in schema version 1 (an older towa-node ignores it).
+-- removed with the volume. Added in schema version 1: an older towa-node ignores it, and
+-- neither removes nor rewrites its rows, so going back to one in the middle of an import can
+-- leave a row naming what a volume no longer holds.
 CREATE TABLE IF NOT EXISTS image_contents (
   owner      TEXT PRIMARY KEY,
   key        TEXT NOT NULL,

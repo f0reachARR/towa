@@ -231,10 +231,16 @@ impl ImageBackend for ThinImages {
             Some(r) => Some(self.locks.lock(&r.key).await),
             None => None,
         };
-        if let Some(r) = &resolved
-            && let Some(made) = self.snapshot(&owner, &r.key).await?
-        {
-            return Ok(made);
+        if let Some(r) = &resolved {
+            match self.snapshot(&owner, &r.key).await {
+                Ok(Some(made)) => return Ok(made),
+                Ok(None) => {}
+                // An origin the store still lists but the pool lost (a delete that died
+                // between the two): fetch instead of failing every import of the key.
+                Err(e) => {
+                    tracing::warn!(key = %r.key, error = %e.detail.message, "sharing an image volume; fetching instead")
+                }
+            }
         }
         std::fs::create_dir_all(&self.work)
             .map_err(|e| Failure::retry(ErrorKind::Internal, format!("work dir: {e}")))?;
