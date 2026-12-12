@@ -92,7 +92,8 @@ egress の Principal（[ADR 5](../adr/0005-principal-egress.md)）は、作成�
 | --- | --- | --- |
 | `machines:read` | Machine、Image、Template、Operation、Event を読む | viewer |
 | `machines:write` | Machine の作成、望む状態の変更、削除。Lease。共有の一覧の変更（段階 2f） | member |
-| `machines:exec` | データプレーンのトークンの発行（exec、PTY セッション、ファイル） | member |
+| `machines:exec` | データプレーンのトークンの発行（exec、PTY セッション、ファイル、ポートの転送） | member |
+| `machines:port` | データプレーンのトークンの発行（ポートの転送だけ）。`machines:exec` はこれを含む | member |
 | `images:write` | Image の取り込みと削除、Template の作成と削除 | member |
 | `projects:admin` | Project のメンバーの変更 | admin |
 | `tokens:write` | 自分のトークンから狭めたトークンを作る、取り消す | （役割は問わない） |
@@ -100,7 +101,11 @@ egress の Principal（[ADR 5](../adr/0005-principal-egress.md)）は、作成�
 | `egress:grant` | マシンへの期限つきの許可の作成と取り消し（段階 1e） | admin |
 | `operator` | Node、Principal、Project の作成。egress の資源（secret source、ruleset、profile）の変更と、Credential の登録（段階 1e）。OAuth App の変更（段階 2g） | 運用者 |
 
-段階 2f から、Machine を操作するスコープ（`machines:write`、`machines:exec`、commit の `images:write`）は、役割に加えて、マシンの共有の一覧に入っていることも求める（[マシンを操作できる人](sharing.md)）。
+`machines:port` は、ポートを転送できてもコマンドを動かせないトークンのためにある（上位層のプレビューの入口などが持つ。[ポートの転送](machine-ops.md#ポートの転送)）。
+exec を許された人は exec で中継を動かせるので、`machines:exec` を持つトークンは `machines:port` も持つものとして扱い、そこから `machines:port` だけのトークンを作れる。
+`machines:port` だけのトークンでは、`exec` と `files` のデータプレーンのトークンも、ほかの `machines:exec` の呼び出しも断る。
+
+段階 2f から、Machine を操作するスコープ（`machines:write`、`machines:exec`、`machines:port`、commit の `images:write`）は、役割に加えて、マシンの共有の一覧に入っていることも求める（[マシンを操作できる人](sharing.md)）。
 
 段階 1e より前に作ったトークンは、作ったときの全スコープしか持たないので、`credentials:write` と `egress:grant` を持たない。
 スコープ、エラーの種類、イベントの種類は、コードでは列挙型で定義している（`towa-api` の `auth::Scope`、`error::Kind`、`events::EventKind`）。egress の資源と API は [egress](egress.md#api-の資源) に書いた。

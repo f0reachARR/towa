@@ -156,6 +156,7 @@ towa shell $m                   # 端末。Ctrl-] で抜けても動き続ける
 towa execs $m                   # exec の一覧。ID と stdout_end を towa attach $m ID --offset N に渡して戻る
 towa file put $m /tmp/hello < hello.txt
 towa file get $m /tmp/hello
+towa port-forward $m 8080:3000  # 手元の 127.0.0.1:8080 を、マシンの中の 127.0.0.1:3000 へ（Ctrl-C まで）
 
 # 止める、再開する、消す
 towa machine stop $m
@@ -179,6 +180,8 @@ towa project member demo alice member     # 役割は viewer、member、admin
 
 # alice は自分のトークンから、範囲を絞ったトークンを作れる
 TOWA_TOKEN=<alice のトークン> towa token create --scope machines:read --scope machines:exec --project demo
+# ポートの転送だけで、コマンドは動かせないトークン（プレビューの入口などに）
+TOWA_TOKEN=<alice のトークン> towa token create --scope machines:read --scope machines:port --project demo
 ```
 
 - マシンは、作った人（egress の Principal）だけが操作できる個人のマシンになります。ほかの人にも操作させるには、`towa machine share ID bob` か、作るときに `--shared-with-project` を付けます（[docs/design/sharing.md](docs/design/sharing.md)）。

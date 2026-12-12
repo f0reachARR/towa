@@ -60,6 +60,7 @@ SSH は上位層の一つのアプリとして、同じ API の PTY セッショ
 - **スナップショットからの復元は目標に含める**：実行中のマシンを suspend にし、プロセスと egress の身元を保ったまま戻す。
 - **ゲストのカーネルは towa で設定を持つ**：Firecracker の CI のカーネルには、iptables の `raw` テーブル、nf_tables、Landlock がない。マシンの中の Docker と、Claude Code や Codex が自分の中で使うサンドボックス（Landlock）のために、chloe で使っていたカーネルの設定（`chloe/images/guest/kernel/chloe.config`）を出発点にして、段階 1a から towa でビルドする。
 - **環境構築済みのディスクを Image として使い回す**：OCI イメージからの取り込み、`docker export` の tar からの取り込み、stopped のマシンからの commit で作る。ビルドの書式は Dockerfile で、ビルド用のマシンの中の Docker でビルドし、`docker export` で取り込む。ビルダーは API だけを呼ぶ別の部品にする（[ADR 4](adr/0004-images.md)）。
+- **ポートの転送は、towa-guest-agent がマシンの中のループバックにつないで中継する**（2026-12-12 に決定。未決事項から移した）：開発用サーバーはマシンの中の `127.0.0.1` で待ち受けることが多いので、ホストからの DNAT ではなく、towa-guest-agent が `127.0.0.1:<port>` につなぎ、データプレーンの `ConnectPort` で中継する。発行には新しい scope `machines:port`（`machines:exec` はこれを含む）が要り、上位層のプレビューの入口に、コマンドを動かせないトークンを持たせられる。ブラウザに公開するときの HTTPS、サブドメインの分離、Cookie の扱いは上位層の責務とする（[マシンの中の操作](design/machine-ops.md#ポートの転送)）。
 - **マシンは egress の Principal（誰のために動くか）を持つ**：Principal の資格情報（Credential）をマシンに明示的に結びつけ、towa が kanata のクライアントの設定に組み立てる。方針に固定の層は作らない（[ADR 5](adr/0005-principal-egress.md)）。
 
 ## 構成
@@ -382,7 +383,6 @@ towa-broker と towa-mcp を先に作り、その上に、マシンの中のエ�
 - Docker から作った Image の `Cmd` と `Entrypoint` を、起動のときに実行する選択肢を設けるか。
 - 使われなくなった Image を消す期限やポリシー。
 - PTY セッションが何を持つか。人に向けた生のバイト列の再開だけにするか、AI（towa-mcp）に向けて、端末の画面の状態（vt100 の変換、ANSI の除去）、コマンドの待ちの検出（`tcgetpgrp`）、終了コード（OSC 133）も towa-guest-agent か towa-mcp で持つか。生のバイト列の位置で再開すると、全画面のプログラム（vim、tmux、Claude Code）やリサイズを挟んだときに画面が崩れる。複数のクライアントが同時につないだときの端末の大きさの決め方も決める。
-- ポートの転送の宛先。開発用サーバーはゲストの中の `127.0.0.1` で待ち受けることが多いので、ホストからの DNAT ではなく、towa-guest-agent がゲストの中で `127.0.0.1:<port>` につないで中継する形を第一の候補にする。ブラウザに公開するときのサブドメインの分離や Cookie の扱いは上位層の責務とする。
 - Git over SSH の代わり。任意の OCI イメージには、chloe の専用の rootfs にあった `/etc/gitconfig`（`git@github.com:` を `https://github.com/` に書き換え、`$GH_TOKEN` を使う helper）がない。towa-guest-agent が `/run` の設定（`GIT_CONFIG_GLOBAL` など）で補うか、上位層か Image の責務にするか。
 - egress の ruleset を誰が書けるか、コードと画面のどちらで持つか、期限つきの許可の上限（[egress の設定がマシンにどう効くか](design/egress-config.md#決めていないこと)）。
 - suspend のイメージのメモリのファイルを暗号化するか。

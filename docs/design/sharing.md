@@ -25,7 +25,7 @@ Credential を一つ足しただけで、ほかの人が急に操作できなく
 ## 一覧が効く操作
 
 machine を操作する呼び出しは、Project の役割に加えて、呼び出し元が一覧に入っていることを求める。
-対象は、`machines:write`、`machines:exec`、`images:write`（commit）で machine を扱う呼び出しである。
+対象は、`machines:write`、`machines:exec`、`machines:port`（ポートの転送だけのトークンの発行）、`images:write`（commit）で machine を扱う呼び出しである。
 具体的には、望む状態や設定の変更、egress の欄の変更、exec と Session とファイル、ポートへの接続、commit、Lease が該当する。
 
 - **入っているとみなす呼び出し元**：権限の元が egress の Principal であるトークン（本人、その委任を受けた上位層のサービス、マシンのトークンを含む）と、一覧にある Principal を権限の元とするトークンである。一覧に `project` があれば、Project の役割を満たす呼び出し元はすべて入る。

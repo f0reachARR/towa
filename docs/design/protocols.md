@@ -103,6 +103,12 @@ exec の流れの約束は次のとおりである。
 - 共有したマシンでは、exec を許された人には、ほかの人が始めた exec も見える。exec の ID を知っていれば誰でも `attach` できるのと同じ境界で、マシンの root としての操作の一つとして扱う。
 - 一覧は towa-guest-agent が持つ表から作るので、マシンが止まると空になる。
 
+`ConnectPort` は、マシンの中のループバックのポートへの TCP 接続を一本中継する（ポートの転送）。
+towa-node はここでも状態を持たず、トークン（操作 `port`）とマシンを確かめてから、流れを towa-guest-agent に中継する。
+towa-guest-agent がマシンの中で `127.0.0.1`（断られたら `[::1]`）につなぎ、プロトコルにアドレスの欄はない。
+半分の close は、両方の向きとも明示のメッセージ（`close_write`、`eof`）で伝える。
+流れの約束、上限、互換は [マシンの中の操作](machine-ops.md#ポートの転送) に書く。
+
 ### ノードの実装の詳細を出さない
 
 メッセージには、Firecracker、gVisor、dm-thin、jailer、netns の言葉を出さない。
@@ -138,6 +144,8 @@ exec の流れの約束は次のとおりである。
 | `SPAWN_FAILED` | `Data`：コマンドが見つからない、ユーザーがいないなど |
 | `INVALID_ARGUMENT` | `Data`：要求が不正（最初のメッセージが start でも attach でもない、出力の末尾より先の位置など） |
 | `UNAUTHENTICATED` | `Data`：トークンがない、または違う |
+| `CONNECTION_REFUSED` | `Data`：転送するマシンの中のポートで、何も待ち受けていない |
+| `CONNECTION_RESET` | `Data`：転送しているマシンの中の接続が、途中で切られた |
 
 ゲストのプロトコルも同じ形の誤り（`towa.guest.v1.ErrorDetail`）を持つ。
 
@@ -152,6 +160,7 @@ service Guest {
   rpc NotifyRestored(NotifyRestoredRequest) returns (NotifyRestoredResponse); // restore とフォークのフック
   rpc Exec(stream ExecRequest) returns (stream ExecResponse);              // 最初が start か attach
   rpc ListExecs(ListExecsRequest) returns (ListExecsResponse);             // exec の一覧（capability "exec.list"）
+  rpc ConnectPort(stream PortRequest) returns (stream PortResponse);       // ループバックのポートへの接続（capability "port.connect"）
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
 }
 ```
@@ -164,6 +173,7 @@ exec のメッセージはノードの `Data.Exec` と同じ形にするが、�
 - `NotifyRestored`（段階 1f）は、復元の直後に、`Configure` より前に呼ぶ。towa-guest-agent は時計をホストの時刻に合わせる（50 ms 以内ならそのまま）。gVisor のように時計を変えられないゲストでは、2 秒以内のずれなら成功にする。
 - gVisor は、ホストに bind したソケット（towa-guest-agent の待ち受け）を持つサンドボックスを checkpoint できない。そこで towa-node は runsc の `--save-restore-exec-argv` で、checkpoint の直前と restore の直後に、サンドボックスの中で `towa-guest-agent --save-restore` を動かす。これはサンドボックスの中のソケットで PID 1 のエージェントに伝え、エージェントは checkpoint の前にホストへのソケットとその接続をすべて閉じ（exec のプロセスと出力は残る）、restore のあとで開き直す。checkpoint に失敗したときは、towa-node が同じ合図を送り、届かなくてもエージェントは 60 秒で開き直す。
 - exec のプロセスは、接続が切れても動き続ける。towa-guest-agent は exec ごとに ID と出力のバッファを持ち、`attach` で出力の位置を指定して続きを読めるようにする。求めた位置がもうバッファにないときは、残っている最も古い位置から送り、受け手は位置のずれで欠けを知る。PTY セッション（段階 1d）も同じ形にする。
+- `ConnectPort` は capability `port.connect` を申告したゲストだけに呼ぶ。申告していないゲストへの `Data.ConnectPort` は、towa-node が待たずに `UNSUPPORTED` で断る。古い towa-node は `UNIMPLEMENTED` を返し、CLI はそれを「ノードがポートを転送できない」と伝える。新しい towa-node は `Hello` の capabilities に `data.port` を申告する。流れの約束は [マシンの中の操作](machine-ops.md#ポートの転送) にある。
 - `ListExecs` は capability `exec.list` を申告したゲストだけに呼ぶ。申告していない古い towa-guest-agent（suspend から戻したマシンに残るもの）への `Data.ListExecs` は、towa-node が `UNSUPPORTED` で断る。古い towa-node に `Data.ListExecs` を呼ぶと gRPC の `UNIMPLEMENTED` が返り、CLI と towa-mcp はそれを「ノードが一覧を知らない」と伝える。新しい towa-node は `Hello` の capabilities に `data.exec.list` を申告する。
 - towa-guest-agent が報告する版や状態は、セキュリティの判断に使わない（計画のとおり）。capability は、使える機能を決めるためだけに使う。
 - `Hello` の応答には、towa-node が渡したマシンの ID と、ゲストのディスクに記録された前回のマシンの ID の両方を含める。違えば、towa-guest-agent は「このマシンの最初の起動」として machine-id などを作り直す（[ADR 4](../adr/0004-images.md)）。
