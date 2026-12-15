@@ -119,6 +119,19 @@ async fn put_machine_rejects_what_the_records_decide() {
     let e = h.put(s).await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidSpec);
     assert_eq!(e.metadata["field"], "image_id");
+    // The hostname too (and m1 was declared without one: the node makes it from the id).
+    let mut s = spec("m1", 2, DesiredState::Running);
+    s.hostname = "other".into();
+    let e = h.put(s).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidSpec);
+    assert_eq!(e.metadata["field"], "hostname");
+    for bad in ["Dev", "a_b", "-a", "a-", &"a".repeat(64)] {
+        let mut s = spec("m8", 1, DesiredState::Running);
+        s.hostname = bad.into();
+        let e = h.put(s).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidSpec, "{bad}");
+        assert_eq!(e.metadata["field"], "hostname", "{bad}");
+    }
 
     // Managed egress needs a runtime class that offers it.
     let mut s = spec("m9", 1, DesiredState::Running);

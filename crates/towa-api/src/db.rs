@@ -402,6 +402,12 @@ INSERT INTO counters (id, n) VALUES ('source_clients', 0);
     r#"
 ALTER TABLE images ADD COLUMN user_override TEXT;
 "#,
+    // The machine's hostname, decided once at creation and sent to the node as
+    // MachineSpec.hostname ever after. None: not sent (machines made before, or on a node
+    // without capability machine.hostname), and the node makes one from the id.
+    r#"
+ALTER TABLE machines ADD COLUMN hostname TEXT;
+"#,
 ];
 
 pub fn now_ms() -> i64 {

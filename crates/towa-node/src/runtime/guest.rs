@@ -29,11 +29,11 @@ where
 }
 
 /// Waits up to `within` for the guest agent, reached through `connect`, to answer Hello as
-/// machine `machine_id`. After each attempt that fails, `ended` may give up early (the
-/// machine is gone).
+/// machine `machine_id`, with its `hostname` (empty: left as it is). After each attempt that
+/// fails, `ended` may give up early (the machine is gone).
 pub(crate) async fn wait_for_agent<C, F>(
     within: Duration,
-    machine_id: &str,
+    (machine_id, hostname): (&str, &str),
     connect: C,
     ended: impl Fn() -> Option<Failure>,
 ) -> Result<()>
@@ -49,6 +49,7 @@ where
                 let mut client = GuestClient::new(ch);
                 let hello = client.hello(HelloRequest {
                     machine_id: machine_id.into(),
+                    hostname: hostname.into(),
                 });
                 match tokio::time::timeout(Duration::from_secs(2), hello).await {
                     Ok(Ok(_)) => return Ok(()),

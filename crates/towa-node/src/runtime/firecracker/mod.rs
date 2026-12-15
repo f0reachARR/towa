@@ -212,7 +212,8 @@ impl Runtime for Firecracker {
             self.make_jail(&jail, uid, net, (thin_id, sectors)).await?;
             let sock = self.run_jailer(&jail, uid, spec).await?;
             self.configure_and_boot(&sock, spec, net.is_some()).await?;
-            self.wait_for_agent(&jail, &spec.id).await
+            self.wait_for_agent(&jail, &spec.id, &crate::runtime::hostname_of(spec))
+                .await
         };
         match boot.await {
             Ok(()) => Ok(()),
@@ -392,7 +393,7 @@ impl Runtime for Firecracker {
                 &json!({"state": VmState::Resumed.as_str()}),
             )
             .await?;
-            self.wait_for_agent(&jail, id).await
+            self.wait_for_agent(&jail, id, "").await
         };
         if let Err(e) = run.await {
             tracing::warn!(machine = %id, error = %e.detail.message, "a restored VM did not come back; it is lost");

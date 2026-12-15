@@ -25,6 +25,9 @@ pub mod capability {
     /// Hello with a machine id the disk has not run as makes the machine's own identity anew
     /// (machine-id, SSH host keys, ...) before anything else runs (stage 1g, ADR 4).
     pub const IDENTITY: &str = "identity";
+    /// Hello with a hostname sets the machine's hostname, /etc/hostname and its line in
+    /// /etc/hosts. An agent without it ignores the hostname.
+    pub const HOSTNAME: &str = "hostname";
 }
 
 /// What runsc tells `towa-guest-agent --save-restore` in a gVisor sandbox, and what that tells

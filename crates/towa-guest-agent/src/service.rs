@@ -149,15 +149,21 @@ pub const CAPABILITIES: &[&str] = {
         RESTORE,
         IDENTITY,
         PORT_CONNECT,
+        HOSTNAME,
     ]
 };
 
 #[tonic::async_trait]
 impl guest_server::Guest for GuestService {
     /// With a machine id the disk has not run as, the machine's identity is made first
-    /// (`identity`); towa-node says Hello with the id before anything else runs in a machine.
+    /// (`identity`); towa-node says Hello with the id before anything else runs in a machine,
+    /// and with its hostname at every start (`hostname`).
     async fn hello(&self, req: Request<HelloRequest>) -> Result<Response<HelloResponse>, Status> {
-        let machine = req.into_inner().machine_id;
+        let HelloRequest {
+            machine_id: machine,
+            hostname,
+            ..
+        } = req.into_inner();
         let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
             .map(|s| s.trim().to_owned())
             .unwrap_or_default();
@@ -179,6 +185,12 @@ impl guest_server::Guest for GuestService {
                     } else {
                         None
                     };
+                    if init && !hostname.is_empty() {
+                        let failed = crate::hostname::apply(root, &hostname, true);
+                        if !failed.is_empty() {
+                            crate::say!("towa-guest-agent: hostname {hostname}: {failed:?}");
+                        }
+                    }
                     (previous, made)
                 })
                 .await

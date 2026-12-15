@@ -39,7 +39,7 @@ sqlx の `Any` ドライバーで、同じ問い合わせを SQLite と PostgreS
 | Project | ID、名前、メンバー（Principal と役割） |
 | Image | ID、Project、名前、取り込み元（OCI の参照）、digest、大きさ、既定のユーザー、状態 |
 | Template | ID、Project、名前、Image、runtime class、既定の資源 |
-| Machine | ID、Project、名前、Template から写した Image と runtime class と資源、ノード、望む状態、世代、観測した状態（キャッシュ） |
+| Machine | ID、Project、名前、ホスト名、Template から写した Image と runtime class と資源、ノード、望む状態、世代、観測した状態（キャッシュ） |
 | Operation | ID、Project、種類、引数、冪等キー、状態、結果、誤り |
 | Node | ID、宛先、データプレーンの宛先、最初の `Hello` で記録した `node_id`、申告した能力と容量（運用者だけが書く） |
 | Registry | Image の取り込み元として許す registry のホスト名（運用者だけが書く） |
@@ -139,6 +139,14 @@ Principal とトークンの作成は、冪等キーの対象にしない。
 - 宣言の誤り（`declaration_error`）は、観測した誤りとは別の欄に置く。宣言がノードに届かない一時的な誤り（送り直す）と、ノードが断った永続の誤り（送り直さない）がここに入り、次に宣言が受け付けられたら消す。同じ欄にすると、ノードの報告と宣言の誤りが交互に書き換わり、そのたびにイベントが出てしまう。
 
 `deleted` にしたマシンは、ノードで消え終えたら制御ループが `ForgetMachine` を送り、API の上でも消し終えた印を付ける。
+
+### ホスト名
+
+マシンのホスト名は、作るときに名前から（名前がなければ ID から）決め、Machine の `hostname` に置く。`a-z`、`0-9`、`-` 以外は `-` にし（ID の `_` など）、両端の `-` を除き、63 文字で切る（`towa_node_proto::hostname_from`）。名前は作ったあとで変えられないので、ホスト名も変わらない。
+
+- **起動のたびに効く**：ノードは、マシンを起動するたびにゲストへホスト名を渡す。ゲストは、カーネルのホスト名、`/etc/hostname`、`/etc/hosts` の行を書く（[プロトコル](protocols.md)）。
+- **`null` のマシン**：この変更より前に作ったマシンと、capability `machine.hostname` を申告しないノードで作ったマシンは、`hostname` が `null` で、ノードが ID から作った名前になる。あとから名前で決め直すことはしない。ノードは宣言を世代ごとに記録しているので、同じ世代の宣言にホスト名を足すと、違う宣言として断られるためである。
+- **同じ名前のマシン**：名前は Project の中でだけ重ならない。別の Project には、同じホスト名のマシンがありうる。
 
 ### suspend（段階 1f）
 

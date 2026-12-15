@@ -36,7 +36,13 @@ async fn dial_socket(path: &Path) -> std::io::Result<UnixStream> {
 }
 
 impl Gvisor {
-    pub(super) async fn wait_for_agent(&self, sandbox: &str, machine_id: &str) -> Result<()> {
+    /// `hostname`: empty after a restore, which keeps the one the sandbox had.
+    pub(super) async fn wait_for_agent(
+        &self,
+        sandbox: &str,
+        machine_id: &str,
+        hostname: &str,
+    ) -> Result<()> {
         let ended = || {
             self.processes(sandbox)
                 .is_ok_and(|p| p.is_empty())
@@ -49,7 +55,7 @@ impl Gvisor {
         };
         guest::wait_for_agent(
             self.cfg.boot_timeout,
-            machine_id,
+            (machine_id, hostname),
             || self.channel(sandbox),
             ended,
         )

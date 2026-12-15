@@ -60,6 +60,16 @@ impl Failure {
 
 pub type Result<T> = std::result::Result<T, Failure>;
 
+/// The machine's hostname: the declaration's, else one made from its id (machines declared
+/// before towa-api sent one, or by a towa-api that does not).
+pub fn hostname_of(spec: &MachineSpec) -> String {
+    if spec.hostname.is_empty() {
+        towa_node_proto::hostname_from(&spec.id)
+    } else {
+        spec.hostname.clone()
+    }
+}
+
 /// What failed, in the warning of a runtime cleaning up after it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Attempt {

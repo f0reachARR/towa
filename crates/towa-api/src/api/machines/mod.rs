@@ -37,6 +37,9 @@ pub(crate) fn machine_json(r: &sqlx::any::AnyRow) -> Value {
         "id": r.get::<String, _>("id"),
         "project": r.get::<String, _>("project"),
         "name": r.get::<Option<String>, _>("name"),
+        // Null: made before towa-api decided one, or on a node that takes none; the node makes
+        // one from the id then (towa_node_proto::hostname_from).
+        "hostname": r.get::<Option<String>, _>("hostname"),
         "template": r.get::<String, _>("template"),
         "image": r.get::<String, _>("image"),
         "runtime_class": r.get::<String, _>("runtime_class"),

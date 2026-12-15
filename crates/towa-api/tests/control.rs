@@ -792,3 +792,100 @@ async fn a_refused_declaration_is_kept_apart_and_cleared() {
         api.down().await;
     }
 }
+
+/// A machine's hostname is decided at creation, from its name or else its id, and declared
+/// with it ever after; a machine made while its node took none is declared without one (the
+/// node makes it from the id), also once the node takes them.
+#[tokio::test]
+async fn a_machine_is_declared_with_the_hostname_decided_at_creation() {
+    for (name, db, _d) in common::dbs().await {
+        let mut node = TestNode::start().await;
+        let api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        let machines = format!("/v1/projects/{}/machines", s.project);
+        let named = api
+            .post(
+                &machines,
+                "m-named",
+                json!({"template": s.template, "name": "dev-box"}),
+            )
+            .await;
+        assert_eq!(named["hostname"], "dev-box", "{name}: {named}");
+        let unnamed = api
+            .post(&machines, "m-unnamed", json!({"template": s.template}))
+            .await;
+        let id = unnamed["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            unnamed["hostname"].as_str(),
+            Some(towa_node_proto::hostname_from(&id).as_str()),
+            "{name}: {unnamed}"
+        );
+        for m in [&named, &unnamed] {
+            let mid = m["id"].as_str().unwrap();
+            api.wait("running", &format!("/v1/machines/{mid}"), |v| {
+                observed(v, "running", 1)
+            })
+            .await;
+            assert_eq!(
+                node.runtime.started_with(mid).unwrap().hostname,
+                m["hostname"].as_str().unwrap(),
+                "{name}"
+            );
+        }
+
+        // Made while the node took no hostname: none, then or later.
+        node.down().await;
+        sqlx::query("UPDATE nodes SET hello = REPLACE(hello, $1, 'machine.nothing') WHERE id = $2")
+            .bind(towa_node_proto::capability::MACHINE_HOSTNAME)
+            .bind(&s.node)
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        let old = api
+            .post(
+                &machines,
+                "m-old",
+                json!({"template": s.template, "name": "old"}),
+            )
+            .await;
+        assert_eq!(old["hostname"], Value::Null, "{name}: {old}");
+        let oid = old["id"].as_str().unwrap().to_owned();
+        node.up().await;
+        api.wait("running", &format!("/v1/machines/{oid}"), |v| {
+            observed(v, "running", 1)
+        })
+        .await;
+        assert_eq!(
+            node.runtime.started_with(&oid).unwrap().hostname,
+            "",
+            "{name}"
+        );
+        // Stopped and started again with the node that takes them: the same declaration.
+        api.patch(
+            &format!("/v1/machines/{oid}"),
+            json!({"desired_state": "stopped"}),
+        )
+        .await;
+        api.wait("stopped", &format!("/v1/machines/{oid}"), |v| {
+            observed(v, "stopped", 2)
+        })
+        .await;
+        api.patch(
+            &format!("/v1/machines/{oid}"),
+            json!({"desired_state": "running"}),
+        )
+        .await;
+        let m = api
+            .wait("running", &format!("/v1/machines/{oid}"), |v| {
+                observed(v, "running", 3)
+            })
+            .await;
+        assert_eq!(m["declaration_error"], Value::Null, "{name}: {m}");
+        assert_eq!(m["hostname"], Value::Null, "{name}: {m}");
+        assert_eq!(
+            node.runtime.started_with(&oid).unwrap().hostname,
+            "",
+            "{name}"
+        );
+    }
+}

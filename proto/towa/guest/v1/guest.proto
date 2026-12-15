@@ -42,6 +42,10 @@ service Guest {
 message HelloRequest {
   reserved 1;
   string machine_id = 2;             // towa-node が知っているマシンの ID。
+  // 空でなければ、マシンのホスト名にする（capability "hostname"）。カーネルのホスト名、
+  // /etc/hostname、/etc/hosts の印を付けた行を、起動のたびに書く。空なら何も変えない
+  // （restore とデータプレーンの Hello）。towa_node_proto::hostname_ok を満たす値だけを送る。
+  string hostname = 3;
 }
 
 message HelloResponse {
@@ -55,7 +59,7 @@ message HelloResponse {
 }
 
 message ConfigureRequest {
-  string hostname = 1;
+  string hostname = 1;               // 使わない。ホスト名は HelloRequest.hostname で渡す。
   Network network = 2;
   Dns dns = 3;
   int64 wall_clock_unix_nanos = 4;

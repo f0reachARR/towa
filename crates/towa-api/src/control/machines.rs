@@ -253,6 +253,8 @@ fn spec(m: &Machine<'_>, desired: states::Desired) -> MachineSpec {
         restore_policy: states::RestorePolicy::parse(&r.get::<String, _>("restore_policy"))
             .unwrap_or(states::RestorePolicy::Require)
             .proto() as i32,
+        // As decided at creation, never another: the node keeps its declaration by generation.
+        hostname: r.get::<Option<String>, _>("hostname").unwrap_or_default(),
     }
 }
 

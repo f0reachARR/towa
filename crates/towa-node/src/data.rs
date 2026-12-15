@@ -161,6 +161,8 @@ impl DataService {
             let hello = client
                 .hello(guest::HelloRequest {
                     machine_id: machine.into(),
+                    // Left as the start set it.
+                    hostname: String::new(),
                 })
                 .await
                 .map_err(from_guest)?

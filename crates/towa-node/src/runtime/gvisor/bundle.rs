@@ -72,6 +72,8 @@ impl Gvisor {
         let nosuid = ["nosuid", "noexec", "nodev"];
         json!({
             "ociVersion": "1.0.0",
+            // The sandbox's own UTS namespace starts with it; the agent sets it again at Hello.
+            "hostname": crate::runtime::hostname_of(spec),
             "process": {
                 "terminal": false,
                 "user": {"uid": 0, "gid": 0},

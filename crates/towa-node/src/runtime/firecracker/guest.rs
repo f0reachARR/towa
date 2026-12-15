@@ -45,10 +45,16 @@ async fn dial_vsock_inner(uds: &Path, port: u32) -> std::io::Result<UnixStream> 
 }
 
 impl Firecracker {
-    pub(super) async fn wait_for_agent(&self, jail: &str, machine_id: &str) -> Result<()> {
+    /// `hostname`: empty after a restore, which keeps the one the VM had.
+    pub(super) async fn wait_for_agent(
+        &self,
+        jail: &str,
+        machine_id: &str,
+        hostname: &str,
+    ) -> Result<()> {
         guest::wait_for_agent(
             self.cfg.boot_timeout,
-            machine_id,
+            (machine_id, hostname),
             || self.channel(jail),
             || None,
         )

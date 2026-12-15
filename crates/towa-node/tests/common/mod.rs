@@ -269,6 +269,7 @@ pub fn spec(id: &str, generation: u64, desired: DesiredState) -> MachineSpec {
             mode: EgressMode::None as i32,
         }),
         restore_policy: 0,
+        hostname: String::new(),
     }
 }
 

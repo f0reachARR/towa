@@ -26,6 +26,7 @@ impl Node {
                 capability::IMAGE_IMPORT_OCI,
                 capability::IMAGE_COMMIT,
                 capability::IMAGE_USER,
+                capability::MACHINE_HOSTNAME,
                 capability::DATA_EXEC_TTY,
                 capability::DATA_FILES,
                 capability::DATA_EXEC_LIST,
@@ -75,6 +76,7 @@ impl Node {
             // Nothing else matters for a deletion.
             return Ok(());
         }
+        check_hostname(spec)?;
         let Some(rt) = self.inner.runtimes.get(&spec.runtime_class) else {
             return Err(
                 err(ErrorKind::Unsupported, "the node has no such runtime class")
@@ -366,6 +368,18 @@ fn check_image(st: &State, spec: &MachineSpec) -> Result<(), ErrorDetail> {
     }
 }
 
+/// A declared hostname: none (the node makes one from the id), or one DNS label.
+fn check_hostname(spec: &MachineSpec) -> Result<(), ErrorDetail> {
+    if spec.hostname.is_empty() || towa_node_proto::hostname_ok(&spec.hostname) {
+        return Ok(());
+    }
+    Err(err(
+        ErrorKind::InvalidSpec,
+        "a hostname is 1 to 63 of a-z, 0-9 and -, not starting or ending with -",
+    )
+    .with("field", "hostname"))
+}
+
 /// What a declaration is to the record of the machine it names.
 enum Declared {
     /// The accepted declaration again: nothing changes.
@@ -424,6 +438,7 @@ fn check_change(st: &State, r: &MachineRecord, spec: &MachineSpec) -> Result<(),
     for (field, same) in [
         ("runtime_class", r.spec.runtime_class == spec.runtime_class),
         ("image_id", r.spec.image_id == spec.image_id),
+        ("hostname", r.spec.hostname == spec.hostname),
         ("resources.disk_bytes", disk(&r.spec) == disk(spec)),
     ] {
         if !same {

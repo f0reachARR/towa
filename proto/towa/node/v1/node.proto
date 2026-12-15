@@ -108,6 +108,10 @@ message MachineSpec {
   // 以下は作るときに決まり、変えられない（変えた宣言は INVALID_SPEC）。
   string runtime_class = 4;          // Hello で申告されたもの。
   string image_id = 5;               // ノードが持つ Image。
+  // マシンのホスト名（capability "machine.hostname"）。towa_node_proto::hostname_ok を満たす
+  // こと（ほかは INVALID_SPEC）。空なら、ノードが id から作る（towa_node_proto::hostname_from）。
+  // 起動のたびに、ゲストの Hello で渡す。
+  string hostname = 10;
   // 以下は、受け付け済みの宣言が STOPPED で、マシンが動いていないあいだだけ変えられる
   // （ほかのときは INVALID_SPEC）。変えた値は次の起動で効く。
   Resources resources = 6;
@@ -116,6 +120,7 @@ message MachineSpec {
   reserved 8;                        // Volume（段階 3）
   // いつでも変えられる。suspended のマシンを戻せないとき（指紋が違うなど）にどうするか。
   RestorePolicy restore_policy = 9;
+  // 10: hostname（上。作るときに決まり、変えられない）
 }
 
 enum RestorePolicy {

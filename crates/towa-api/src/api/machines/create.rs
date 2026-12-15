@@ -505,6 +505,33 @@ struct NewMachine<'a> {
     now: i64,
 }
 
+/// Gives the machine its hostname, made from its name (else its id), if its node takes one.
+/// Never on a node without capability machine.hostname: it would drop the field from the
+/// declaration it keeps, and once upgraded find the same generation declared otherwise.
+async fn set_hostname(tx: &mut Tx<'_>, id: &str, name: Option<&str>, node: &str) -> ApiResult<()> {
+    let hello: Option<String> = sqlx::query("SELECT hello FROM nodes WHERE id = $1")
+        .bind(node)
+        .fetch_one(&mut **tx)
+        .await?
+        .get(0);
+    let takes = hello
+        .and_then(|h| serde_json::from_str::<Value>(&h).ok())
+        .is_some_and(|h| {
+            h["capabilities"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|c| c == towa_node_proto::capability::MACHINE_HOSTNAME)
+            })
+        });
+    if takes {
+        sqlx::query("UPDATE machines SET hostname = $1 WHERE id = $2")
+            .bind(towa_node_proto::hostname_from(name.unwrap_or(id)))
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Inserts the machine's row, records it with its parent and policy, and writes its event.
 async fn insert_machine(
     tx: &mut Tx<'_>,
@@ -551,6 +578,7 @@ async fn insert_machine(
         }
         return Err(e.into());
     }
+    set_hostname(tx, m.id, req.name.as_deref(), m.node).await?;
     if m.parent.is_some() || req.spawn.is_some() {
         sqlx::query("UPDATE machines SET parent = $1, spawn = $2 WHERE id = $3")
             .bind(m.parent)

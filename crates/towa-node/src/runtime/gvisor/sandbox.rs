@@ -236,7 +236,11 @@ impl Gvisor {
     ) -> Result<()> {
         self.spawn(sandbox, spec, net, image).await?;
         self.check_isolated(sandbox, net)?;
-        self.wait_for_agent(sandbox, &spec.id).await
+        let hostname = match image {
+            None => crate::runtime::hostname_of(spec),
+            Some(_) => String::new(),
+        };
+        self.wait_for_agent(sandbox, &spec.id, &hostname).await
     }
 
     /// Kills and tears down what a failed `what` (start, restore) left of the machine; if that

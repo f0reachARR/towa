@@ -42,7 +42,7 @@ service Node {
 ```
 
 - `PutMachine` は、同じ `id` と `generation` で何度送っても同じ結果になる。古い `generation` の宣言は、種類つきの誤り（`STALE_GENERATION`）で断る。
-- `runtime_class`、`image_id`、`resources.disk_bytes` は作るときに決まり、変えた宣言は `INVALID_SPEC` で断る。ディスクを作ったあとで広げると、テナントが書いたファイルシステムをホストの道具で触ることになるためである。`resources` の残りと `network` は、受け付け済みの宣言が `STOPPED` で、マシンが動いていないあいだだけ変えられ、変えた値は次の起動で効く。動いているあいだも受け付けると、マシンが古い資源のまま新しい世代を寄せ終えたと報告することになり、towa-api から区別できないためである。
+- `runtime_class`、`image_id`、`resources.disk_bytes`、`hostname` は作るときに決まり、変えた宣言は `INVALID_SPEC` で断る。ディスクを作ったあとで広げると、テナントが書いたファイルシステムをホストの道具で触ることになるためである。`resources` の残りと `network` は、受け付け済みの宣言が `STOPPED` で、マシンが動いていないあいだだけ変えられ、変えた値は次の起動で効く。動いているあいだも受け付けると、マシンが古い資源のまま新しい世代を寄せ終えたと報告することになり、towa-api から区別できないためである。
 - 宣言を受け付けたことと、寄せ終えたことは別である。`PutMachine` はすぐに返り、寄せ終えたかは `MachineStatus` の `observed_generation` で分かる。
 - `SUSPENDED` の宣言は、runtime class が capability `suspend` を申告していなければ `UNSUPPORTED` で断る（段階 1f から、Firecracker と gVisor は申告する）。suspend したマシンの phase は `SUSPENDED` で、イメージはノードの上に残る。`RUNNING` に戻すと、イメージを作った runtime の指紋（`RuntimeClass.fingerprint`）が今と同じときだけ戻し、違えば `restore_policy` に従う（`REQUIRE` なら `RESTORE_INCOMPATIBLE` でイメージを残し、`COLD_BOOT` ならイメージを捨てて起動し直す）。結果は `MachineStatus.last_restore` に出す。`STOPPED` か `DELETED` にするとイメージを捨てる。`STOPPED` のマシンを `SUSPENDED` にしても、動いていないので何もしない。suspend のイメージがあるあいだは、`resources` と `network` を変えられない。
 - ゲストのエージェントが capability `restore` を申告していなければ（段階 1f より前の版）、suspend を `UNSUPPORTED` で断り、マシンは動いたままにする。止めて起動し直すと、新しいエージェントになる。
@@ -179,6 +179,8 @@ exec のメッセージはノードの `Data.Exec` と同じ形にするが、�
 - `ConnectPort` は capability `port.connect` を申告したゲストだけに呼ぶ。申告していないゲストへの `Data.ConnectPort` は、towa-node が待たずに `UNSUPPORTED` で断る。古い towa-node は `UNIMPLEMENTED` を返し、CLI はそれを「ノードがポートを転送できない」と伝える。新しい towa-node は `Hello` の capabilities に `data.port` を申告する。流れの約束は [マシンの中の操作](machine-ops.md#ポートの転送) にある。
 - `ListExecs` は capability `exec.list` を申告したゲストだけに呼ぶ。申告していない古い towa-guest-agent（suspend から戻したマシンに残るもの）への `Data.ListExecs` は、towa-node が `UNSUPPORTED` で断る。古い towa-node に `Data.ListExecs` を呼ぶと gRPC の `UNIMPLEMENTED` が返り、CLI と towa-mcp はそれを「ノードが一覧を知らない」と伝える。新しい towa-node は `Hello` の capabilities に `data.exec.list` を申告する。
 - towa-guest-agent が報告する版や状態は、セキュリティの判断に使わない（計画のとおり）。capability は、使える機能を決めるためだけに使う。
+- 起動の待ち合わせの `Hello` は、マシンのホスト名も渡す（2026-12-15 に追加。capability `hostname`）。宣言の `hostname` があればそれ、なければマシンの ID から作った名前（`towa_node_proto::hostname_from`）である。towa-guest-agent は、init として動いているときだけ、カーネルのホスト名、`/etc/hostname`、`/etc/hosts` の行（`127.0.1.1`、印のコメント付き。前の起動で書いた行は置き換え、ほかの行は残す。`localhost` の行がなければ足す）を書く。最初の起動だけでなく起動のたびに書くのは、commit した Image のディスクに、元のマシンのファイルが残っているためである。restore とデータプレーンの `Hello` はホスト名を空にし、何も変えない。gVisor では、バンドルの `hostname` でもサンドボックスの UTS 名前空間に同じ名前を付ける。書けなかったときは、コンソールに記録して起動を続ける。capability を申告しない古い towa-guest-agent は、ホスト名を無視する。
+- 宣言の `hostname` は、`towa_node_proto::hostname_ok`（`a-z`、`0-9`、`-` の一つのラベル、63 文字まで、`-` で始まらず終わらない）を満たさなければ `INVALID_SPEC` で断る。ノードは capability `machine.hostname` を申告する。申告しない古いノードは欄を知らずに捨てたまま宣言を記録するので、towa-api は、作るときにこの capability を申告しているノードのマシンにだけホスト名を決め、ほかのマシンには送らない。送らないマシンは、ノードの記録した宣言と、towa-api が同じ世代で送り直す宣言が食い違わないよう、あとから決めることもしない。
 - `Hello` の応答には、towa-node が渡したマシンの ID と、ゲストのディスクに記録された前回のマシンの ID の両方を含める。違えば、towa-guest-agent は「このマシンの最初の起動」として machine-id などを作り直す（[ADR 4](../adr/0004-images.md)）。
 
 ## 互換の約束と、その試験

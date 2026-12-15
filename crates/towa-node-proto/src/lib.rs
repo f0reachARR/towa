@@ -83,6 +83,47 @@ pub mod capability {
     /// The node: ImportImage.user and CommitImage.user name the image's default user. A node
     /// without it ignores the field, and its images run as the config's or the parent's user.
     pub const IMAGE_USER: &str = "image.user";
+    /// The node: MachineSpec.hostname is the machine's hostname. A node without it drops the
+    /// field (and keeps the declaration without it): towa-api sends it only to nodes with this.
+    pub const MACHINE_HOSTNAME: &str = "machine.hostname";
+}
+
+/// The longest hostname (one DNS label).
+pub const HOSTNAME_MAX: usize = 63;
+
+/// Whether `h` is a hostname a machine may have: one DNS label of `a-z`, `0-9` and `-`, not
+/// starting or ending with `-`, at most [`HOSTNAME_MAX`] characters.
+pub fn hostname_ok(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= HOSTNAME_MAX
+        && !h.starts_with('-')
+        && !h.ends_with('-')
+        && h.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// A hostname made from `s` (a machine's name or id): lower case, anything but `a-z`, `0-9`
+/// and `-` made `-`, cut to [`HOSTNAME_MAX`], without `-` at either end; `machine` if nothing
+/// is left. Always [`hostname_ok`].
+pub fn hostname_from(s: &str) -> String {
+    let mapped: String = s
+        .chars()
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_lowercase() || c.is_ascii_digit() {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(HOSTNAME_MAX)
+        .collect();
+    let h = mapped.trim_matches('-');
+    if h.is_empty() {
+        "machine".into()
+    } else {
+        h.to_owned()
+    }
 }
 
 /// The longest user an image may be given (ImportImage.user, CommitImage.user).
@@ -110,6 +151,34 @@ pub fn user_spec_ok(spec: &str) -> bool {
 /// The most data one ConnectPort message carries (PortRequest.data, PortResponse.data): more
 /// is refused as INVALID_ARGUMENT.
 pub const PORT_DATA_MAX: usize = 64 * 1024;
+
+#[cfg(test)]
+mod hostname_tests {
+    use super::{hostname_from, hostname_ok};
+
+    #[test]
+    fn hostnames() {
+        for ok in ["a", "dev", "m-1", "0abc", &"a".repeat(63)] {
+            assert!(hostname_ok(ok), "{ok}");
+        }
+        for bad in ["", "-a", "a-", "A", "a_b", "a.b", "ほ", &"a".repeat(64)] {
+            assert!(!hostname_ok(bad), "{bad:?}");
+        }
+        for (from, want) in [
+            ("first", "first"),
+            ("m_0abc", "m-0abc"),
+            ("Dev.Box", "dev-box"),
+            ("-x-", "x"),
+            ("___", "machine"),
+            ("", "machine"),
+        ] {
+            assert_eq!(hostname_from(from), want);
+            assert!(hostname_ok(&hostname_from(from)));
+        }
+        let long = format!("{}-b", "a".repeat(62));
+        assert_eq!(hostname_from(&long), "a".repeat(62));
+    }
+}
 
 #[cfg(test)]
 mod user_tests {
