@@ -32,7 +32,7 @@ kanata は `*.towa.internal` への接続を、ruleset を見ずに towa-node �
   - 横取りは、ポートに関係なくすべての TCP を kanata に向ける（towa の構成は `interception = "redirect"`）。kanata は、80 と 443 以外のポートの接続も、fake-ip の名前とポートで、何も読む前に判定する。
   - 運用者の設定の `[[forward]]` は、内部の名前（例：`ask.chloe.internal`）への要求を、ruleset を見ずに `unix:PATH` か `http://` の宛先に転送し、クライアントの名前をヘッダー `x-proxy-client` で渡す（クライアントが送った同じヘッダーは消す）。
 - **できない**：
-  - `[[forward]]` は HTTP の要求だけを扱い、名前は一つずつ書く。任意のポートの TCP を、名前の接尾辞で転送することはできない。
+  - `[[forward]]` は HTTP の要求だけを扱い、`Host` の名前と完全に一致するものだけを転送する。任意のポートの TCP を、fake-ip の名前の接尾辞で転送することはできない。80 と 443 以外のポートの接続は、HTTP を読む部分に届く前に断られる。
   - PROXY protocol は、読むことも書くこともできない（`listen.proxy_protocol_from` は、設定すると「まだ対応していない」で起動を止める）。
 
 ## kanata への要望
@@ -42,10 +42,13 @@ towa は回避策を作らず、kanata 側で次を実装してもらう前提�
 
 | 要望 | 形の案 |
 | --- | --- |
-| TCP の転送 | `[[forward]]` に、名前の接尾辞（`*.towa.internal`）と、任意のポートの TCP をそのまま渡す形を足す（例：`host = "*.towa.internal"`、`tcp = true`）。HTTP の転送と同じく、ruleset より先に、何も読む前に決める |
+| TCP の転送 | `[[forward]]` に、名前の接尾辞（`*.towa.internal`）と、任意のポートの TCP をそのまま渡す形を足す（例：`host = "*.towa.internal"`、`tcp = true`）。fake-ip の名前で、ruleset より先に、何も読む前に決める。HTTP の転送と同じく、期限の切れていない既知のクライアントの接続だけを転送する（渡す身元がないため） |
 | クライアントの身元を渡す | 転送先につないだら、最初に PROXY protocol v2 の見出しを一つ書く。元の送信元と宛先のアドレスに加え、TLV で名前（標準の `PP2_TYPE_AUTHORITY`）とクライアントの名前を載せる |
 | 記録 | 接続の記録に、転送したこと（HTTP の転送と同じ `Internal` の判定）と転送先を残す |
 | 設定の確認 | 管理の API で、効いている `[[forward]]` を読めるようにする。towa-node が起動のときに、自分のソケットへの転送があることを確かめるため |
+
+kanata の側で作るものは五つある（接尾辞での照合、ruleset の判定より前の TCP の経路、PROXY protocol v2 の書き出し、新しい種類の接続の記録、転送の設定を読む管理の API）。
+すでにある `[[forward]]` と同じ考え方（運用者の設定で、ruleset を見ずに転送し、身元を添える）だが、実装の量は小さくない。
 
 `[[forward]]` は運用者が kanata の設定ファイルに一度書くもので、towa-api が配る ruleset には何も足さない。
 そのため、towa-api が kanata の設定の全体を組み立てて確かめる経路（[egress](egress.md)）に変更はなく、ruleset の規則との重なりも起きない。
@@ -63,14 +66,18 @@ ruleset の `tunnel` の規則に知らない欄を足すと、その機能の�
 ### towa-api
 
 - 効く条件、マシンのトークンを断ること、`PutServices` は、案 A と同じである。egress の設定には何も足さない。
+- 結びついていない名前や `forbidden` の結びつきへの接続は、kanata の転送のあと towa-node が閉じるだけで、`machine.egress_denied` にはならない。案 A と同じく、`MachineStatus` の結びつきの状態だけが手がかりになる。
 - `towa.internal` の下の名前への接続を kanata が拒否したとき（`[[forward]]` のない kanata か、設定の書き忘れ）、`machine.egress_denied` の `grantable` を偽にし、期限つきの許可でその名前を書くことを断る。許可を出しても、本物の DNS でその名前を引くだけで、サービスにはつながらないためである。
 
 ### towa-node
 
 - kanata のためのソケットで待ち受け、PROXY protocol v2 の見出しを一つだけ読んで、クライアント（使う側のマシン）、名前、ポートを得る。見出しが二つ以上、または欠けていれば、接続を閉じる。
-- ソケットにつないできたプロセスの uid を `SO_PEERCRED` で確かめ、設定した kanata の uid か root でなければ閉じる。ファイルのモードだけに頼ると、kanata を towa-node と別の uid で動かす構成で、kanata が書けなくなるか、ほかのプロセスに開くことになるためである。
+- ソケットは 0660 で作り、グループを kanata のグループにする（`connect` にはソケットのファイルへの書き込みの権限が要るため）。そのうえで、つないできたプロセスの uid を `SO_PEERCRED` で確かめ、設定した kanata の uid か root でなければ閉じる。同じグループのほかのプロセスに見出しを偽らせないためである。
 - 表で (使う側, 名前, ポート) を引き、サービスのマシンに `ConnectPort` を開く。表にない組は閉じる。
-- 起動のとき、kanata の管理の API で `*.towa.internal` が自分のソケットに転送されることを確かめ、確かめられたときだけ capability `machine.services` を申告する。kanata が古い版でも、egress のほかの働きには影響しない。
+- 起動のとき、kanata の管理の API で `*.towa.internal` が自分のソケットに転送されることを確かめ、確かめられたときだけ capability `machine.services` を申告する（capability `egress` を kanata の機能で決めているのと同じ）。kanata が古い版でも、egress のほかの働きには影響しない。
+- kanata は別のサービスで、再起動すると設定が変わりうる。towa-node は kanata の再起動に気付いたとき（世代が変わり、設定の適用が 412 になったとき）にも確かめ直す。転送がなくなっていれば、capability は `Hello` で一度申告したものなので取り下げず、`NodeStatus` にサービスの誤りを載せ、towa-api は使う側の結びつきを `unsupported` にする。
+- パスは、kanata が管理の API で返すものと比べる。kanata が別のマウントの名前空間（systemd の `PrivateTmp` など）で動くと、同じソケットでも見えるパスが違うことがあるので、その構成では運用者がパスを合わせる。
+- 案 A と違い、`machine.services` は kanata の設定に左右される。転送のないノードには、使う側だけでなくサービスのマシンも置けない。ノードが一つのあいだは問題にならない。
 - 上限は、ソケットで受けた接続を、見出しのクライアントごとに数える。kanata には、クライアントごとの接続の上限がない。
 
 ### towa-guest-agent
@@ -98,7 +105,7 @@ fake-ip の DNS は上流に問い合わせないので、DNS で外にデータ
 | --- | --- | --- |
 | 使う側のネットワーク | `none` でも使える | `egress` が要る。外に出したくなければ、何も許さない profile（`enforce`）にする。ただし動いているあいだに広げられる |
 | つなぐかを決めるもの | towa-node の表 | towa-node の表（kanata は判定せず転送する） |
-| ADR 6 の「egress の外に穴を開ける」 | 経路は kanata の横取りの外にあり、kanata の記録に載らない | 経路は kanata の横取りの中にあり、kanata の接続の記録に残る。サービスのマシンを通した間接の egress は、どちらでも残る |
+| ADR 6 の「egress の外に穴を開ける」 | 経路は kanata の横取りの外にあり、kanata のログに載らない | 経路は kanata の横取りの中にあり、kanata のログに接続の記録が残る（運用者が読む。towa のイベントにはならないので、towa から見える範囲は案 A と同じ）。サービスのマシンを通した間接の egress は、どちらでも残る |
 | 名前の引き方 | `/etc/hosts`（`nsswitch.conf` と、`/etc/hosts` を引かないアプリに左右される） | DNS（egress のマシンがもともと使う経路） |
 | 使う側のマシンの中の変更 | 待ち受け、`/etc/hosts`、新しいゲストの RPC が二つ、capability `services` | なし（egress のマシンとして動く今の条件だけ） |
 | gVisor で確かめること | `127.0.0.1` 以外のループバックでの待ち受けと、それを持ったままの checkpoint | なし（egress の経路は段階 1e で両方のクラスで通っている） |
@@ -114,8 +121,8 @@ fake-ip の DNS は上流に問い合わせないので、DNS で外にデータ
 案 B を推す。
 
 - 使う側のマシンの中に何も足さないので、案 A で確かめていない点（gVisor のループバック、`/etc/hosts` の引かれ方）と、ポートの重なりがなくなる。
-- 経路が kanata の横取りの中に入り、接続が kanata の記録に残る。ADR 6 が経路を開かないとした理由の二つ目（kanata の egress の外に穴を開ける）のうち、見えないという点には答えられる。サービスのマシンを通した間接の egress は、案 A と同じく残り、権限で狭める。
-- kanata への要望は、運用者の設定の `[[forward]]` を TCP に広げるもので、すでにある仕組みの延長である。towa-api の egress の組み立てには触れない。
+- 経路が kanata の横取りの中に入り、接続が kanata のログに残る（towa のイベントは案 A と同じ）。ADR 6 が経路を開かないとした理由の二つ目（kanata の egress の外に穴を開ける）のうち、見えないという点には答えられる。サービスのマシンを通した間接の egress は、案 A と同じく残り、権限で狭める。
+- kanata への要望は、運用者の設定の `[[forward]]` と同じ考え方を TCP に広げるもので、towa-api の egress の組み立てには触れない。kanata の側で作るものは五つあり、小さくはない。
 
 失うのは、`none` のマシンから使えることである。
 外に出したくないマシンには何も許さない profile の egress のマシンを使えるが、動いているあいだに広げられる点で `none` より弱い。
