@@ -198,6 +198,11 @@ latest() { await "the node at the latest egress version" \
 latest
 
 in_machine() { local m=$1; shift; towa exec $m -- sh -c "$*; true" 2>/dev/null; }
+# The machine's hostname, as the kernel, /etc/hostname and /etc/hosts have it: the one towa-api
+# decided (its name here).
+hostname_is() { local m=$1 want; want=$(towa machine show $m | jq -r .hostname)
+  local got; got=$(towa exec $m -- sh -c 'echo $(cat /proc/sys/kernel/hostname) $(cat /etc/hostname) $(getent hosts "$(cat /proc/sys/kernel/hostname)" | cut -d" " -f1); grep -c "# towa: this machine" /etc/hosts' 2>/dev/null | tr '\n' ' ')
+  [ "$got" = "$want $want 127.0.1.1 1 " ] || { echo "FAIL: $m ($2): hostname, /etc/hostname, its address, marked lines: $got (want $want)"; exit 1; }; }
 declare -A PIDS
 for m in $f $g; do
   log "$m: tmux, a development server and a process that goes out"
@@ -230,6 +235,7 @@ for m in $f $g; do
   await "$m restored" '.observed.phase == "running" and .observed.generation == .generation and .last_restore.cold_boot == false' 180 machine show $m
 done
 for m in $f $g; do
+  hostname_is $m "restored"
   alive=$(in_machine $m "for p in ${PIDS[$m]}; do kill -0 \$p && echo alive; done" | grep -c alive)
   [ "$alive" = "$(echo ${PIDS[$m]} | wc -w)" ] || fail "$m: processes went (${PIDS[$m]}: $alive alive)"
   [ "$(in_machine $m 'tmux has-session -t dev && echo yes')" = yes ] || fail "$m: the tmux session went"

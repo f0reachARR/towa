@@ -28,7 +28,7 @@ pub fn apply(root: &Path, name: &str, kernel: bool) -> Vec<String> {
     let hostname = etc.join("hostname");
     let want = format!("{name}\n");
     if std::fs::read_to_string(&hostname).ok().as_deref() != Some(want.as_str())
-        && let Err(e) = std::fs::write(&hostname, &want)
+        && let Err(e) = replace(&hostname, want.as_bytes())
     {
         failed.push(format!("{}: {e}", hostname.display()));
     }
@@ -43,19 +43,50 @@ pub fn apply(root: &Path, name: &str, kernel: bool) -> Vec<String> {
     };
     let next = hosts_with(&existing, name);
     if next != existing
-        && let Err(e) = std::fs::write(&hosts, next)
+        && let Err(e) = replace(&hosts, next.as_bytes())
     {
         failed.push(format!("{}: {e}", hosts.display()));
     }
     failed
 }
 
-/// `existing` (a hosts file) with the line this agent wrote before replaced by one for `name`,
-/// and `localhost` added if nothing names it (images from `docker export` have an empty file).
+/// Writes `content` to `path` whole: a temporary file beside it, then a rename, so that a
+/// machine cut off midway keeps the old file. A link (`/etc/hosts` to elsewhere) is written
+/// through in place instead, so that it stays a link.
+fn replace(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return std::fs::write(path, content);
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".towa-tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    let written = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, content)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// `existing` (a hosts file) with the line this agent wrote before, and any other line for
+/// [`HOSTNAME_ADDRESS`] (an image's, naming the host it was made on), replaced by one for
+/// `name`; `localhost` added if nothing names it (images from `docker export` have an empty
+/// file). The rest is left as it is.
 pub fn hosts_with(existing: &str, name: &str) -> String {
     let kept: Vec<&str> = existing
         .lines()
-        .filter(|l| !l.trim_end().ends_with(HOSTS_MARK))
+        .filter(|l| {
+            !l.trim_end().ends_with(HOSTS_MARK)
+                && l.split('#').next().unwrap_or("").split_whitespace().next()
+                    != Some(HOSTNAME_ADDRESS)
+        })
         .collect();
     let names_localhost = kept.iter().any(|l| {
         let mut f = l.split('#').next().unwrap_or("").split_whitespace();
@@ -95,6 +126,11 @@ mod tests {
             format!("127.0.0.1 localhost\n# a note\n10.0.0.9 db\n127.0.1.1\tb\t{HOSTS_MARK}\n")
         );
         assert_eq!(hosts_with(&again, "b"), again);
+        // An image's line for 127.0.1.1 names another host: it goes.
+        assert_eq!(
+            hosts_with("127.0.0.1 localhost\n127.0.1.1 debian\n", "b"),
+            format!("127.0.0.1 localhost\n127.0.1.1\tb\t{HOSTS_MARK}\n")
+        );
         // A localhost only in a comment does not count.
         assert!(hosts_with("# 127.0.0.1 localhost\n", "a").starts_with("127.0.0.1\tlocalhost\n"));
     }

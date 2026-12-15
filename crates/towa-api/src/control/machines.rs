@@ -265,6 +265,26 @@ async fn declare(
     m: &Machine<'_>,
     desired: states::Desired,
 ) -> anyhow::Result<()> {
+    // A node that went back to an older version would keep the declaration without the
+    // hostname, and refuse it with one once upgraded again: not sent until it takes them.
+    if m.row.get::<Option<String>, _>("hostname").is_some()
+        && !super::node_reports(
+            db,
+            m.row.get("node"),
+            towa_node_proto::capability::MACHINE_HOSTNAME,
+        )
+        .await?
+    {
+        let e = ErrorDetail::new(
+            towa_node_proto::v1::ErrorKind::Unsupported,
+            "the node no longer takes hostnames (capability machine.hostname): upgrade it",
+        );
+        let mut tx = db.begin().await?;
+        declaration_failed(&mut tx, m, &e).await?;
+        tx.commit().await?;
+        db.events.notify_waiters();
+        return Ok(());
+    }
     let put = client
         .put_machine(PutMachineRequest {
             spec: Some(spec(m, desired)),

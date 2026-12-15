@@ -111,11 +111,18 @@ towa template create e2e gv --image caps --class gvisor --memory-mib 512 --disk-
 f=$(towa machine create e2e --template fc --name f | jq -r .id)
 g=$(towa machine create e2e --template gv --name g | jq -r .id)
 running() { await "$1 running at generation $2" ".observed.phase == \"running\" and .observed.generation == $2" 120 machine show $1; }
+# The machine's hostname, as the kernel, /etc/hostname and /etc/hosts have it: the one towa-api
+# decided (its name here).
+hostname_is() { local m=$1 want; want=$(towa machine show $m | jq -r .hostname)
+  local got; got=$(towa exec $m -- sh -c 'echo $(cat /proc/sys/kernel/hostname) $(cat /etc/hostname) $(getent hosts "$(cat /proc/sys/kernel/hostname)" | cut -d" " -f1); grep -c "# towa: this machine" /etc/hosts' 2>/dev/null | tr '\n' ' ')
+  [ "$got" = "$want $want 127.0.1.1 1 " ] || { echo "FAIL: $m ($2): hostname, /etc/hostname, its address, marked lines: $got (want $want)"; exit 1; }; }
 running $f 1; running $g 1
+hostname_is $f "first start"; hostname_is $g "first start"
 # Exec without a user: the image's default, the config's here, the one named at import there.
 towa template create e2e-other gv --image caps --class gvisor --memory-mib 512 --disk-gib 4 >/dev/null
 u=$(towa machine create e2e-other --template gv --name u | jq -r .id)
 running $u 1
+hostname_is $u "first start"
 [ "$(towa exec $u -- sh -c 'echo $(id -un) $HOME')" = "ubuntu /home/ubuntu" ] \
   || { echo "FAIL: exec in the image with a user: $(towa exec $u -- sh -c 'id; echo $HOME')"; exit 1; }
 [ "$(towa exec $g -- id -un)" = "nobody" ] || { echo "FAIL: exec in the image without one: $(towa exec $g -- id)"; exit 1; }
@@ -147,6 +154,8 @@ towa machine start $f >/dev/null; running $f 3; F=$(fpid)
 kill -9 $api_pid $node_pid; wait 2>/dev/null || true; same "after both died"
 start_node; start_api; sleep 5
 running $f 3; running $g 1; same "after both came back"
+hostname_is $f "started again"; hostname_is $g "kept across restarts of towa-node"
+log "hostnames: the machines' names, after a start again too"
 
 # Stage 1d: terminals, files, exec, Leases.
 . "$(dirname "$0")/1d.sh"

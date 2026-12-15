@@ -194,6 +194,11 @@ cred=$(towa credential create --owner $me --source env --ref KANATA_SECRET_TOKEN
 running() { await "$1 running" '.observed.phase == "running" and .observed.generation == .generation' 180 machine show $1; }
 stopped() { await "$1 stopped" '.observed.phase == "stopped" and .observed.generation == .generation' 180 machine show $1; }
 in_machine() { local m=$1; shift; towa exec $m -- sh -c "$*; true" 2>/dev/null; }
+# The machine's hostname, as the kernel, /etc/hostname and /etc/hosts have it: the one towa-api
+# decided (its name here).
+hostname_is() { local m=$1 want; want=$(towa machine show $m | jq -r .hostname)
+  local got; got=$(towa exec $m -- sh -c 'echo $(cat /proc/sys/kernel/hostname) $(cat /etc/hostname) $(getent hosts "$(cat /proc/sys/kernel/hostname)" | cut -d" " -f1); grep -c "# towa: this machine" /etc/hosts' 2>/dev/null | tr '\n' ' ')
+  [ "$got" = "$want $want 127.0.1.1 1 " ] || { echo "FAIL: $m ($2): hostname, /etc/hostname, its address, marked lines: $got (want $want)"; exit 1; }; }
 latest() { await "the node at the latest egress version" \
   '.egress.applied_version == .egress.latest_version and .egress.error == null' 60 node show n1; }
 
@@ -262,6 +267,7 @@ for m in $fc1 $gv1 $xf1; do
   echo "$seen" | grep -q "Bearer $SECRET" || fail "$m: its own placeholder was not replaced: $seen"
   seen=$(in_machine $m 'curl -sS -m 10 -H "authorization: Bearer $(cat /root/token)" http://echo.test/')
   echo "$seen" | grep -q "$SECRET" && fail "$m: the source's placeholder was replaced: $seen"
+  hostname_is $m "made from $src's image"
   kb=$(in_machine $m 'df -k --output=size / | tail -1')
   [ "$kb" -gt $(( 5 * 1024 * 1024 )) ] || fail "$m: the root filesystem is $kb KiB"
 done

@@ -180,17 +180,18 @@ impl guest_server::Guest for GuestService {
                 tokio::task::spawn_blocking(move || {
                     let root = std::path::Path::new("/");
                     let previous = crate::identity::previous(root).unwrap_or_default();
-                    let made = if init {
-                        crate::identity::ensure(root, &m)
-                    } else {
-                        None
-                    };
+                    // The hostname first: new SSH host keys take it as their comment.
                     if init && !hostname.is_empty() {
                         let failed = crate::hostname::apply(root, &hostname, true);
                         if !failed.is_empty() {
                             crate::say!("towa-guest-agent: hostname {hostname}: {failed:?}");
                         }
                     }
+                    let made = if init {
+                        crate::identity::ensure(root, &m)
+                    } else {
+                        None
+                    };
                     (previous, made)
                 })
                 .await

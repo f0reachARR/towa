@@ -437,6 +437,23 @@ async fn report_unknown(db: &Db, node: &str, view: &View) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// Whether the node, as it last said hello, reports capability `cap`: checked again before
+/// sending what a node without it would drop (a node can go back to an older version).
+async fn node_reports(db: &Db, node: String, cap: &str) -> anyhow::Result<bool> {
+    let hello: Option<String> = sqlx::query("SELECT hello FROM nodes WHERE id = $1")
+        .bind(node)
+        .fetch_optional(&db.pool)
+        .await?
+        .and_then(|r| r.get(0));
+    Ok(hello
+        .and_then(|h| serde_json::from_str::<Value>(&h).ok())
+        .is_some_and(|h| {
+            h["capabilities"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|c| c == cap))
+        }))
+}
+
 fn error_json(e: &ErrorDetail) -> Value {
     json!({
         "kind": e.kind().as_str_name().trim_start_matches("ERROR_KIND_"),
