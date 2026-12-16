@@ -1,0 +1,4779 @@
+openapi: 3.1.0
+info:
+  title: towa API
+  version: 0.0.0
+  description: 'towa-api の HTTP API（docs/design/api.md）。手で書いた仕様で、ハンドラー（crates/towa-api/src/api）に合わせる。
+
+    要求は `Authorization: Bearer towa_<ID>_<秘密>` で送る。
+
+    '
+servers:
+- url: http://127.0.0.1:7800
+security:
+- bearer: []
+tags:
+- name: credentials
+- name: egress
+- name: events
+- name: grants
+- name: images
+- name: logins
+- name: machines
+- name: nodes
+- name: oauth-apps
+- name: operations
+- name: principals
+- name: projects
+- name: sessions
+- name: source-clients
+- name: webhooks
+paths:
+  /v1/credentials:
+    post:
+      operationId: createCredential
+      tags:
+      - credentials
+      summary: Credential を登録する（ref で指すか、値を towa-broker に預ける）
+      x-towa-scope: operator（ref の Credential）／ credentials:write（値の Credential。他人を owner にするには operator、project
+        と共有するにはその project の projects:admin）
+      description: '本文に `value` か `fields` があれば値の Credential（towa-broker が値を持つ。`ref` はその Credential 自身の
+        ID になり、`source` は towa-broker の source）、
+
+        なければ ref の Credential（運用者だけ。kanata が読める値を `source` と `ref` で指す）。
+
+        どちらも egress の版を上げる（組み立てた設定は変わらないので検証はしない）。
+
+        応答の `login` は常に null（作成の応答はログインの列を読まない）。
+
+        '
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+              - $ref: '#/components/schemas/CredentialCreateRef'
+              - $ref: '#/components/schemas/CredentialCreateHeld'
+      responses:
+        '201':
+          description: 登録した Credential。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Credential'
+        '400':
+          $ref: '#/components/responses/Error'
+          description: 'INVALID_SPEC（欄が足りない・文字列でない、`slot` が `<ruleset>.<slot>` でない、知らない owner・source・slot、
+
+            ref の Credential の project がない、towa-broker の source を ref で指した、値の Credential に `source` や
+            `ref` がある、
+
+            `value`／`fields` が slot の形に合わない・空・合計 64 KiB を超える、Idempotency-Key がない）、
+
+            または UNSUPPORTED（値の Credential だが towa-broker が設定されていない、または towa-broker の source が `grpc` の
+            secret source として登録されていない）。
+
+            '
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+          description: NOT_FOUND（値の Credential で、共有先の project がない、またはその admin でない）。
+        '409':
+          $ref: '#/components/responses/Error'
+          description: IDEMPOTENCY_MISMATCH（同じ鍵で別の要求）。
+        '500':
+          $ref: '#/components/responses/Error'
+    get:
+      operationId: listCredentials
+      tags:
+      - credentials
+      summary: 見える Credential を一覧する
+      x-towa-scope: none
+      description: 'scope は求めない。取り消されたものも含め作成順に返し、呼び手が見てよいものだけを残す：
+
+        運用者はすべて、ほかは自分が owner のものと、共有先の project で machines:read を持つもの。
+
+        '
+      responses:
+        '200':
+          description: Credential の一覧（作成順）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CredentialList'
+        '401':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+  /v1/credentials/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Credential の ID（`crd_...`）。
+      schema:
+        type: string
+    get:
+      operationId: getCredential
+      tags:
+      - credentials
+      summary: Credential を一つ見る
+      x-towa-scope: none
+      description: scope は求めない。見てよくない Credential（運用者でも owner でもなく、共有先の project で machines:read もない）は NOT_FOUND。
+      responses:
+        '200':
+          description: Credential（ログインがあればその状態を `login` に）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Credential'
+        '401':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: revokeCredential
+      tags:
+      - credentials
+      summary: Credential を取り消す
+      x-towa-scope: credentials:write（owner）／ operator
+      description: '取り消し、ログインのトークンと預けた値を消し、machine の egress 欄の割り当てを外す。
+
+        machine のトークンである Credential なら、その machine の主体（と子孫）も止まる。
+
+        すでに取り消されていても 204。
+
+        '
+      responses:
+        '204':
+          description: 取り消した（またはすでに取り消されていた）。
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+          description: PERMISSION_DENIED（owner だがトークンに credentials:write がない）。
+        '404':
+          $ref: '#/components/responses/Error'
+          description: NOT_FOUND（ない、または運用者でも owner でもない）。
+        '500':
+          $ref: '#/components/responses/Error'
+  /v1/egress/{kind}:
+    parameters:
+    - name: kind
+      in: path
+      required: true
+      description: egress 資源の種類。ほかの値は NOT_FOUND。
+      schema:
+        $ref: '#/components/schemas/EgressResourceKind'
+    get:
+      operationId: listEgressResources
+      tags:
+      - egress
+      summary: ある種類の egress 資源を名前順に一覧する
+      x-towa-scope: operator
+      description: 運用者だけ（`operator` の scope と、運用者である主体）。
+      responses:
+        '200':
+          description: 資源の一覧（名前順）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EgressResourceList'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+          description: NOT_FOUND（知らない kind）。
+        '500':
+          $ref: '#/components/responses/Error'
+  /v1/egress/{kind}/{name}:
+    parameters:
+    - name: kind
+      in: path
+      required: true
+      description: egress 資源の種類。ほかの値は NOT_FOUND。
+      schema:
+        $ref: '#/components/schemas/EgressResourceKind'
+    - name: name
+      in: path
+      required: true
+      description: 資源の名前。PUT では 1 から 63 文字の a-z、0-9、`-`（`-` で始まらず `_` を含まない）でなければ INVALID_SPEC。GET と DELETE
+        は名前の形を確かめない。
+      schema:
+        type: string
+    get:
+      operationId: getEgressResource
+      tags:
+      - egress
+      summary: egress 資源を一つ見る
+      x-towa-scope: operator
+      responses:
+        '200':
+          description: 資源。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EgressResource'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+          description: NOT_FOUND（知らない kind、またはその名前の資源がない）。
+        '500':
+          $ref: '#/components/responses/Error'
+    put:
+      operationId: putEgressResource
+      tags:
+      - egress
+      summary: egress 資源を丸ごと書く（作成または置き換え）
+      x-towa-scope: operator
+      description: '本文は kanata の設定でのその資源の JSON（オブジェクト）で、そのまま保存する。
+
+        書く前に egress の版を上げ、組み立てた設定全体（とノードごとの設定）を kanata のライブラリーで検証する。
+
+        シークレットの値が届く宛先が増える変更は `confirm_reach_growth=true` がなければ 409 REACH_GROWTH。
+
+        作成でも置き換えでも 200 を返す。
+
+        '
+      parameters:
+      - name: confirm_reach_growth
+        in: query
+        required: false
+        description: シークレットの届く宛先が増えることを承知で書く。既定は false。
+        schema:
+          type: boolean
+          default: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+              - $ref: '#/components/schemas/EgressSecretSourceBody'
+              - $ref: '#/components/schemas/EgressRulesetBody'
+              - $ref: '#/components/schemas/EgressProfileBody'
+              description: kind に応じた kanata の JSON。どれも JSON オブジェクトでなければならない（オブジェクトでなければ INVALID_SPEC、field
+                `body`）。
+      responses:
+        '200':
+          description: 書いた資源と、上げた egress の版。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EgressResourceWritten'
+        '400':
+          $ref: '#/components/responses/Error'
+          description: 'INVALID_SPEC（名前の形、本文がオブジェクトでない、profile に `secrets` がある）、
+
+            または EGRESS_INVALID（kanata が設定を読めない、または検証が拒んだ。`issues` に kanata の問題の一覧、ノードごとの検証で拒まれたら `node`）。
+
+            '
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+          description: NOT_FOUND（知らない kind）。
+        '409':
+          $ref: '#/components/responses/Error'
+          description: 'REACH_GROWTH（シークレットの届く宛先が増え、confirm_reach_growth がない。`reach_growth` に増える分）、
+
+            または FAILED_PRECONDITION（外の broker が登録された secret source を `grpc` 以外の type に変えようとした）。
+
+            '
+        '500':
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteEgressResource
+      tags:
+      - egress
+      summary: egress 資源を消す
+      x-towa-scope: operator
+      description: 'egress の版を上げ、消したあとの設定を検証してから消す（宛先が増えるかどうかは確かめない）。
+
+        profile は、それを既定とする project があれば消せない。
+
+        secret source は、外の broker が登録されているか、取り消されていない Credential が使っていれば消せない。
+
+        ruleset は、取り消されていない Credential がその slot（`<ruleset>.*`）を指していれば消せない。
+
+        '
+      responses:
+        '204':
+          description: 消した。
+        '400':
+          $ref: '#/components/responses/Error'
+          description: EGRESS_INVALID（消すと設定が kanata の検証を通らない。例えば machine や profile がまだ参照している）。
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+          description: NOT_FOUND（知らない kind、またはその名前の資源がない）。
+        '409':
+          $ref: '#/components/responses/Error'
+          description: 'FAILED_PRECONDITION：project の既定の profile（`project` にその ID）、
+
+            Credential が参照している（`credential` にその ID）、外の broker が登録された secret source。
+
+            '
+        '500':
+          $ref: '#/components/responses/Error'
+  /v1/events:
+    get:
+      operationId: listEvents
+      tags:
+      - events
+      summary: イベントを番号（cursor）で読む
+      description: '呼び出し元が読めるのは、見られるプロジェクトのイベントと、運用者ならプロジェクトのないイベント
+
+        （主体、ノードなど）。機械のトークンは、その機械と子孫の機械のイベントだけ。
+
+        読めないイベントは飛ばし、`limit` 件たまるか終わりまで読む。
+
+        `machine` を付けると、その機械（subject）のイベントだけを返し、`after` がなければ最新の `limit` 件を返す。
+
+        '
+      x-towa-scope: machines:read
+      parameters:
+      - $ref: '#/components/parameters/EventsAfter'
+      - $ref: '#/components/parameters/EventsProject'
+      - name: limit
+        in: query
+        required: false
+        description: 最大件数。既定 100。1 から 1000 に切り詰める（範囲外でも誤りにしない）。
+        schema:
+          type: integer
+          format: int64
+          default: 100
+      - name: machine
+        in: query
+        required: false
+        description: この機械（ID か名前）のイベントだけ。呼び出し元が読める機械でなければ 404。
+        schema:
+          type: string
+      responses:
+        '200':
+          description: イベントと、次に `after` に渡す番号。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventPage'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/events/stream:
+    get:
+      operationId: streamEvents
+      tags:
+      - events
+      summary: イベントを Server-Sent Events で読み続ける
+      description: '`Last-Event-ID`（なければ `after`、それもなければ 0）より後のイベントを送り、その後は書かれるたびに送る。
+
+        読めるイベントの範囲は GET /v1/events と同じで、メンバーシップの変化に追従する（10 秒ごとにも見直す）。
+
+        トークンが使えなくなる（取り消し、期限切れ、主体の無効化）と、10 秒以内に終わる。
+
+
+        各フレーム：
+
+        - `id`: イベントの番号（seq）。再接続では `Last-Event-ID` に渡す。
+
+        - `event`: イベントの kind（EventKind）。
+
+        - `data`: `Event` の JSON（一行）。
+
+
+        15 秒ごとに keep-alive のコメント行を送る。
+
+        '
+      x-towa-scope: machines:read
+      parameters:
+      - name: Last-Event-ID
+        in: header
+        required: false
+        description: 最後に受け取ったイベントの番号。`after` より優先する。整数でなければ INVALID_SPEC。
+        schema:
+          type: string
+          pattern: ^\s*-?[0-9]+\s*$
+      - $ref: '#/components/parameters/EventsAfter'
+      - $ref: '#/components/parameters/EventsProject'
+      responses:
+        '200':
+          description: SSE のストリーム。各フレームの data は `Event`（x-towa-sse-data を見よ）。
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: '`id: <seq>` / `event: <kind>` / `data: <Event の JSON>` のフレームの並び。'
+              x-towa-sse-data:
+                $ref: '#/components/schemas/Event'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/grants/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: grant の ID（`grt_...`）。
+      schema:
+        type: string
+    delete:
+      operationId: revokeEgressGrant
+      tags:
+      - grants
+      summary: grant を取り消す
+      x-towa-scope: egress:grant
+      description: grant の project での egress:grant（admin）。すでに取り消されていても 204（egress の版はそれでも上がる）。
+      responses:
+        '204':
+          description: 取り消した（またはすでに取り消されていた）。
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+          description: NOT_FOUND（ない、またはその project の admin でない）。
+        '500':
+          $ref: '#/components/responses/Error'
+  /v1/images/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Image の ID（`img_...`）。名前では引けない。
+      schema:
+        type: string
+    get:
+      operationId: getImage
+      tags:
+      - images
+      summary: Image を読む
+      x-towa-scope: machines:read
+      responses:
+        '200':
+          description: Image。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Image'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteImage
+      tags:
+      - images
+      summary: Image を消す
+      description: 'ready か failed の Image を `deleting` にし、削除の操作（`delete_image`）を始める。応答は `202` と操作。
+
+        Template（タグに従わないもの）、忘れられていないマシン、タグが使っていれば `409`。
+
+        '
+      x-towa-scope: images:write
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          description: 始めた削除の操作。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OperationAccepted'
+        '400':
+          description: Idempotency-Key がない。
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: '`FAILED_PRECONDITION`（Image が ready でも failed でもない、使われている）、`IDEMPOTENCY_MISMATCH`。'
+          $ref: '#/components/responses/Error'
+  /v1/leases/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Lease の ID（`lse_...`）。
+      schema:
+        type: string
+    put:
+      operationId: renewLease
+      tags:
+      - sessions
+      summary: Lease を延ばす
+      description: 期限を今から `ttl_secs` 後にする。もう切れた Lease は `409`（新しく作る）。
+      x-towa-scope: machines:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LeaseRenew'
+      responses:
+        '200':
+          description: 延ばした Lease。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Lease'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          description: Lease がない（その間に外されたときも）、またはそのマシンを変えられない。
+          $ref: '#/components/responses/Error'
+        '409':
+          description: '`FAILED_PRECONDITION`：Lease が切れている。'
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: releaseLease
+      tags:
+      - sessions
+      summary: Lease を外す
+      description: マシンの idle の時間は、Lease が切れるはずだった時でなく今から数える。
+      x-towa-scope: machines:write
+      responses:
+        '204':
+          description: 外した。
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/logins:
+    post:
+      operationId: startLogin
+      tags:
+      - logins
+      summary: OAuth App のデバイスフローでのログインを始める
+      description: "OAuth App にデバイスコードを求め、利用者が入力するコードと入力先を返す。完了は towa-api の常駐処理が\n行い、Credential を作る（`credential`\
+        \ を指定したときはその値を入れ替える）。\n- `project` を付けると、そのプロジェクトと共有する Credential になる（そのプロジェクトの管理者だけ。\n  メンバーには\
+        \ 403、見えない者には 404）。\n- `credential` を付けると、同じ OAuth App のログインで作った Credential のログインのやり直し\n  （その持ち主か運用者だけ。共有のものはプロジェクトの管理者でもあること）。`project`\
+        \ とは同時に使えない。\n- 一つの authority が同時に待てるログインは 5 まで（超えると 409）。\n- towa-broker が設定されていなければ 400 UNSUPPORTED（スコープより先に確かめる）。\n\
+        機械のトークンからは呼べない。\n"
+      x-towa-scope: credentials:write
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartLoginRequest'
+      responses:
+        '201':
+          description: 始めたログイン（state は pending）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Login'
+        '400':
+          description: INVALID_SPEC か UNSUPPORTED（towa-broker がない）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: 'FAILED_PRECONDITION（待っているログインが上限：`error.pending` にその数。Credential が取り消し済み。
+
+            Credential の slot が OAuth App のものと違う）か IDEMPOTENCY_MISMATCH。
+
+            '
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '502':
+          description: UPSTREAM_FAILED（OAuth App のデバイス認可エンドポイントが断った、または答えなかった。断ったときは `error.error` にその誤りのコード）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+  /v1/logins/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: ログインの ID（`lgn_...`）。
+      schema:
+        type: string
+    get:
+      operationId: getLogin
+      tags:
+      - logins
+      summary: ログインを読む
+      description: 始めた authority と運用者だけ。ほかには 404。機械のトークンからは呼べない。
+      x-towa-scope: none
+      responses:
+        '200':
+          description: ログイン。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Login'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/machines/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: マシンの ID（`mch_...`）。名前では引けない。
+      schema:
+        type: string
+    get:
+      operationId: getMachine
+      tags:
+      - machines
+      summary: マシンを読む
+      description: '忘れられたマシンも返す（`forgotten: true`）。'
+      x-towa-scope: machines:read
+      responses:
+        '200':
+          description: マシン。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Machine'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: changeMachine
+      tags:
+      - machines
+      summary: 望む状態、restore_policy、idle_suspend_secs を変える
+      description: '変えられるのは `desired_state`、`restore_policy`、`idle_suspend_secs` だけで、ほかの鍵は `400`。
+
+        省いた欄は変えない。`desired_state` か `restore_policy` が変われば `generation` が 1 上がる（`machine.desired`）。
+
+        `idle_suspend_secs` は towa-api だけの値で、`generation` を変えない。
+
+        `desired_state: deleted` にすると、そのマシンが作ったマシン（とその子孫）の削除も求める（できないものは残す）。
+
+        マシンの共有の一覧に入っていない呼び出し元は、マシンを読めれば `403`、読めなければ `404`。
+
+        '
+      x-towa-scope: machines:write
+      parameters:
+      - name: If-Match
+        in: header
+        required: false
+        description: この generation のときだけ変える（引用符はあってもよい）。違えば `412`（`GENERATION_MISMATCH`）。
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MachineChange'
+      responses:
+        '200':
+          description: 変えた後のマシン。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Machine'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: '`UNSUPPORTED`（クラスが suspend できないのに suspended や idle_suspend_secs を求めた）、
+
+            `FAILED_PRECONDITION`（削除中のマシンを deleted 以外にする、commit 中）、
+
+            `GENERATION_MISMATCH`（同時に別の変更があった。やり直す）。
+
+            '
+          $ref: '#/components/responses/Error'
+        '412':
+          description: '`If-Match` の generation が今のものと違う（`GENERATION_MISMATCH`、今の `generation` を添える）。'
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteMachine
+      tags:
+      - machines
+      summary: マシンの削除を求める
+      description: '望む状態を `deleted` にする（`PATCH` の `desired_state: deleted` と同じ）。応答は `202` とマシン。
+
+        実体はノードが消し、消し終えると忘れられる。プロジェクトの admin は、共有の一覧に入っていなくても消せる。
+
+        マシンが作ったマシンとその子孫の削除も求める。マシン自身のトークンと、それに結んだ Credential は失効する。
+
+        '
+      x-towa-scope: machines:write
+      parameters:
+      - name: If-Match
+        in: header
+        required: false
+        description: この generation のときだけ変える（引用符はあってもよい）。違えば `412`（`GENERATION_MISMATCH`）。
+        schema:
+          type: string
+      responses:
+        '202':
+          description: 削除を求めた後のマシン。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Machine'
+        '400':
+          description: '`If-Match` が数でない。'
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: '`FAILED_PRECONDITION`（commit 中）、`GENERATION_MISMATCH`（同時に別の変更があった）。'
+          $ref: '#/components/responses/Error'
+        '412':
+          $ref: '#/components/responses/Error'
+  /v1/machines/{id}/commit:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: マシンの ID（`mch_...`）。名前では引けない。
+      schema:
+        type: string
+    post:
+      operationId: commitMachine
+      tags:
+      - images
+      summary: stopped のマシンのディスクから Image を作る
+      description: '望む状態が `stopped` で、ノードがその世代で stopped と報告しているマシンのディスクから Image を作る操作（`commit_image`）を始める。
+
+        応答は `202` と、`importing` の Image と操作。Image が ready か failed になるまで、マシンの望む状態と restore_policy は変えられない。
+
+        `tag` を付けると、Image が ready になったときに、そのタグが commit を受けた時点と同じ Image を指していれば付け替える。
+
+        `images:write` と `machines:exec` の両方が要り（マシンの中身を読むことになるため）、マシンの共有の一覧に入っている必要がある。
+
+        '
+      x-towa-scope:
+      - machines:exec
+      - images:write
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommitRequest'
+      responses:
+        '202':
+          description: 作り始めた Image と操作。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImageWithOperation'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: '`FAILED_PRECONDITION`（マシンが stopped でない）、`UNSUPPORTED`（ノードが commit できない、`user`
+            を扱えない）、
+
+            `ALREADY_EXISTS`（同じ名前の Image）、`IDEMPOTENCY_MISMATCH`。
+
+            '
+          $ref: '#/components/responses/Error'
+  /v1/machines/{id}/connect:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: マシンの ID（`mch_...`）。名前では引けない。
+      schema:
+        type: string
+    post:
+      operationId: connectMachine
+      tags:
+      - sessions
+      summary: データプレーンのトークンを得る
+      description: 'マシンのノードのデータプレーンに入るためのトークン（60 秒有効）と、その場所を返す。冪等ではない（応答は資格情報で、どこにも残さない）。
+
+        要るスコープは `ops` による：`port` だけなら `machines:port`（`machines:exec` も含む）、ほかは `machines:exec`。
+
+        どちらでもマシンの共有の一覧に入っている必要がある。
+
+        connect はマシンを使ったことになり、idle の時間を数え直す。suspended のマシンは `409`（つなぐのでなく、望む状態を running にして戻す）。
+
+        '
+      x-towa-scope: machines:exec
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConnectRequest'
+      responses:
+        '200':
+          description: トークンと場所。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          description: マシンがない、見えない、または忘れられた。
+          $ref: '#/components/responses/Error'
+        '409':
+          description: '`FAILED_PRECONDITION`：towa-api に data_signing_key_file がない、ノードがデータプレーンを報告していない、マシンが
+            suspended。
+
+            '
+          $ref: '#/components/responses/Error'
+  /v1/machines/{id}/egress:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: machine の ID。
+      schema:
+        type: string
+    get:
+      operationId: getMachineEgress
+      tags:
+      - egress
+      summary: machine の egress 欄、有効な grant、ノードに送る形を見る
+      x-towa-scope: machines:read
+      responses:
+        '200':
+          description: machine の egress。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachineEgress'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+    put:
+      operationId: putMachineEgress
+      tags:
+      - egress
+      summary: machine の egress 欄を置き換える
+      x-towa-scope: machines:write
+      description: 'machine の generation は変わらない（欄は kanata の設定の一部）。egress の版を上げ、ADR 5 の割り当ての規則と kanata
+        の検証を通してから書く
+
+        （シークレットの届く宛先が増えるかどうかは確かめない）。
+
+        本文が null なら profile だけの欄（project の既定の profile）になる。
+
+        machine を操作できる者（shared_with）でなければならない。
+
+        '
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+              - $ref: '#/components/schemas/MachineEgressFieldsInput'
+              - type: 'null'
+      responses:
+        '200':
+          description: 書いた欄（profile は補った後のもの）と、上げた egress の版。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachineEgressWritten'
+        '400':
+          $ref: '#/components/responses/Error'
+          description: 'INVALID_SPEC（field `egress`：欄の形が違う・知らない欄、`egress.profile`：profile がなく project
+            に既定もない・知らない profile、
+
+            `egress.rulesets`：知らない ruleset・重複、`egress.credentials`：使えない Credential・slot の違い・ruleset が
+            machine にない・
+
+            他人の個人の Credential を新たに割り当てた・他の machine のトークン・同じ source と ref の grpc Credential が二つ）、
+
+            または EGRESS_INVALID（kanata の検証が拒んだ。`issues`、`node`）。
+
+            '
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+          description: PERMISSION_DENIED（scope がない、または machine が呼び手と共有されていない）。
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+          description: FAILED_PRECONDITION（machine に egress の network がない、または消された）。
+        '500':
+          $ref: '#/components/responses/Error'
+  /v1/machines/{id}/egress/grants:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: machine の ID。
+      schema:
+        type: string
+    post:
+      operationId: createEgressGrant
+      tags:
+      - grants
+      summary: machine に grant（allow だけの規則）を足す
+      x-towa-scope: egress:grant
+      description: 'project の admin の操作。`expires_ms` までか、なければ machine が消えるまで効く。期限はノードが外す。
+
+        egress の版を上げ、kanata の検証を通してから書く（宛先が増えるかどうかは確かめない）。
+
+        machine の shared_with は問わない。
+
+        '
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EgressGrantCreate'
+      responses:
+        '201':
+          description: 作った grant。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EgressGrant'
+        '400':
+          $ref: '#/components/responses/Error'
+          description: 'INVALID_SPEC（`allow` が空でない {hosts, ports} の並びでない、hosts と ports 以外の欄、hosts が空、
+
+            `expires_ms` が未来の UNIX ミリ秒でない、Idempotency-Key がない）、または EGRESS_INVALID（kanata の検証が拒んだ）。
+
+            '
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+          description: FAILED_PRECONDITION（machine に egress の network がない、または消された）、または IDEMPOTENCY_MISMATCH。
+        '500':
+          $ref: '#/components/responses/Error'
+  /v1/machines/{id}/leases:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: マシンの ID（`mch_...`）。名前では引けない。
+      schema:
+        type: string
+    post:
+      operationId: createLease
+      tags:
+      - sessions
+      summary: Lease を作る
+      description: '「このマシンは使われている」という印を、`ttl_secs` の間か外すまで付ける。Lease のあるマシンは idle で suspend されない。
+
+        '
+      x-towa-scope: machines:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LeaseCreate'
+      responses:
+        '201':
+          description: 作った Lease。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Lease'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          description: マシンがない、見えない、または忘れられた。
+          $ref: '#/components/responses/Error'
+    get:
+      operationId: listLeases
+      tags:
+      - sessions
+      summary: マシンの切れていない Lease の一覧
+      description: 読んだ時点で期限の来ていないものだけを作った順に返す（期限切れを掃除するものはない）。
+      x-towa-scope: machines:read
+      responses:
+        '200':
+          description: Lease の一覧。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaseList'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/machines/{id}/shared-with:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: マシンの ID（`mch_...`）。名前では引けない。
+      schema:
+        type: string
+    put:
+      operationId: putMachineSharedWith
+      tags:
+      - machines
+      summary: 根のマシンの共有の一覧を置き換える
+      description: '根のマシン（`parent` のないもの）の一覧を丸ごと置き換え、木のマシンすべてに書く（docs/design/sharing.md）。
+
+        egress の Principal を権限の元とするトークンか運用者だけが呼べ、マシンのトークンは `403`。
+
+        子のマシンは `400`。空でない一覧を空にする変更は `409`。一覧が木を共有にするのに、木のマシンが個人の
+
+        Credential を結んでいれば `409`（`FAILED_PRECONDITION`、`bound` に machine、slot、credential を並べる）。
+
+        同じ一覧なら何も変えず、イベントも出さない。変えれば木のマシンごとに `machine.shared_with_changed`。
+
+        '
+      x-towa-scope: machines:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MachineSharedWithPut'
+      responses:
+        '200':
+          description: 根のマシン。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Machine'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+  /v1/nodes:
+    post:
+      operationId: createNode
+      tags:
+      - nodes
+      summary: ノードを登録する（運用者）
+      description: ノードは最初に応答したときに node_id と hello が入る。
+      x-towa-scope: operator
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateNodeRequest'
+      responses:
+        '201':
+          description: 登録したノード（egress と denials はない。GET の形とは違う）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedNode'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: ALREADY_EXISTS（同じ名前のノードがある）か IDEMPOTENCY_MISMATCH。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+    get:
+      operationId: listNodes
+      tags:
+      - nodes
+      summary: ノードの一覧（運用者）
+      x-towa-scope: operator
+      responses:
+        '200':
+          description: ノード（登録順）。
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - nodes
+                properties:
+                  nodes:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Node'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+  /v1/nodes/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: ノードの ID か名前。
+      schema:
+        type: string
+    get:
+      operationId: getNode
+      tags:
+      - nodes
+      summary: ノードを読む（運用者）
+      x-towa-scope: operator
+      responses:
+        '200':
+          description: ノード。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Node'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/oauth-apps:
+    get:
+      operationId: listOauthApps
+      tags:
+      - oauth-apps
+      summary: ログインに使える OAuth App の一覧
+      description: credentials:write を持つトークンか運用者が読める。
+      x-towa-scope: credentials:write
+      responses:
+        '200':
+          description: OAuth App（名前の順）。
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - oauth_apps
+                properties:
+                  oauth_apps:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/OauthApp'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+  /v1/oauth-apps/{name}:
+    parameters:
+    - name: name
+      in: path
+      required: true
+      description: OAuth App の名前（PUT では 1 から 63 文字の a-z、0-9、-）。
+      schema:
+        type: string
+    get:
+      operationId: getOauthApp
+      tags:
+      - oauth-apps
+      summary: OAuth App を読む
+      description: credentials:write を持つトークンか運用者が読める。
+      x-towa-scope: credentials:write
+      responses:
+        '200':
+          description: OAuth App。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OauthApp'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+    put:
+      operationId: putOauthApp
+      tags:
+      - oauth-apps
+      summary: OAuth App を丸ごと書く（運用者）
+      description: '作るときも変えるときも 200。slot と field は egress の ruleset に照らして確かめる
+
+        （slot に fields があれば field はそのうちの一つ、なければ field は書かない）。
+
+        ログイン（進行中のもの、または Credential のログイン）が使っている間は slot と field を変えられない（409）。
+
+        クライアントの秘密は持たない（デバイスフロー）。
+
+        '
+      x-towa-scope: operator
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PutOauthAppRequest'
+      responses:
+        '200':
+          description: 書いた後の OAuth App。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OauthApp'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: FAILED_PRECONDITION（ログインが使っている。`error.used_by` にその Credential かログインの ID）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+    delete:
+      operationId: deleteOauthApp
+      tags:
+      - oauth-apps
+      summary: OAuth App を消す（運用者）
+      description: ログインが使っている間は消せない（409）。
+      x-towa-scope: operator
+      responses:
+        '204':
+          description: 消した。
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: FAILED_PRECONDITION（ログインが使っている。`error.used_by` にその Credential かログインの ID）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+  /v1/operations/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: 操作の ID（`op_...`）。
+      schema:
+        type: string
+    get:
+      operationId: getOperation
+      tags:
+      - operations
+      summary: 操作を読む
+      description: 取り込み、削除、commit の進み具合を見る。`state` が `pending` の間は `finished_ms` が null。
+      x-towa-scope: machines:read
+      responses:
+        '200':
+          description: 操作。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Operation'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/principals:
+    post:
+      operationId: createPrincipal
+      tags:
+      - principals
+      summary: 主体を作り、その最初のトークンを返す（運用者）
+      description: '冪等ではない（答えにトークンの秘密があり、保存しないため）。`operator: true` は、
+
+        プロジェクトに絞られず期限もないトークンからだけ作れる。
+
+        '
+      x-towa-scope: operator
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePrincipalRequest'
+      responses:
+        '201':
+          description: 作った主体と、その最初のトークン（秘密はこの答えにだけ）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedPrincipal'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: ALREADY_EXISTS（同じ名前の主体がある）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+  /v1/principals/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: 主体の ID か名前。自分（トークンの authority か holder）の ID でなければ運用者だけ。
+      schema:
+        type: string
+    get:
+      operationId: getPrincipal
+      tags:
+      - principals
+      summary: 主体を読む
+      description: '自分自身の主体（authority か holder の ID と完全に一致するとき）は誰でも読める。
+
+        それ以外（名前での指定を含む）は運用者だけ。
+
+        '
+      x-towa-scope: none
+      responses:
+        '200':
+          description: 主体。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Principal'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/projects:
+    post:
+      operationId: createProject
+      tags:
+      - projects
+      summary: プロジェクトを作る（運用者）
+      x-towa-scope: operator
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateProjectRequest'
+      responses:
+        '201':
+          description: 作ったプロジェクト（id と name だけ。GET の形とは違う）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectRef'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: ALREADY_EXISTS（同じ名前のプロジェクトがある）か IDEMPOTENCY_MISMATCH。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+    get:
+      operationId: listProjects
+      tags:
+      - projects
+      summary: 呼び出し元が見られるプロジェクト
+      x-towa-scope: machines:read
+      responses:
+        '200':
+          description: プロジェクトの一覧（id と name だけ）。
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - projects
+                properties:
+                  projects:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProjectRef'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+  /v1/projects/{project}:
+    parameters:
+    - $ref: '#/components/parameters/ProjectPath'
+    get:
+      operationId: getProject
+      tags:
+      - projects
+      summary: プロジェクトを読む
+      x-towa-scope: machines:read
+      responses:
+        '200':
+          description: プロジェクト。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateProject
+      tags:
+      - projects
+      summary: プロジェクトの default_profile を変える
+      description: '変えられるのは `default_profile` だけで、ほかのキーは INVALID_SPEC。
+
+        `default_profile` を省くと null（なし）を書く：`{}` は既定のプロファイルを外す。
+
+        変えても、すでにあるマシンには及ばない。
+
+        '
+      x-towa-scope: projects:admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateProjectRequest'
+      responses:
+        '200':
+          description: 変えた後のプロジェクト。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/projects/{project}/image-tags:
+    parameters:
+    - name: project
+      in: path
+      required: true
+      description: プロジェクトの ID か名前。
+      schema:
+        type: string
+    get:
+      operationId: listImageTags
+      tags:
+      - images
+      summary: プロジェクトのタグの一覧
+      description: タグの名前の順。
+      x-towa-scope: machines:read
+      responses:
+        '200':
+          description: タグの一覧。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImageTagList'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/projects/{project}/image-tags/{tag}:
+    parameters:
+    - name: project
+      in: path
+      required: true
+      description: プロジェクトの ID か名前。
+      schema:
+        type: string
+    - name: tag
+      in: path
+      required: true
+      description: タグ（名前と同じ形：a-z、0-9、- の 1 から 63 文字、- で始まらない）。
+      schema:
+        type: string
+    put:
+      operationId: putImageTag
+      tags:
+      - images
+      summary: タグを Image に付ける、付け替える
+      description: ready の Image だけに付けられる。応答は `200` とタグ（作ったときも）。
+      x-towa-scope: images:write
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImageTagPut'
+      responses:
+        '200':
+          description: タグ。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImageTag'
+        '400':
+          description: タグの形の誤り、プロジェクトにない Image。
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: '`IMAGE_NOT_FOUND`（Image が ready でない）、`IDEMPOTENCY_MISMATCH`。'
+          $ref: '#/components/responses/Error'
+    get:
+      operationId: getImageTag
+      tags:
+      - images
+      summary: タグを読む
+      x-towa-scope: machines:read
+      responses:
+        '200':
+          description: タグ。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImageTag'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteImageTag
+      tags:
+      - images
+      summary: タグを外す
+      description: 応答は `200` と、外したタグとそれが指していた Image。
+      x-towa-scope: images:write
+      responses:
+        '200':
+          description: 外したタグ。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImageTagDeleted'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/projects/{project}/images:
+    parameters:
+    - name: project
+      in: path
+      required: true
+      description: プロジェクトの ID か名前。
+      schema:
+        type: string
+    post:
+      operationId: importImage
+      tags:
+      - images
+      summary: OCI イメージを取り込む
+      description: '運用者が許したレジストリ（registries）からだけ取り込める。ほかは `403`（`registry` を添える）。
+
+        Image は、報告（Hello）のあるノードのうち最も古く登録したものに置く（段階 1c はノード一つ）。応答は `202` と、`importing` の Image と操作（`import_image`）。
+
+        '
+      x-towa-scope: images:write
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImageImport'
+      responses:
+        '202':
+          description: 取り込み始めた Image と操作。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImageWithOperation'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          description: スコープが足りない、またはレジストリが許されていない。
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: '`ALREADY_EXISTS`（同じ名前）、`FAILED_PRECONDITION`（報告したノードがない）、
+
+            `UNSUPPORTED`（ノードが `user` を扱えない）、`IDEMPOTENCY_MISMATCH`。
+
+            '
+          $ref: '#/components/responses/Error'
+    get:
+      operationId: listImages
+      tags:
+      - images
+      summary: プロジェクトの Image の一覧
+      description: 作った順。`deleted` の Image も含む。
+      x-towa-scope: machines:read
+      responses:
+        '200':
+          description: Image の一覧。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImageList'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/projects/{project}/machines:
+    parameters:
+    - name: project
+      in: path
+      required: true
+      description: プロジェクトの ID か名前。
+      schema:
+        type: string
+    post:
+      operationId: createMachine
+      tags:
+      - machines
+      summary: マシンを作る
+      description: "Template からマシンを作る。望む状態と generation 1 で行を書き、制御ループがノードに宣言する。\n応答はマシン（`201`）。同じ Idempotency-Key\
+        \ の再送には最初の応答を返す。\n\n- Template の `network` が `egress` なら、egress の欄（`egress`）を決める。省くとプロジェクトの既定のプロファイル。\n\
+        \  `none` の Template に `egress` を送ると `400`。\n- `spawn` を付けると、マシン自身のトークンを作り（towa-broker の `machine_token_slot`\
+        \ に入れる Credential として）、\n  そのマシンが子を作れるようにする（ADR 6）。`machines:exec` も要り、egress のある Template でなければならない。\n\
+        - マシンのトークンで呼ぶと、そのマシンの子を作る。親の `spawn` の範囲（クラス、Template、子の数、大きさ、深さ）と、\n  親の egress（同じプロファイル、親の持つルールセットと\
+        \ Credential だけ）を超えると `403`。\n  `egress` を省くと親のプロファイル、`egress` にプロファイルがなければ親のものを入れる。\n  `shared_with`\
+        \ は送れず（`400`）、根の一覧に従う。\n- ノードは Template の Image が置かれたノード。容量が足りなければ `409`（`NO_CAPACITY`）。\n"
+      x-towa-scope: machines:write
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MachineCreate'
+      responses:
+        '201':
+          description: 作ったマシン。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Machine'
+        '400':
+          description: '`INVALID_SPEC`（欄の誤り、プロジェクトにない Template、egress の参照の誤りなど）、
+
+            `EGRESS_INVALID`（kanata の検証が断った）、`UNSUPPORTED`（towa-broker に `machine_token_slot` がない。
+
+            または Image を guest が書いていて、クラスがそれを取らない。`field` は template）。
+
+            '
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          description: スコープが足りない、またはマシンのトークンで親の spawn の範囲を超えた。
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: '`ALREADY_EXISTS`（同じ名前）、`IMAGE_NOT_FOUND`（Image が ready でない、Template のタグが何も指さない）、
+
+            `UNSUPPORTED`（ノードがそのクラス、egress、suspend を持たない）、
+
+            `NO_CAPACITY`、`IDEMPOTENCY_MISMATCH`。
+
+            '
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+    get:
+      operationId: listMachines
+      tags:
+      - machines
+      summary: プロジェクトのマシンの一覧
+      description: '忘れられていない（`forgotten` でない）マシンを作った順に返す。マシンのトークンでは、自分の子孫だけ。
+
+        '
+      x-towa-scope: machines:read
+      responses:
+        '200':
+          description: マシンの一覧。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachineList'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/projects/{project}/members:
+    parameters:
+    - $ref: '#/components/parameters/ProjectPath'
+    get:
+      operationId: listProjectMembers
+      tags:
+      - projects
+      summary: プロジェクトのメンバー
+      x-towa-scope: machines:read
+      responses:
+        '200':
+          description: メンバーの一覧（principal の順）。
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - members
+                properties:
+                  members:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProjectMember'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/projects/{project}/members/{principal}:
+    parameters:
+    - $ref: '#/components/parameters/ProjectPath'
+    - name: principal
+      in: path
+      required: true
+      description: 主体の ID か名前。
+      schema:
+        type: string
+    put:
+      operationId: setProjectMember
+      tags:
+      - projects
+      summary: メンバーの役割を決める（いなければ加える）
+      description: '状態を書くだけなので冪等鍵は要らない。加えたときも変えたときも 200。
+
+        機械の主体はメンバーになれない（404）。
+
+        '
+      x-towa-scope: projects:admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetProjectMemberRequest'
+      responses:
+        '200':
+          description: 書いたメンバー（principal は ID）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectMember'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: removeProjectMember
+      tags:
+      - projects
+      summary: メンバーを外す
+      x-towa-scope: projects:admin
+      responses:
+        '204':
+          description: 外した。
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/projects/{project}/operations:
+    parameters:
+    - name: project
+      in: path
+      required: true
+      description: プロジェクトの ID か名前。
+      schema:
+        type: string
+    get:
+      operationId: listOperations
+      tags:
+      - operations
+      summary: プロジェクトの操作の一覧
+      description: 作った順。終わったものも含む。
+      x-towa-scope: machines:read
+      responses:
+        '200':
+          description: 操作の一覧。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OperationList'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/projects/{project}/templates:
+    parameters:
+    - name: project
+      in: path
+      required: true
+      description: プロジェクトの ID か名前。
+      schema:
+        type: string
+    post:
+      operationId: createTemplate
+      tags:
+      - images
+      summary: Template を作る
+      description: 'Image（ID か名前）か、タグ（`image_tag`）のどちらか一つを指す。タグに従う Template から作るマシンは、そのときタグが指す Image を取る。
+
+        Image は ready、importing、failed のどれでもよい（削除中、削除済みは `400`）。
+
+        Image のノードがその runtime class（`network: egress` ならその egress も）を持たなければ `400`（`UNSUPPORTED`）。
+
+        '
+      x-towa-scope: images:write
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TemplateCreate'
+      responses:
+        '201':
+          description: 作った Template。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Template'
+        '400':
+          description: '`INVALID_SPEC`、`UNSUPPORTED`（`field` に runtime_class か network）。'
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: '`ALREADY_EXISTS`（同じ名前）、`IDEMPOTENCY_MISMATCH`。'
+          $ref: '#/components/responses/Error'
+    get:
+      operationId: listTemplates
+      tags:
+      - images
+      summary: プロジェクトの Template の一覧
+      description: 作った順。
+      x-towa-scope: machines:read
+      responses:
+        '200':
+          description: Template の一覧。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TemplateList'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/projects/{project}/webhooks:
+    parameters:
+    - $ref: '#/components/parameters/ProjectPath'
+    post:
+      operationId: createWebhook
+      tags:
+      - webhooks
+      summary: プロジェクトのイベントを送る Webhook を作る
+      description: '作った時点より後のイベントを送る。呼び出し元はプロジェクトの管理者で、かつイベントを読める
+
+        （machines:read）こと。署名の秘密（`secret`）はこの答えにだけあり、同じ冪等鍵での再送の答えにはない。
+
+        '
+      x-towa-scope: projects:admin
+      x-towa-scopes-also:
+      - machines:read
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateWebhookRequest'
+      responses:
+        '201':
+          description: 作った Webhook と、初回の答えなら署名の秘密。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedWebhook'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: IDEMPOTENCY_MISMATCH。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+    get:
+      operationId: listWebhooks
+      tags:
+      - webhooks
+      summary: プロジェクトの Webhook
+      x-towa-scope: projects:admin
+      responses:
+        '200':
+          description: Webhook（作った順）。
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - webhooks
+                properties:
+                  webhooks:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Webhook'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/registries:
+    get:
+      operationId: listRegistries
+      tags:
+      - nodes
+      summary: イメージを取り込んでよいレジストリのホスト
+      x-towa-scope: machines:read
+      responses:
+        '200':
+          description: ホストの一覧（名前の順、小文字）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegistryList'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+  /v1/registries/{host}:
+    parameters:
+    - name: host
+      in: path
+      required: true
+      description: レジストリのホスト名。ポートがあれば付ける（例：`docker.io`、`ghcr.io`、`registry.example:5000`）。小文字にして扱う。
+      schema:
+        type: string
+    put:
+      operationId: allowRegistry
+      tags:
+      - nodes
+      summary: レジストリを許す（運用者）
+      description: すでに許されていても 204（イベントは毎回書く）。
+      x-towa-scope: operator
+      responses:
+        '204':
+          description: 許した。
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: disallowRegistry
+      tags:
+      - nodes
+      summary: レジストリの許可を外す（運用者）
+      x-towa-scope: operator
+      responses:
+        '204':
+          description: 外した。
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/source-clients/{source}:
+    parameters:
+    - name: source
+      in: path
+      required: true
+      description: egress の secret source の名前（kanata の `grpc` 型のもの）。
+      schema:
+        type: string
+    get:
+      operationId: getSourceClient
+      tags:
+      - source-clients
+      summary: secret source を名乗れる外部ブローカーの登録を読む（運用者）
+      x-towa-scope: operator
+      responses:
+        '200':
+          description: 登録。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceClient'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+    put:
+      operationId: putSourceClient
+      tags:
+      - source-clients
+      summary: secret source の登録を丸ごと書く（運用者）
+      description: '作るときも変えるときも 200。書くたびに新しい世代になり、その source の開いている `Watch` を閉じる。
+
+        source は `grpc` 型の egress secret source で、towa-broker 自身の source ではないこと
+
+        （secret source がなければ 404）。names が空で unix も false の登録は書けない。
+
+        '
+      x-towa-scope: operator
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PutSourceClientRequest'
+      responses:
+        '200':
+          description: 書いた後の登録。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceClient'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteSourceClient
+      tags:
+      - source-clients
+      summary: secret source の登録を消す（運用者）
+      description: どのブローカーもその source を名乗れなくなり、開いている `Watch` は閉じる。
+      x-towa-scope: operator
+      responses:
+        '204':
+          description: 消した。
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/templates/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Template の ID（`tpl_...`）。名前では引けない。
+      schema:
+        type: string
+    get:
+      operationId: getTemplate
+      tags:
+      - images
+      summary: Template を読む
+      x-towa-scope: machines:read
+      responses:
+        '200':
+          description: Template。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Template'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteTemplate
+      tags:
+      - images
+      summary: Template を消す
+      description: マシンは作るときに要るものを写しているので、マシンがあっても消せる。
+      x-towa-scope: images:write
+      responses:
+        '204':
+          description: 消した。
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/tokens:
+    post:
+      operationId: createToken
+      tags:
+      - principals
+      summary: 呼び出し元のトークンから、絞ったトークンを作る
+      description: '冪等ではない（秘密は一度だけ見せ、保存しない）。scopes は呼び出し元が持つものだけ、
+
+        projects は呼び出し元の範囲の部分集合、期限は親より後にならない（親の期限で切られる）。
+
+        '
+      x-towa-scope: tokens:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTokenRequest'
+      responses:
+        '201':
+          description: 作ったトークン（秘密はこの答えにだけ）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssuedToken'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+    get:
+      operationId: listTokens
+      tags:
+      - principals
+      summary: 呼び出し元のトークンと、そこから作られたトークン（子孫すべて）
+      description: 呼び出し元のトークン自身を含み、取り消したものも含む。順序は木を深さ優先にたどった順。
+      x-towa-scope: none
+      responses:
+        '200':
+          description: トークンの一覧。
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - tokens
+                properties:
+                  tokens:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Token'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+  /v1/tokens/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: トークンの ID（`tok_...`）。
+      schema:
+        type: string
+    delete:
+      operationId: revokeToken
+      tags:
+      - principals
+      summary: トークンを取り消す（そこから作られたトークンもすべて使えなくなる）
+      description: 呼び出し元のトークンかその子孫だけ。運用者はどのトークンでも。届かないトークンは 404。
+      x-towa-scope: tokens:write
+      responses:
+        '204':
+          description: 取り消した。
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/webhooks/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Webhook の ID（`whk_...`）。
+      schema:
+        type: string
+    get:
+      operationId: getWebhook
+      tags:
+      - webhooks
+      summary: Webhook を読む
+      description: そのプロジェクトの管理者でなければ、ないものとして 404。
+      x-towa-scope: projects:admin
+      responses:
+        '200':
+          description: Webhook（秘密は含まない）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Webhook'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateWebhook
+      tags:
+      - webhooks
+      summary: Webhook の URL、kinds、説明、enabled を変える
+      description: '省いたもの（または null）は変えない。URL を変えるか enabled を書くと、試行の回数と失敗の記録を消し、
+
+        すぐに試す（止まっていたところからの未送のイベントも送る）。プロジェクトのイベントを読める
+
+        （machines:read）ことも要る。
+
+        '
+      x-towa-scope: projects:admin
+      x-towa-scopes-also:
+      - machines:read
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateWebhookRequest'
+      responses:
+        '200':
+          description: 変えた後の Webhook。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Webhook'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteWebhook
+      tags:
+      - webhooks
+      summary: Webhook を消す
+      x-towa-scope: projects:admin
+      responses:
+        '204':
+          description: 消した。
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+  /v1/whoami:
+    get:
+      operationId: whoami
+      tags:
+      - principals
+      summary: 要求を送ったトークンが誰のものか
+      description: 機械のトークンからも呼べる。
+      x-towa-scope: none
+      responses:
+        '200':
+          description: トークンの中身。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WhoAmI'
+        '401':
+          $ref: '#/components/responses/Error'
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: 作成の要求を一度だけ行うための鍵（1 から 200 文字）。同じ鍵で別の要求を送ると IDEMPOTENCY_MISMATCH。
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 200
+    ProjectPath:
+      name: project
+      in: path
+      required: true
+      description: プロジェクトの ID か名前。
+      schema:
+        type: string
+    EventsAfter:
+      name: after
+      in: query
+      required: false
+      description: この番号（seq）より後のイベントから。既定 0。
+      schema:
+        type: integer
+        format: int64
+    EventsProject:
+      name: project
+      in: query
+      required: false
+      description: このプロジェクト（ID か名前）のイベントだけ。プロジェクトのないイベントは含まない。
+      schema:
+        type: string
+  responses:
+    Error:
+      description: 誤り。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+  schemas:
+    ErrorKind:
+      type: string
+      enum:
+      - UNAUTHENTICATED
+      - PERMISSION_DENIED
+      - NOT_FOUND
+      - INVALID_SPEC
+      - ALREADY_EXISTS
+      - FAILED_PRECONDITION
+      - UNSUPPORTED
+      - NO_CAPACITY
+      - IMAGE_NOT_FOUND
+      - GENERATION_MISMATCH
+      - IDEMPOTENCY_MISMATCH
+      - EGRESS_INVALID
+      - REACH_GROWTH
+      - UPSTREAM_FAILED
+      - INTERNAL
+    ErrorBody:
+      type: object
+      required:
+      - error
+      properties:
+        error:
+          type: object
+          required:
+          - kind
+          - message
+          properties:
+            kind:
+              $ref: '#/components/schemas/ErrorKind'
+            message:
+              type: string
+            field:
+              type: string
+              description: INVALID_SPEC のとき、誤った欄。
+          additionalProperties: true
+    Scope:
+      type: string
+      description: トークンができること。
+      enum:
+      - machines:read
+      - machines:write
+      - machines:exec
+      - machines:port
+      - images:write
+      - projects:admin
+      - tokens:write
+      - credentials:write
+      - egress:grant
+      - operator
+    Role:
+      type: string
+      description: プロジェクトでの役割。後のものは前のものを含む（viewer < member < admin）。
+      enum:
+      - viewer
+      - member
+      - admin
+    PrincipalKind:
+      type: string
+      description: 主体の種類。`machine` は towa が機械とともに作るもので、API からは作れない。
+      enum:
+      - human
+      - service
+      - agent
+      - machine
+    LoginState:
+      type: string
+      description: 'ログインの状態。pending：コードの入力待ち。completed：Credential がトークンを持った。
+
+        denied：拒まれた。expired：入力前にコードが切れた。failed：ほかの理由で断られたか、Credential が受け取れなかった。
+
+        '
+      enum:
+      - pending
+      - completed
+      - denied
+      - expired
+      - failed
+    EventKind:
+      type: string
+      description: イベントの種類（`kind`）。
+      enum:
+      - credential.created
+      - credential.login_completed
+      - credential.login_expired
+      - credential.login_failed
+      - credential.login_recovered
+      - credential.login_refresh_failing
+      - credential.login_started
+      - credential.revoked
+      - egress.denials_lost
+      - egress.denials_suppressed
+      - egress.resource_changed
+      - egress.resource_deleted
+      - image.committing
+      - image.delete_failed
+      - image.deleted
+      - image.deleting
+      - image.failed
+      - image.importing
+      - image.ready
+      - image.tagged
+      - image.untagged
+      - lease.created
+      - lease.released
+      - lease.renewed
+      - machine.auto_suspended
+      - machine.cold_booted
+      - machine.connect
+      - machine.created
+      - machine.declaration_failed
+      - machine.deleted
+      - machine.desired
+      - machine.egress_changed
+      - machine.egress_denied
+      - machine.egress_grant_revoked
+      - machine.egress_grant_applied
+      - machine.egress_grant_expired
+      - machine.egress_granted
+      - machine.observed
+      - machine.rejected
+      - machine.restored
+      - machine.shared_with_changed
+      - node.created
+      - node.egress_denied
+      - node.mismatch
+      - node.registered
+      - node.unknown_machine
+      - oauth_app.changed
+      - oauth_app.deleted
+      - principal.created
+      - project.changed
+      - project.created
+      - project.member_removed
+      - project.member_set
+      - registry.allowed
+      - registry.disallowed
+      - source_client.changed
+      - source_client.deleted
+      - template.created
+      - template.deleted
+      - token.created
+      - token.revoked
+      - webhook.changed
+      - webhook.created
+      - webhook.deleted
+      - webhook.disabled
+    WhoAmI:
+      type: object
+      required:
+      - token
+      - authority
+      - holder
+      - operator
+      - scopes
+      - projects
+      - expires_ms
+      properties:
+        token:
+          type: string
+          description: トークンの ID（`tok_...`）。
+        authority:
+          type: string
+          description: 権限の上限を決める主体の ID。
+        holder:
+          type: string
+          description: トークンを提示する主体の ID（委任でなければ authority と同じ）。
+        operator:
+          type: boolean
+          description: authority が運用者か（機械のトークンでは常に false）。
+        scopes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Scope'
+        projects:
+          type:
+          - array
+          - 'null'
+          description: 使えるプロジェクトの ID。null なら authority が使えるすべて。
+          items:
+            type: string
+        expires_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+    CreatePrincipalRequest:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          pattern: ^[A-Za-z0-9.@-]{1,100}$
+          description: 1 から 100 文字の英数字、`-`、`.`、`@`（`_` は使えない）。
+        kind:
+          type:
+          - string
+          - 'null'
+          enum:
+          - human
+          - service
+          - agent
+          - null
+          default: human
+        operator:
+          type:
+          - boolean
+          - 'null'
+          default: false
+    PrincipalSummary:
+      type: object
+      required:
+      - id
+      - name
+      - kind
+      - operator
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        kind:
+          $ref: '#/components/schemas/PrincipalKind'
+        operator:
+          type: boolean
+    Principal:
+      type: object
+      required:
+      - id
+      - name
+      - kind
+      - operator
+      - disabled
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        kind:
+          $ref: '#/components/schemas/PrincipalKind'
+        operator:
+          type: boolean
+        disabled:
+          type: boolean
+    CreatedPrincipal:
+      type: object
+      required:
+      - principal
+      - token
+      properties:
+        principal:
+          $ref: '#/components/schemas/PrincipalSummary'
+        token:
+          $ref: '#/components/schemas/IssuedToken'
+    IssuedToken:
+      type: object
+      required:
+      - id
+      - token
+      properties:
+        id:
+          type: string
+          description: トークンの ID（`tok_...`）。
+        token:
+          type: string
+          description: '`towa_<ID>_<秘密>`。この答えにだけあり、ハッシュしか保存しない。'
+    CreateTokenRequest:
+      type: object
+      required:
+      - scopes
+      properties:
+        scopes:
+          type: array
+          uniqueItems: true
+          description: 呼び出し元のトークンが持つものだけ。
+          items:
+            $ref: '#/components/schemas/Scope'
+        projects:
+          type:
+          - array
+          - 'null'
+          description: プロジェクトの ID か名前。呼び出し元が見られるものだけ。null なら呼び出し元と同じ範囲。
+          items:
+            type: string
+        expires_in_secs:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          minimum: 1
+          maximum: 316224000
+          description: 期限までの秒数（1 から 10 年）。親の期限より後にはならない。
+        holder:
+          type:
+          - string
+          - 'null'
+          description: 持つ主体の ID（既定は呼び出し元の holder）。無効な主体や機械の主体は不可。
+        description:
+          type:
+          - string
+          - 'null'
+    Token:
+      type: object
+      required:
+      - id
+      - holder
+      - scopes
+      - projects
+      - expires_ms
+      - revoked
+      - description
+      - created_ms
+      properties:
+        id:
+          type: string
+        holder:
+          type: string
+        scopes:
+          type: array
+          description: 保存されたスコープの文字列（新しい版のスコープを含みうる）。
+          items:
+            type: string
+        projects:
+          type:
+          - array
+          - 'null'
+          description: プロジェクトの ID。null なら絞っていない。
+          items:
+            type: string
+        expires_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+        revoked:
+          type: boolean
+        description:
+          type: string
+        created_ms:
+          type: integer
+          format: int64
+    CreateProjectRequest:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          $ref: '#/components/schemas/ResourceName'
+    ResourceName:
+      type: string
+      minLength: 1
+      maxLength: 63
+      pattern: ^[a-z0-9][a-z0-9-]{0,62}$
+      description: 1 から 63 文字の a-z、0-9、-（- で始めない）。
+    ProjectRef:
+      type: object
+      required:
+      - id
+      - name
+      properties:
+        id:
+          type: string
+          description: '`prj_...`'
+        name:
+          type: string
+    Project:
+      type: object
+      required:
+      - id
+      - name
+      - default_profile
+      - created_ms
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        default_profile:
+          type:
+          - string
+          - 'null'
+          description: 作成時にプロファイルを指定しなかった機械の egress に書く EgressProfile の名前。後で変えても既存の機械には及ばない。
+        created_ms:
+          type: integer
+          format: int64
+    UpdateProjectRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        default_profile:
+          type:
+          - string
+          - 'null'
+          description: EgressProfile の名前か null。省くと null を書く。存在しないプロファイルは INVALID_SPEC。
+    ProjectMember:
+      type: object
+      required:
+      - principal
+      - role
+      properties:
+        principal:
+          type: string
+          description: 主体の ID。
+        role:
+          $ref: '#/components/schemas/Role'
+    SetProjectMemberRequest:
+      type: object
+      required:
+      - role
+      properties:
+        role:
+          $ref: '#/components/schemas/Role'
+    CreateNodeRequest:
+      type: object
+      required:
+      - name
+      - endpoint
+      properties:
+        name:
+          $ref: '#/components/schemas/ResourceName'
+        endpoint:
+          type: string
+          pattern: ^https?://
+          description: towa-node の gRPC の宛先（http:// か https:// の URL）。
+    CreatedNode:
+      type: object
+      required:
+      - id
+      - name
+      - endpoint
+      - node_id
+      - hello
+      properties:
+        id:
+          type: string
+          description: '`nod_...`'
+        name:
+          type: string
+        endpoint:
+          type: string
+        node_id:
+          type: 'null'
+        hello:
+          type: 'null'
+    Node:
+      type: object
+      required:
+      - id
+      - name
+      - endpoint
+      - node_id
+      - hello
+      - egress
+      - denials
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        endpoint:
+          type: string
+        node_id:
+          type:
+          - string
+          - 'null'
+          description: ノードの不透明な ID。最初に応答するまで null。
+        hello:
+          anyOf:
+          - $ref: '#/components/schemas/NodeHello'
+          - type: 'null'
+        egress:
+          anyOf:
+          - $ref: '#/components/schemas/NodeEgressStatus'
+          - type: 'null'
+        denials:
+          $ref: '#/components/schemas/NodeDenialsCursor'
+    NodeHello:
+      type: object
+      description: ノードが最後の Hello で言ったこと。
+      required:
+      - node_id
+      - version
+      - capabilities
+      - runtime_classes
+      - data_endpoint
+      - capacity
+      properties:
+        node_id:
+          type: string
+        version:
+          type: string
+          description: 表示用。
+        capabilities:
+          type: array
+          items:
+            type: string
+        runtime_classes:
+          type: array
+          items:
+            type: object
+            required:
+            - name
+            - capabilities
+            properties:
+              name:
+                type: string
+              capabilities:
+                type: array
+                items:
+                  type: string
+        data_endpoint:
+          type: string
+        capacity:
+          type:
+          - object
+          - 'null'
+          required:
+          - vcpus
+          - memory_bytes
+          - disk_bytes
+          - machines
+          properties:
+            vcpus:
+              type: integer
+            memory_bytes:
+              type: integer
+              format: int64
+            disk_bytes:
+              type: integer
+              format: int64
+            machines:
+              type: integer
+    NodeEgressStatus:
+      type: object
+      description: ノードが最後に報告した、egress の設定を kanata に適用した様子。egress の機能を持たないノードでは Node.egress が null。
+      required:
+      - version
+      - applied_version
+      - error
+      - latest_version
+      properties:
+        version:
+          type: integer
+          format: int64
+          description: ノードが受け取った最新の版。
+        applied_version:
+          type: integer
+          format: int64
+          description: kanata に適用できた版。
+        error:
+          type:
+          - string
+          - 'null'
+          description: 適用できなかった理由。
+        latest_version:
+          type: integer
+          format: int64
+          description: データベースの egress の版（version と比べる）。
+    NodeDenialsCursor:
+      type: object
+      description: kanata の拒否の記録をどこまで読んだか。
+      required:
+      - store
+      - after
+      properties:
+        store:
+          type: string
+          description: kanata の記録の store（作り直されると番号は振り直し）。まだ読んでいなければ空文字列。
+        after:
+          type: integer
+          format: int64
+    RegistryList:
+      type: object
+      required:
+      - registries
+      properties:
+        registries:
+          type: array
+          items:
+            type: string
+    Event:
+      type: object
+      required:
+      - seq
+      - time_ms
+      - project
+      - kind
+      - subject
+      - data
+      - authority
+      - holder
+      - token
+      properties:
+        seq:
+          type: integer
+          format: int64
+          description: イベントの番号。書かれた順に増える。
+        time_ms:
+          type: integer
+          format: int64
+        project:
+          type:
+          - string
+          - 'null'
+          description: プロジェクトの ID。主体、ノードなどのイベントでは null。
+        kind:
+          type: string
+          description: EventKind の一つ（新しい版の kind を含みうるので文字列）。
+          examples:
+          - machine.created
+          x-towa-enum-ref: '#/components/schemas/EventKind'
+        subject:
+          type: string
+          description: イベントの対象（機械、トークン、ノードなどの ID、またはレジストリのホストなどの名前）。
+        data:
+          description: kind ごとに違う形の詳細（多くはオブジェクト）。
+        authority:
+          type:
+          - string
+          - 'null'
+          description: 要求が起こしたなら、その authority。
+        holder:
+          type:
+          - string
+          - 'null'
+        token:
+          type:
+          - string
+          - 'null'
+    EventPage:
+      type: object
+      required:
+      - events
+      - cursor
+      properties:
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/Event'
+        cursor:
+          type: integer
+          format: int64
+          description: 次に `after` に渡す番号（読み飛ばしたイベントを含めて、読んだところまで）。
+    WebhookKinds:
+      type: array
+      maxItems: 50
+      description: 送るイベントの kind。各々が EventKind か、`*` で終わる前置き（例：`machine.egress_*`）。空ならすべて。
+      items:
+        type: string
+    CreateWebhookRequest:
+      type: object
+      required:
+      - url
+      properties:
+        url:
+          type: string
+          maxLength: 2000
+          description: http か https。ユーザーやパスワードを含まない。運用者が allow_private を許さなければ内部のアドレスは不可。
+        kinds:
+          anyOf:
+          - $ref: '#/components/schemas/WebhookKinds'
+          - type: 'null'
+        description:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+    UpdateWebhookRequest:
+      type: object
+      properties:
+        url:
+          type:
+          - string
+          - 'null'
+          maxLength: 2000
+        kinds:
+          anyOf:
+          - $ref: '#/components/schemas/WebhookKinds'
+          - type: 'null'
+        description:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+        enabled:
+          type:
+          - boolean
+          - 'null'
+    Webhook:
+      type: object
+      required:
+      - id
+      - project
+      - url
+      - kinds
+      - description
+      - enabled
+      - cursor
+      - attempts
+      - failing_since_ms
+      - last_error
+      - next_ms
+      - created_ms
+      properties:
+        id:
+          type: string
+          description: '`whk_...`'
+        project:
+          type: string
+          description: プロジェクトの ID。
+        url:
+          type: string
+        kinds:
+          type: array
+          items:
+            type: string
+        description:
+          type: string
+        enabled:
+          type: boolean
+        cursor:
+          type: integer
+          format: int64
+          description: 送り終えたイベントの番号。
+        attempts:
+          type: integer
+          format: int64
+          description: 今のイベントを試した回数。
+        failing_since_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+        last_error:
+          type:
+          - string
+          - 'null'
+        next_ms:
+          type: integer
+          format: int64
+          description: 次に試す時刻。
+        created_ms:
+          type: integer
+          format: int64
+    CreatedWebhook:
+      allOf:
+      - $ref: '#/components/schemas/Webhook'
+      - type: object
+        properties:
+          secret:
+            type: string
+            description: 署名の秘密（`whsec_...`、Standard Webhooks）。初回の答えにだけある。
+            pattern: ^whsec_
+    OauthApp:
+      type: object
+      required:
+      - name
+      - client_id
+      - device_authorization_url
+      - token_url
+      - slot
+      - field
+      - created_ms
+      - updated_ms
+      properties:
+        name:
+          type: string
+        client_id:
+          type: string
+        device_authorization_url:
+          type: string
+        token_url:
+          type: string
+        slot:
+          type: string
+          description: トークンを入れる egress の slot（`<ruleset>.<slot>`）。
+        field:
+          type:
+          - string
+          - 'null'
+          description: slot に fields があるとき、トークンを入れる field。
+        created_ms:
+          type: integer
+          format: int64
+        updated_ms:
+          type: integer
+          format: int64
+    PutOauthAppRequest:
+      type: object
+      required:
+      - client_id
+      - slot
+      properties:
+        client_id:
+          type: string
+          minLength: 1
+          maxLength: 200
+        device_authorization_url:
+          type:
+          - string
+          - 'null'
+          maxLength: 2000
+          default: https://github.com/login/device/code
+          description: https（運用者の `[logins] allow_http` があれば http も）。ユーザー、パスワード、フラグメントを含まない。
+        token_url:
+          type:
+          - string
+          - 'null'
+          maxLength: 2000
+          default: https://github.com/login/oauth/access_token
+          description: device_authorization_url と同じ条件。
+        slot:
+          type: string
+          pattern: ^[^.]*\..*$
+          description: '`<ruleset>.<slot>`。egress の ruleset にある slot であること。'
+        field:
+          type:
+          - string
+          - 'null'
+          description: slot に fields があればそのうちの一つ（必須）。なければ書かない。
+    StartLoginRequest:
+      type: object
+      required:
+      - app
+      properties:
+        app:
+          type: string
+          description: OAuth App の名前。
+        project:
+          type:
+          - string
+          - 'null'
+          description: 作る Credential を共有するプロジェクト（ID か名前）。`credential` と同時には使えない。
+        credential:
+          type:
+          - string
+          - 'null'
+          description: ログインをやり直す Credential の ID。そのプロジェクトを引き継ぐ。
+        description:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+          description: 500 バイトまで。
+    Login:
+      type: object
+      required:
+      - id
+      - app
+      - state
+      - owner
+      - project
+      - credential
+      - description
+      - user_code
+      - verification_uri
+      - expires_ms
+      - error
+      - created_ms
+      - finished_ms
+      properties:
+        id:
+          type: string
+          description: '`lgn_...`'
+        app:
+          type: string
+          description: OAuth App の名前。
+        state:
+          $ref: '#/components/schemas/LoginState'
+        owner:
+          type: string
+          description: ログインを始めた authority の ID。
+        project:
+          type:
+          - string
+          - 'null'
+          description: 共有するプロジェクトの ID。
+        credential:
+          type:
+          - string
+          - 'null'
+          description: 値を入れる Credential の ID（やり直しなら初めから、新しいものなら完了後に入る）。
+        description:
+          type: string
+        user_code:
+          type:
+          - string
+          - 'null'
+          description: 利用者が入力するコード。pending の間だけ（それ以外は null）。
+        verification_uri:
+          type:
+          - string
+          - 'null'
+          description: コードを入力する URL。pending の間だけ。
+        expires_ms:
+          type: integer
+          format: int64
+          description: コードの期限。
+        error:
+          type:
+          - string
+          - 'null'
+        created_ms:
+          type: integer
+          format: int64
+        finished_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+    SourceClient:
+      type: object
+      required:
+      - source
+      - names
+      - unix
+      - created_ms
+      - updated_ms
+      properties:
+        source:
+          type: string
+        names:
+          type: array
+          description: このソースを名乗れるクライアント証明書の DNS 名。
+          items:
+            type: string
+        unix:
+          type: boolean
+          description: Unix ソケットから来たブローカーにも名乗らせるか。
+        created_ms:
+          type: integer
+          format: int64
+        updated_ms:
+          type: integer
+          format: int64
+    PutSourceClientRequest:
+      type: object
+      description: names か unix のどちらかは要る。
+      properties:
+        names:
+          type:
+          - array
+          - 'null'
+          maxItems: 32
+          description: クライアント証明書の DNS 名（小文字にし、重複は除く。ワイルドカードなし）。
+          items:
+            type: string
+            minLength: 1
+            maxLength: 253
+            pattern: ^[A-Za-z0-9.-]+$
+        unix:
+          type:
+          - boolean
+          - 'null'
+          default: false
+    DesiredState:
+      type: string
+      description: マシンに求める状態。`suspended` は suspend を申告する runtime class だけ。
+      enum:
+      - running
+      - stopped
+      - suspended
+      - deleted
+    MachinePhase:
+      type: string
+      description: ノードが最後に報告した状態。`pending` はまだ報告がない、`unknown` はノードが状態を言わなかった。
+      enum:
+      - pending
+      - absent
+      - running
+      - stopped
+      - suspended
+      - deleted
+      - unknown
+    RestorePolicy:
+      type: string
+      description: 'suspended のマシンのイメージを戻せないとき（runtime の版が違うなど）のノードのふるまい。
+
+        `require`：戻すのに失敗し、イメージは残す。`cold_boot`：ディスクから起動し直す（`machine.cold_booted`）。
+
+        '
+      enum:
+      - require
+      - cold_boot
+    MachineNetwork:
+      type: string
+      description: '`none`：ネットワークの装置なし。`egress`：kanata を通してだけ外に出る。'
+      enum:
+      - none
+      - egress
+    MachineResources:
+      type: object
+      required:
+      - vcpus
+      - memory_bytes
+      - disk_bytes
+      properties:
+        vcpus:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 64
+        memory_bytes:
+          type: integer
+          format: int64
+          minimum: 134217728
+          maximum: 1099511627776
+          description: 128 MiB から 1 TiB、MiB の倍数。
+        disk_bytes:
+          type: integer
+          format: int64
+          minimum: 1048576
+          maximum: 70368744177664
+          description: 1 MiB から 64 TiB、MiB の倍数。マシンでは Image の大きさ以上。
+    MachineEgressFields:
+      type: object
+      description: 'マシンの egress の欄（ADR 5）：プロファイル、足すルールセット、スロットごとの Credential。
+
+        今効いているものは `GET /v1/machines/{id}/egress`。
+
+        '
+      required:
+      - profile
+      properties:
+        profile:
+          type: string
+          description: egress のプロファイルの名前。
+        rulesets:
+          type: array
+          description: プロファイルのものの後に、この順に足すルールセット。空なら応答では省く。
+          items:
+            type: string
+        credentials:
+          type: object
+          description: '`<ruleset>.<slot>` から Credential の ID へ。空なら応答では省く。spawn のあるマシンでは、マシン自身のトークンのスロットも入る。'
+          additionalProperties:
+            type: string
+    MachineEgressRequest:
+      type: object
+      description: '作るときの `egress`。`profile` を省く（または空文字にする）とプロジェクトの既定のプロファイル（なければ `400`）。
+
+        マシンのトークンで作る子では、`profile` を省くと親のもの（違うプロファイルは `403`）。
+
+        ルールセットは存在し重複しないこと、Credential はマシンの egress の Principal かプロジェクトが使えて、
+
+        そのスロットのもので、スロットのルールセットがプロファイルかマシンのルールセットにあること（ほかは `400`）。
+
+        共有のマシン（`shared_with` が空でない）は個人の Credential を使えない。
+
+        '
+      additionalProperties: false
+      properties:
+        profile:
+          type: string
+        rulesets:
+          type: array
+          items:
+            type: string
+        credentials:
+          type: object
+          additionalProperties:
+            type: string
+    SpawnPolicy:
+      type: object
+      description: マシンが自分のトークンで作れるもの（ADR 6）。作るときに決め、変えられない。
+      required:
+      - classes
+      - max_children
+      additionalProperties: false
+      properties:
+        classes:
+          type: array
+          description: 作れるマシンの runtime class。一つ以上。
+          minItems: 1
+          items:
+            type: string
+        templates:
+          type: array
+          description: 使える Template（ID か名前）。空ならプロジェクトのどれでも。空なら応答では省く。
+          items:
+            type: string
+        max_children:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 64
+          description: 同時に持てる（削除を求めていない）子の数。
+        depth:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 4
+          default: 1
+          description: 1：子は作れない。2：子も、この範囲の中のポリシーで作れる。以下同じ。
+        max_vcpus:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: 子一つの vCPU の上限。省くか null なら上限なし。
+        max_memory_bytes:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: 子一つの上限。省くか null なら上限なし（応答では省く）。
+        max_disk_bytes:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: 子一つの上限。省くか null なら上限なし（応答では省く）。
+    NodeErrorKind:
+      type: string
+      description: towa-node の誤りの種類（node.proto の ErrorKind から `ERROR_KIND_` を除いたもの）。
+      enum:
+      - UNSPECIFIED
+      - ALREADY_EXISTS
+      - STALE_GENERATION
+      - INVALID_SPEC
+      - UNSUPPORTED
+      - NO_CAPACITY
+      - IMAGE_NOT_FOUND
+      - NODE_UNHEALTHY
+      - GUEST_UNREACHABLE
+      - REVISION_EXPIRED
+      - SOURCE_UNAVAILABLE
+      - INTERNAL
+      - MACHINE_NOT_FOUND
+      - MACHINE_NOT_RUNNING
+      - EXEC_NOT_FOUND
+      - SPAWN_FAILED
+      - NOT_DELETED
+      - INVALID_ARGUMENT
+      - UNAUTHENTICATED
+      - RESTORE_INCOMPATIBLE
+      - MACHINE_NOT_STOPPED
+      - CONNECTION_REFUSED
+      - CONNECTION_RESET
+    NodeErrorDetail:
+      type: object
+      description: ノードが報告した誤り。
+      required:
+      - kind
+      - message
+      - metadata
+      properties:
+        kind:
+          $ref: '#/components/schemas/NodeErrorKind'
+        message:
+          type: string
+        metadata:
+          type: object
+          description: '例：`{"field": "resources.memory_bytes"}`。'
+          additionalProperties:
+            type: string
+    MachineObserved:
+      type: object
+      description: ノードが最後に報告したもの（キャッシュ）。
+      required:
+      - phase
+      - generation
+      - error
+      properties:
+        phase:
+          $ref: '#/components/schemas/MachinePhase'
+        generation:
+          type: integer
+          format: int64
+          description: ノードが受け付けた最新の世代（まだなら 0）。
+        error:
+          oneOf:
+          - $ref: '#/components/schemas/NodeErrorDetail'
+          - type: 'null'
+    MachineRestore:
+      type: object
+      description: ノードの最後の restore。
+      required:
+      - generation
+      - cold_boot
+      - reason
+      - at_ms
+      properties:
+        generation:
+          type: integer
+          format: int64
+        cold_boot:
+          type: boolean
+          description: イメージから戻さず、ディスクから起動し直した。
+        reason:
+          type: string
+          description: cold_boot のときの理由（人向け）。ほかは空。
+        at_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+    Machine:
+      type: object
+      required:
+      - id
+      - project
+      - name
+      - hostname
+      - template
+      - image
+      - runtime_class
+      - network
+      - egress
+      - resources
+      - node
+      - desired_state
+      - generation
+      - egress_principal
+      - shared_with
+      - observed
+      - declaration_error
+      - restore_policy
+      - idle_suspend_secs
+      - last_restore
+      - parent
+      - spawn
+      - forgotten
+      - created_ms
+      - updated_ms
+      properties:
+        id:
+          type: string
+          description: '`mch_...`'
+        project:
+          type: string
+          description: プロジェクトの ID。
+        name:
+          type:
+          - string
+          - 'null'
+        hostname:
+          type:
+          - string
+          - 'null'
+          description: 'towa-api が名前（なければ ID）から決めたホスト名。capability `machine.hostname` のないノードのマシンや、
+
+            それより前に作ったマシンでは null（ノードが ID から作る）。
+
+            '
+        template:
+          type: string
+          description: 作った Template の ID（Template を消しても残る）。
+        image:
+          type: string
+          description: Image の ID。タグに従う Template なら、作ったときにタグが指していたもの。
+        runtime_class:
+          type: string
+        network:
+          $ref: '#/components/schemas/MachineNetwork'
+        egress:
+          description: 'egress の欄。`network: none` のマシンでは null。'
+          oneOf:
+          - $ref: '#/components/schemas/MachineEgressFields'
+          - type: 'null'
+        resources:
+          $ref: '#/components/schemas/MachineResources'
+        node:
+          type: string
+          description: マシンが置かれたノードの ID。
+        desired_state:
+          $ref: '#/components/schemas/DesiredState'
+        generation:
+          type: integer
+          format: int64
+          description: 望む状態か restore_policy が変わるたびに 1 上がる（1 から）。
+        egress_principal:
+          type: string
+          description: 作った呼び出し元の権限の元の Principal（ADR 5）。マシンを操作でき、個人の Credential の持ち主。
+        shared_with:
+          type: array
+          description: 木の根の共有の一覧。Principal の ID か `project`（だけ）。空なら個人のマシン。
+          items:
+            type: string
+        observed:
+          $ref: '#/components/schemas/MachineObserved'
+        declaration_error:
+          description: 最新の宣言がノードに届いていない理由（送り直す）か、ノードが断った理由（送り直さない）。
+          oneOf:
+          - $ref: '#/components/schemas/NodeErrorDetail'
+          - type: 'null'
+        restore_policy:
+          $ref: '#/components/schemas/RestorePolicy'
+        idle_suspend_secs:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Lease がなくこの秒数 idle なら suspend する。null：しない。
+        last_restore:
+          oneOf:
+          - $ref: '#/components/schemas/MachineRestore'
+          - type: 'null'
+        parent:
+          type:
+          - string
+          - 'null'
+          description: このマシンを自分のトークンで作ったマシンの ID（ADR 6）。
+        spawn:
+          description: このマシンが作れるもの。なければ null。
+          oneOf:
+          - $ref: '#/components/schemas/SpawnPolicy'
+          - type: 'null'
+        forgotten:
+          type: boolean
+          description: 削除を終え、ノードからも忘れられた。
+        created_ms:
+          type: integer
+          format: int64
+        updated_ms:
+          type: integer
+          format: int64
+    MachineList:
+      type: object
+      required:
+      - machines
+      properties:
+        machines:
+          type: array
+          items:
+            $ref: '#/components/schemas/Machine'
+    MachineCreate:
+      type: object
+      description: 'マシンを作る要求。知らない鍵は無視する。大きさ、クラス、ネットワーク、Image は Template から取る
+
+        （`resources` で大きさだけ置き換えられる）。
+
+        '
+      required:
+      - template
+      properties:
+        template:
+          type: string
+          description: プロジェクトの Template の ID か名前。ないと `400`。
+        name:
+          oneOf:
+          - $ref: '#/components/schemas/ResourceName'
+          - type: 'null'
+          description: プロジェクトの中で一意（同じ名前は `409`）。ホスト名もこれから作る。
+        desired_state:
+          type:
+          - string
+          - 'null'
+          enum:
+          - running
+          - stopped
+          - null
+          default: running
+        restore_policy:
+          oneOf:
+          - $ref: '#/components/schemas/RestorePolicy'
+          - type: 'null'
+          description: 省くと `require`。
+        idle_suspend_secs:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          minimum: 60
+          maximum: 2592000
+          description: 60 秒から 30 日。null か省くと切る。クラスが suspend できなければ `409`（`UNSUPPORTED`）。
+        resources:
+          $ref: '#/components/schemas/MachineResources'
+          description: Template の大きさの代わり。三つとも要る（null も `400`）。
+        egress:
+          oneOf:
+          - $ref: '#/components/schemas/MachineEgressRequest'
+          - type: 'null'
+          description: '`network: egress` の Template だけ。省くか null ならプロジェクトの既定のプロファイル（子では親のプロファイル）。'
+        spawn:
+          oneOf:
+          - $ref: '#/components/schemas/SpawnPolicy'
+          - type: 'null'
+          description: 'このマシンが自分のトークンで子を作れるようにする。`machines:exec` も要る。egress のあるマシンだけ（`400`）、
+
+            towa-broker に `machine_token_slot` が要る（なければ `400`、`UNSUPPORTED`）。そのスロットを `egress.credentials`
+            に
+
+            入れると `400`。子のマシンでは、親のポリシーの範囲の中（`depth` は親より小さく）でなければ `403`。
+
+            '
+        shared_with:
+          type:
+          - array
+          - 'null'
+          description: '根のマシンの共有の一覧（docs/design/sharing.md）：プロジェクトのメンバーの Principal（ID か名前。無効にされたもの、
+
+            マシンの Principal は不可）か `project`（プロジェクトの役割を持つ全員。ほかの要素は落とす）。
+
+            egress の Principal 自身は落とす。省くか null なら個人のマシン。マシンのトークンで作る子では送れない（`400`）。
+
+            '
+          items:
+            type: string
+    MachineChange:
+      type: object
+      description: 変える欄。省いた欄は変えない。ほかの鍵は `400`。
+      additionalProperties: false
+      properties:
+        desired_state:
+          oneOf:
+          - $ref: '#/components/schemas/DesiredState'
+          - type: 'null'
+          description: null は省いたのと同じ。
+        restore_policy:
+          oneOf:
+          - $ref: '#/components/schemas/RestorePolicy'
+          - type: 'null'
+          description: null は省いたのと同じ。
+        idle_suspend_secs:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          minimum: 60
+          maximum: 2592000
+          description: 60 秒から 30 日。null で切る（省けば変えない）。数え始めるのは今から。
+    MachineSharedWithPut:
+      type: object
+      required:
+      - shared_with
+      properties:
+        shared_with:
+          type: array
+          description: 一覧の全体（`MachineCreate.shared_with` と同じ形）。空なら個人だが、一度共有にした木は空にできない（`409`）。
+          items:
+            type: string
+    DataOp:
+      type: string
+      description: データプレーンのトークンが許すこと。`exec`：exec と PTY。`files`：ファイル。`port`：マシンの loopback のポートへの TCP。
+      enum:
+      - exec
+      - files
+      - port
+    ConnectRequest:
+      type: object
+      description: 本文は省ける。
+      properties:
+        ops:
+          type:
+          - array
+          - 'null'
+          description: 求める操作。一つ以上。省くか null なら `exec` と `files`。
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/DataOp'
+    ConnectResponse:
+      type: object
+      required:
+      - machine
+      - endpoint
+      - token
+      - expires_ms
+      - ops
+      properties:
+        machine:
+          type: string
+          description: マシンの ID。
+        endpoint:
+          type: string
+          description: マシンのノードのデータプレーンの場所（ノードが報告した `data_endpoint`）。
+        token:
+          type: string
+          description: ed25519 で署名したデータプレーンのトークン。このノードとこのマシンにだけ使える。
+        expires_ms:
+          type: integer
+          format: int64
+          description: ストリームを開ける期限（今から 60 秒）。開いたストリームは切らない。
+        ops:
+          type: array
+          items:
+            $ref: '#/components/schemas/DataOp'
+    Lease:
+      type: object
+      required:
+      - id
+      - machine
+      - holder
+      - note
+      - expires_ms
+      - created_ms
+      properties:
+        id:
+          type: string
+          description: '`lse_...`'
+        machine:
+          type: string
+        holder:
+          type: string
+          description: 作ったトークンを示した Principal の ID。
+        note:
+          type: string
+          description: 省けば空文字。
+        expires_ms:
+          type: integer
+          format: int64
+        created_ms:
+          type: integer
+          format: int64
+    LeaseList:
+      type: object
+      required:
+      - leases
+      properties:
+        leases:
+          type: array
+          items:
+            $ref: '#/components/schemas/Lease'
+    LeaseCreate:
+      type: object
+      required:
+      - ttl_secs
+      properties:
+        ttl_secs:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 604800
+          description: 1 秒から 7 日。
+        note:
+          type:
+          - string
+          - 'null'
+          description: 200 バイトまで。
+    LeaseRenew:
+      type: object
+      required:
+      - ttl_secs
+      properties:
+        ttl_secs:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 604800
+          description: 今からの秒数。1 秒から 7 日。
+    ImageState:
+      type: string
+      enum:
+      - importing
+      - ready
+      - failed
+      - deleting
+      - deleted
+    Image:
+      type: object
+      required:
+      - id
+      - project
+      - name
+      - reference
+      - state
+      - digest
+      - size_bytes
+      - user
+      - user_override
+      - error
+      - node
+      - created_ms
+      - parent
+      - source_machine
+      - created_by
+      - guest_written
+      properties:
+        id:
+          type: string
+          description: '`img_...`'
+        project:
+          type: string
+        name:
+          type:
+          - string
+          - 'null'
+        reference:
+          type: string
+          description: 取り込んだ OCI の参照。commit で作ったものは `machine:<マシンの ID>`。
+        state:
+          $ref: '#/components/schemas/ImageState'
+        digest:
+          type: string
+          description: ready になるまで空。
+        size_bytes:
+          type: integer
+          format: int64
+          description: ready になるまで 0。
+        user:
+          type: string
+          description: exec の既定のユーザー。取り込みや commit が指定したもの、なければイメージの設定か元の Image のもの。空なら root。
+        user_override:
+          type:
+          - string
+          - 'null'
+          description: 取り込みや commit が指定した `user`。指定しなければ null。
+        error:
+          description: failed の理由（ノードの誤り）。
+          oneOf:
+          - $ref: '#/components/schemas/NodeErrorDetail'
+          - type: 'null'
+        node:
+          type: string
+          description: Image を置いたノードの ID。
+        created_ms:
+          type: integer
+          format: int64
+        parent:
+          type:
+          - string
+          - 'null'
+          description: commit で作ったとき、元のマシンの Image の ID（ADR 4）。
+        source_machine:
+          type:
+          - string
+          - 'null'
+          description: commit で作ったとき、元のマシンの ID。
+        created_by:
+          type: string
+          description: commit した呼び出し元の権限の元の Principal。取り込んだ Image では空文字。
+        guest_written:
+          type: boolean
+          description: guest がディスクのブロックを書いた。capability `disk.guest_blocks` を申告するクラスだけが取る。
+    ImageList:
+      type: object
+      required:
+      - images
+      properties:
+        images:
+          type: array
+          items:
+            $ref: '#/components/schemas/Image'
+    ImageImport:
+      type: object
+      required:
+      - reference
+      properties:
+        reference:
+          type: string
+          maxLength: 500
+          description: OCI の参照（例：`docker.io/library/ubuntu:24.04`）。前後の空白は落とし、中に空白は含めない。
+        name:
+          oneOf:
+          - $ref: '#/components/schemas/ResourceName'
+          - type: 'null'
+          description: プロジェクトの中で一意。
+        user:
+          type:
+          - string
+          - 'null'
+          description: exec の既定のユーザー（イメージの設定の User の代わり）。name、uid、name:group、uid:gid（英数字、_、.、-、- で始まらない）。
+    CommitRequest:
+      type: object
+      description: どの欄も省ける（本文は `{}` でよい）。
+      properties:
+        name:
+          oneOf:
+          - $ref: '#/components/schemas/ResourceName'
+          - type: 'null'
+          description: 作る Image の名前。
+        tag:
+          oneOf:
+          - $ref: '#/components/schemas/ResourceName'
+          - type: 'null'
+          description: Image が ready になったときに付け替えるタグ。
+        user:
+          type:
+          - string
+          - 'null'
+          description: Image の既定のユーザー（元の Image のものの代わり）。形は `ImageImport.user` と同じ。
+    ImageWithOperation:
+      type: object
+      required:
+      - image
+      - operation
+      properties:
+        image:
+          $ref: '#/components/schemas/Image'
+        operation:
+          $ref: '#/components/schemas/Operation'
+    OperationAccepted:
+      type: object
+      required:
+      - operation
+      properties:
+        operation:
+          $ref: '#/components/schemas/Operation'
+    ImageTag:
+      type: object
+      required:
+      - project
+      - tag
+      - image
+      - updated_ms
+      properties:
+        project:
+          type: string
+        tag:
+          type: string
+        image:
+          type: string
+          description: 指す Image の ID。
+        updated_ms:
+          type: integer
+          format: int64
+    ImageTagList:
+      type: object
+      required:
+      - tags
+      properties:
+        tags:
+          type: array
+          items:
+            $ref: '#/components/schemas/ImageTag'
+    ImageTagPut:
+      type: object
+      required:
+      - image
+      properties:
+        image:
+          type: string
+          description: プロジェクトの ready の Image の ID か名前。
+    ImageTagDeleted:
+      type: object
+      required:
+      - tag
+      - image
+      properties:
+        tag:
+          type: string
+        image:
+          type: string
+          description: タグが指していた Image の ID。
+    Template:
+      type: object
+      required:
+      - id
+      - project
+      - name
+      - image
+      - image_tag
+      - runtime_class
+      - network
+      - resources
+      - created_ms
+      properties:
+        id:
+          type: string
+          description: '`tpl_...`'
+        project:
+          type: string
+        name:
+          type: string
+        image:
+          type: string
+          description: Image の ID。タグに従う Template では作ったときにタグが指していたもの（マシンはそのときタグが指すものを取る）。
+        image_tag:
+          type:
+          - string
+          - 'null'
+          description: 従うタグ。null なら `image` に固定。
+        runtime_class:
+          type: string
+        network:
+          $ref: '#/components/schemas/MachineNetwork'
+        resources:
+          $ref: '#/components/schemas/MachineResources'
+        created_ms:
+          type: integer
+          format: int64
+    TemplateList:
+      type: object
+      required:
+      - templates
+      properties:
+        templates:
+          type: array
+          items:
+            $ref: '#/components/schemas/Template'
+    TemplateCreate:
+      type: object
+      description: '`image` と `image_tag` のどちらか一つだけ（両方、どちらもなしは `400`、`field` は image）。'
+      required:
+      - name
+      - runtime_class
+      - resources
+      properties:
+        name:
+          $ref: '#/components/schemas/ResourceName'
+        image:
+          type:
+          - string
+          - 'null'
+          description: プロジェクトの Image の ID か名前。
+        image_tag:
+          type:
+          - string
+          - 'null'
+          description: プロジェクトのタグ。
+        runtime_class:
+          type: string
+          description: Image のノードが申告する runtime class。
+        network:
+          oneOf:
+          - $ref: '#/components/schemas/MachineNetwork'
+          - type: 'null'
+          description: 省くと `none`。
+        resources:
+          $ref: '#/components/schemas/MachineResources'
+    OperationKind:
+      type: string
+      enum:
+      - import_image
+      - delete_image
+      - commit_image
+    OperationState:
+      type: string
+      enum:
+      - pending
+      - succeeded
+      - failed
+    Operation:
+      type: object
+      description: 時間のかかる仕事（Image の取り込み、削除、commit）。`202` の応答に入り、`GET /v1/operations/{id}` で追う。
+      required:
+      - id
+      - project
+      - kind
+      - subject
+      - args
+      - state
+      - error
+      - created_ms
+      - finished_ms
+      properties:
+        id:
+          type: string
+          description: '`op_...`'
+        project:
+          type: string
+        kind:
+          $ref: '#/components/schemas/OperationKind'
+        subject:
+          type: string
+          description: 対象の Image の ID。
+        args:
+          type: object
+          description: '操作の引数。種類による：`import_image` は `{reference, user}`、`delete_image` は `{}`、
+
+            `commit_image` は `{machine, generation, tag, tag_was, user}`（`tag_was` は commit を受けたときにタグが指していた
+            Image）。
+
+            '
+          additionalProperties: true
+        state:
+          $ref: '#/components/schemas/OperationState'
+        error:
+          description: failed の理由。
+          oneOf:
+          - $ref: '#/components/schemas/NodeErrorDetail'
+          - type: 'null'
+        created_ms:
+          type: integer
+          format: int64
+        finished_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+    OperationList:
+      type: object
+      required:
+      - operations
+      properties:
+        operations:
+          type: array
+          items:
+            $ref: '#/components/schemas/Operation'
+    EgressResourceKind:
+      type: string
+      enum:
+      - secret-sources
+      - rulesets
+      - profiles
+    EgressResource:
+      type: object
+      required:
+      - name
+      - body
+      - updated_ms
+      properties:
+        name:
+          type: string
+        body:
+          description: kanata の JSON（書いたまま）。読めなければ null。kind により EgressSecretSourceBody、EgressRulesetBody、EgressProfileBody。
+          type:
+          - object
+          - 'null'
+          additionalProperties: true
+        updated_ms:
+          type: integer
+          format: int64
+    EgressResourceList:
+      type: object
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EgressResource'
+    EgressResourceWritten:
+      type: object
+      required:
+      - name
+      - body
+      - updated_ms
+      - version
+      properties:
+        name:
+          type: string
+        body:
+          type: object
+          additionalProperties: true
+          description: 書いた本文（要求のまま）。
+        updated_ms:
+          type: integer
+          format: int64
+        version:
+          type: integer
+          format: int64
+          description: この変更で上げた egress の版。
+    EgressSecretSourceBody:
+      type: object
+      description: 'kanata の secret source（kanata の設定の `secret_sources.<name>`）。中身は kanata の定義に従い、towa
+        は検証を kanata に任せる。
+
+        towa が読むのは `type` だけ：`grpc` は外の broker／towa-broker が答える source で、外の broker が登録された source はこの type
+        から変えられない。
+
+        '
+      properties:
+        type:
+          type: string
+          description: source の種類（例 `env`、`file`、`grpc`）。
+      additionalProperties: true
+    EgressRulesetBody:
+      type: object
+      description: 'kanata の ruleset（kanata の設定の `rulesets.<name>`）：allow、deny、restrict、relay の規則、slot、inject
+        rule、rewrite rule など（docs/design/egress-config.md）。
+
+        中身は kanata の定義に従い、towa は検証を kanata に任せる（inject や rewrite の重なりも誤りとして拒む）。towa が読むのは `slots` だけ。
+
+        '
+      properties:
+        slots:
+          type: object
+          description: slot の名前 → slot。Credential の `slot`（`<ruleset>.<slot>`）はここにある名前を指す。
+          additionalProperties:
+            $ref: '#/components/schemas/EgressRulesetSlot'
+      additionalProperties: true
+    EgressRulesetSlot:
+      type: object
+      description: kanata の slot。`fields` があれば値の Credential は `fields` でその欄を全部送り、なければ `value` 一つを送る。
+      properties:
+        fields:
+          type: object
+          description: 欄の名前 → kanata の欄の定義。
+          additionalProperties: true
+      additionalProperties: true
+    EgressProfileBody:
+      type: object
+      description: 'kanata の profile（kanata の設定の `profiles.<name>`）：ruleset の並び、mode、hint など。中身は kanata
+        の定義に従う。
+
+        `secrets` は置けない（INVALID_SPEC：machine が Credential を割り当てる）。
+
+        '
+      properties:
+        rulesets:
+          type: array
+          description: profile の ruleset の名前（並びは inject の優先順位）。
+          items:
+            type: string
+      not:
+        required:
+        - secrets
+      additionalProperties: true
+    CredentialLogin:
+      type: object
+      description: Credential のログイン（stage 2g）。
+      required:
+      - app
+      - state
+      - expires_ms
+      - error
+      properties:
+        app:
+          type: string
+        state:
+          type:
+          - string
+          - 'null'
+          description: まだ更新されるかどうかなど、ログインの状態。
+        expires_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: アクセストークンの期限。
+        error:
+          type:
+          - string
+          - 'null'
+          description: 最後の誤り。
+    Credential:
+      type: object
+      required:
+      - id
+      - owner
+      - project
+      - description
+      - source
+      - ref
+      - slot
+      - revoked
+      - created_ms
+      - login
+      properties:
+        id:
+          type: string
+          description: '`crd_...`'
+        owner:
+          type: string
+          description: owner の主体の ID。
+        project:
+          type:
+          - string
+          - 'null'
+          description: 共有先の project の ID。null なら個人の Credential。
+        description:
+          type: string
+        source:
+          type: string
+          description: egress の secret source の名前。
+        ref:
+          type: string
+          description: source の中の値の参照。値の Credential では自身の ID。
+        slot:
+          type: string
+          description: '`<ruleset>.<slot>`'
+        revoked:
+          type: boolean
+        created_ms:
+          type: integer
+          format: int64
+        login:
+          description: ログインがあればその状態。作成の応答では常に null。
+          oneOf:
+          - $ref: '#/components/schemas/CredentialLogin'
+          - type: 'null'
+    CredentialList:
+      type: object
+      required:
+      - credentials
+      properties:
+        credentials:
+          type: array
+          items:
+            $ref: '#/components/schemas/Credential'
+    CredentialCreateRef:
+      type: object
+      description: ref の Credential（`value` も `fields` もない本文）。運用者だけ。
+      required:
+      - owner
+      - source
+      - ref
+      - slot
+      properties:
+        owner:
+          type: string
+          description: owner の主体（ID か名前）。
+        project:
+          type:
+          - string
+          - 'null'
+          description: 共有先の project（ID か名前）。
+        description:
+          type:
+          - string
+          - 'null'
+        source:
+          type: string
+          description: egress の secret source の名前（towa-broker の source は不可）。
+        ref:
+          type: string
+        slot:
+          type: string
+          description: '`<ruleset>.<slot>`。その ruleset の `slots` にある名前。'
+    CredentialCreateHeld:
+      type: object
+      description: '値の Credential（towa-broker が値を持つ）。slot に `fields` がなければ `value`、あれば `fields`（slot の欄ちょうど）を送る。
+
+        値は空でなく、合計 64 KiB まで。`source` と `ref` は置けない。
+
+        '
+      required:
+      - slot
+      properties:
+        owner:
+          type:
+          - string
+          - 'null'
+          description: owner の主体（ID か名前）。既定は呼び手。他人を名指すのは運用者だけ。
+        project:
+          type:
+          - string
+          - 'null'
+          description: 共有先の project（ID か名前）。その project の projects:admin が要る。
+        description:
+          type:
+          - string
+          - 'null'
+        slot:
+          type: string
+          description: '`<ruleset>.<slot>`'
+        value:
+          type: string
+          minLength: 1
+        fields:
+          type: object
+          additionalProperties:
+            type: string
+            minLength: 1
+      oneOf:
+      - required:
+        - value
+      - required:
+        - fields
+    MachineEgressFieldsInput:
+      type: object
+      description: machine の egress 欄の要求。profile を省くか空にすると project の既定の profile。知らない欄は INVALID_SPEC。
+      properties:
+        profile:
+          type: string
+        rulesets:
+          type: array
+          items:
+            type: string
+        credentials:
+          type: object
+          description: '`<ruleset>.<slot>` → Credential の ID。'
+          additionalProperties:
+            type: string
+      additionalProperties: false
+    MachineEgressWritten:
+      type: object
+      required:
+      - egress
+      - version
+      properties:
+        egress:
+          $ref: '#/components/schemas/MachineEgressFields'
+        version:
+          type: integer
+          format: int64
+          description: この変更で上げた egress の版。
+    MachineEgressEffectiveRuleset:
+      type: object
+      required:
+      - name
+      - expires_ms
+      properties:
+        name:
+          type: string
+          description: ruleset の名前、または grant の ID。
+        expires_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: 期限（期限つきの grant）。なければ null。
+    MachineEgressEffective:
+      type: object
+      description: ノードに送る形（使えなくなった Credential は外したもの）。
+      required:
+      - profile
+      - rulesets
+      - secrets
+      properties:
+        profile:
+          type: string
+        rulesets:
+          type: array
+          description: machine の追加の ruleset、続いて有効な grant。
+          items:
+            $ref: '#/components/schemas/MachineEgressEffectiveRuleset'
+        secrets:
+          type: object
+          description: '`<ruleset>.<slot>` → Credential の ID（kanata の secret の名前）。'
+          additionalProperties:
+            type: string
+    MachineEgress:
+      type: object
+      required:
+      - network
+      - egress
+      - grants
+      - effective
+      - version
+      properties:
+        network:
+          type: string
+          enum:
+          - none
+          - egress
+        egress:
+          description: machine の egress 欄。なければ null。
+          oneOf:
+          - $ref: '#/components/schemas/MachineEgressFields'
+          - type: 'null'
+        grants:
+          type: array
+          description: 取り消されていない grant（作成順。期限の過ぎたものも含む）。
+          items:
+            $ref: '#/components/schemas/EgressGrant'
+        effective:
+          description: ノードに送る形。machine が egress の組み立てにない（egress の network がない、消された）なら null。
+          oneOf:
+          - $ref: '#/components/schemas/MachineEgressEffective'
+          - type: 'null'
+        version:
+          type: integer
+          format: int64
+          description: 今の egress の版。
+    EgressGrantAllowRule:
+      type: object
+      description: grant の allow の規則：宛先だけ（inject も deny もない）。
+      required:
+      - hosts
+      properties:
+        hosts:
+          type: array
+          minItems: 1
+          items:
+            type: string
+        ports:
+          description: kanata の allow の ports（形は kanata が検証する）。
+      additionalProperties: false
+    EgressGrantCreate:
+      type: object
+      required:
+      - allow
+      properties:
+        allow:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/EgressGrantAllowRule'
+        expires_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: 期限（UNIX ミリ秒、未来）。null か省けば machine が消えるまで。
+    EgressGrant:
+      type: object
+      required:
+      - id
+      - machine
+      - allow
+      - expires_ms
+      - revoked
+      - created_ms
+      - applied
+      - expired
+      properties:
+        id:
+          type: string
+          description: '`grt_...`'
+        machine:
+          type: string
+        allow:
+          type: array
+          items:
+            $ref: '#/components/schemas/EgressGrantAllowRule'
+        expires_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+        revoked:
+          type: boolean
+        created_ms:
+          type: integer
+          format: int64
+        applied:
+          type: boolean
+          description: machine のノードで効いている（machine からの再試行が通る）。
+        expired:
+          type: boolean
+          description: 期限が過ぎた（応答を作った時点で）。
