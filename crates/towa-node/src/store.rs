@@ -7,8 +7,14 @@
 //!
 //! Every change and the revision it is reported under are written in one
 //! transaction, so the revision never goes backwards across a restart.
+//!
+//! The revision kept (meta `revision`) is a ceiling: revisions up to it may have been handed
+//! out. It is raised [`REVISION_BLOCK`] at a time, so that a revision that only reports
+//! something (a machine's phase) needs no write of its own. After a restart, revisions go on
+//! from the ceiling: they skip, never repeat. Only one [`Store`] of a node takes revisions.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use prost::Message;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -43,6 +49,10 @@ CREATE TABLE IF NOT EXISTS images (
   id     TEXT PRIMARY KEY,
   image  BLOB NOT NULL
 );
+-- finished: 0 while the operation runs, else when it finished (unix seconds, at least 2). A
+-- towa-node before 2026-12-17 wrote 1 for every finished one: such rows are given their time
+-- when the store is opened (`Store::init`). Both read 0 as unfinished, anything else as
+-- finished.
 CREATE TABLE IF NOT EXISTS operations (
   id        TEXT PRIMARY KEY,
   operation BLOB NOT NULL,
@@ -122,6 +132,36 @@ impl MachineRecord {
 
 pub struct Store {
     conn: Connection,
+    /// The last revision handed out.
+    revision: u64,
+    /// The revision kept in the store: revisions up to it may be handed out without a write.
+    ceiling: u64,
+}
+
+/// How many revisions the ceiling is raised by at once.
+pub const REVISION_BLOCK: u64 = 1024;
+
+/// One connection to the node's state store, shared by its parts (the node and its egress). A
+/// runtime may hold its own connection for allocations; it takes no revisions.
+#[derive(Clone)]
+pub struct SharedStore(Arc<Mutex<Store>>);
+
+impl SharedStore {
+    pub fn new(store: Store) -> Self {
+        SharedStore(Arc::new(Mutex::new(store)))
+    }
+
+    /// The store, for one short use: never held across an await, and taken after any other
+    /// lock its holder needs.
+    pub fn lock(&self) -> MutexGuard<'_, Store> {
+        self.0.lock().unwrap()
+    }
+}
+
+impl From<Store> for SharedStore {
+    fn from(store: Store) -> Self {
+        SharedStore::new(store)
+    }
 }
 
 impl Store {
@@ -140,7 +180,11 @@ impl Store {
         // A runtime may hold its own connection for allocations.
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.execute_batch(SCHEMA)?;
-        let store = Store { conn };
+        let mut store = Store {
+            conn,
+            revision: 0,
+            ceiling: 0,
+        };
         match store.meta("schema_version")? {
             None => store.set_meta("schema_version", &SCHEMA_VERSION.to_string())?,
             Some(v) => {
@@ -150,7 +194,33 @@ impl Store {
                 }
             }
         }
+        store.date_finished_operations()?;
+        store.ceiling = store
+            .meta("revision")?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        store.revision = store.ceiling;
         Ok(store)
+    }
+
+    /// Gives finished operations that an older towa-node marked with 1 the time they finished,
+    /// so that they are kept and pruned by it.
+    fn date_finished_operations(&self) -> Result<()> {
+        let rows: Vec<(String, Vec<u8>)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, operation FROM operations WHERE finished = 1")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for (id, b) in rows {
+            let op = Operation::decode(b.as_slice())?;
+            self.conn.execute(
+                "UPDATE operations SET finished = ?2 WHERE id = ?1 AND finished = 1",
+                params![id, finished_value(&op)],
+            )?;
+        }
+        Ok(())
     }
 
     fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -200,17 +270,28 @@ impl Store {
         Ok(self.meta("node_id")?.expect("just written"))
     }
 
+    /// The last revision handed out.
     pub fn revision(&self) -> Result<u64> {
-        Ok(self
-            .meta("revision")?
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0))
+        Ok(self.revision)
+    }
+
+    /// Takes the next revision, for a change kept nowhere but in what is reported: written to
+    /// the store only when the ceiling is reached.
+    pub fn bump(&mut self) -> Result<u64> {
+        let next = self.revision + 1;
+        if next > self.ceiling {
+            let ceiling = next + REVISION_BLOCK;
+            self.set_meta("revision", &ceiling.to_string())?;
+            self.ceiling = ceiling;
+        }
+        self.revision = next;
+        Ok(next)
     }
 
     /// Runs `f` in one transaction. Revisions taken with [`Tx::bump`] are
-    /// stored with the changes.
+    /// stored with the changes (the ceiling raised in it when they reach it).
     pub fn write<T>(&mut self, f: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
-        let start = self.revision()?;
+        let start = self.revision;
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -220,14 +301,18 @@ impl Store {
         };
         let out = f(&mut w)?;
         let Tx { tx, revision } = w;
-        if revision != start {
+        let mut ceiling = self.ceiling;
+        if revision > ceiling {
+            ceiling = revision + REVISION_BLOCK;
             tx.execute(
                 "INSERT INTO meta (key, value) VALUES ('revision', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [revision.to_string()],
+                [ceiling.to_string()],
             )?;
         }
         tx.commit()?;
+        self.revision = revision;
+        self.ceiling = ceiling;
         Ok(out)
     }
 
@@ -303,22 +388,20 @@ impl Store {
 
     /// Operations that finished at or after `since_unix` (seconds).
     pub fn finished_operations_since(&self, since_unix: i64) -> Result<Vec<Operation>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT operation FROM operations WHERE finished != 0 ORDER BY id")?;
-        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
-        let mut out = Vec::new();
-        for b in rows {
-            let op = Operation::decode(b?.as_slice())?;
-            if op
-                .finished_at
-                .as_ref()
-                .is_some_and(|t| t.seconds >= since_unix)
-            {
-                out.push(op);
-            }
-        }
-        Ok(out)
+        let mut stmt = self.conn.prepare(
+            "SELECT operation FROM operations WHERE finished != 0 AND finished >= ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([since_unix.max(FINISHED_MIN)], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|b| Ok(Operation::decode(b?.as_slice())?))
+            .collect()
+    }
+
+    /// Removes the operations that finished before `before_unix` (seconds). Returns how many.
+    pub fn prune_operations(&self, before_unix: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM operations WHERE finished != 0 AND finished < ?1",
+            [before_unix],
+        )?)
     }
 
     /// A complete volume: (thin id, sectors).
@@ -389,6 +472,17 @@ impl Store {
     }
 }
 
+/// The least `finished` value of a finished operation (1 is an older towa-node's mark).
+const FINISHED_MIN: i64 = 2;
+
+/// The `finished` column of an operation: 0 while it runs, else when it finished.
+fn finished_value(op: &Operation) -> i64 {
+    match &op.finished_at {
+        None => 0,
+        Some(t) => t.seconds.max(FINISHED_MIN),
+    }
+}
+
 /// A write transaction.
 pub struct Tx<'a> {
     tx: Transaction<'a>,
@@ -438,7 +532,7 @@ impl Tx<'_> {
     }
 
     pub fn put_operation(&mut self, op: &Operation) -> Result<()> {
-        let finished = op.finished_at.is_some();
+        let finished = finished_value(op);
         self.tx.execute(
             "INSERT INTO operations (id, operation, finished) VALUES (?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET operation = excluded.operation,
@@ -550,7 +644,8 @@ mod tests {
             .unwrap();
         }
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.revision().unwrap(), 2);
+        // Up to the ceiling: never back.
+        assert!(s.revision().unwrap() >= 2);
         assert_eq!(s.node_id().unwrap(), node_id);
         assert_eq!(s.machine("m1").unwrap().unwrap().generation(), 1);
     }
@@ -587,6 +682,116 @@ mod tests {
         assert_eq!(
             s.allocations("slot").unwrap(),
             vec![(1, "a".into()), (2, "e".into()), (3, "c".into())]
+        );
+    }
+
+    #[test]
+    fn revisions_that_only_report_are_written_once_a_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let ceiling = |path: &Path| {
+            let c = Connection::open(path).unwrap();
+            c.query_row("SELECT value FROM meta WHERE key = 'revision'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+        };
+        let last;
+        {
+            let mut s = Store::open(&path).unwrap();
+            assert_eq!(s.bump().unwrap(), 1);
+            let first = ceiling(&path);
+            assert!(first >= 1);
+            for _ in 0..REVISION_BLOCK / 2 {
+                s.bump().unwrap();
+            }
+            // Within the block: nothing written.
+            assert_eq!(ceiling(&path), first);
+            // A write in the same sequence.
+            let r = s
+                .write(|tx| {
+                    tx.put_machine(&MachineRecord {
+                        spec: spec("m1", 1),
+                        deleted: false,
+                    })?;
+                    Ok(tx.bump())
+                })
+                .unwrap();
+            assert_eq!(r, REVISION_BLOCK / 2 + 2);
+            for _ in 0..REVISION_BLOCK {
+                s.bump().unwrap();
+            }
+            last = s.revision().unwrap();
+            assert!(ceiling(&path) >= last);
+        }
+        // An older towa-node reading the store goes on from the ceiling too.
+        let s = Store::open(&path).unwrap();
+        assert!(s.revision().unwrap() >= last);
+        assert_eq!(s.revision().unwrap(), ceiling(&path));
+    }
+
+    #[test]
+    fn a_store_written_before_revision_blocks_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        {
+            let s = Store::open(&path).unwrap();
+            // As an older towa-node left it: the exact last revision.
+            s.set_meta("revision", "41").unwrap();
+        }
+        let mut s = Store::open(&path).unwrap();
+        assert_eq!(s.revision().unwrap(), 41);
+        assert_eq!(s.bump().unwrap(), 42);
+    }
+
+    fn finished_op(id: &str, at: Option<i64>) -> Operation {
+        Operation {
+            id: id.into(),
+            finished_at: at.map(|seconds| prost_types::Timestamp { seconds, nanos: 0 }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn finished_operations_are_kept_by_when_and_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        {
+            let s = Store::open(&path).unwrap();
+            // As a towa-node before the finish time was kept would have written them.
+            for (op, finished) in [
+                (finished_op("old", Some(1_000)), 1),
+                (finished_op("recent", Some(5_000)), 1),
+                (finished_op("running", None), 0),
+            ] {
+                s.conn
+                    .execute(
+                        "INSERT INTO operations (id, operation, finished) VALUES (?1, ?2, ?3)",
+                        params![op.id, op.encode_to_vec(), finished],
+                    )
+                    .unwrap();
+            }
+        }
+        let mut s = Store::open(&path).unwrap();
+        s.write(|tx| tx.put_operation(&finished_op("new", Some(6_000))))
+            .unwrap();
+        let ids = |ops: Vec<Operation>| ops.into_iter().map(|o| o.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(s.finished_operations_since(4_000).unwrap()),
+            ["new", "recent"]
+        );
+        assert_eq!(
+            ids(s.finished_operations_since(0).unwrap()),
+            ["new", "old", "recent"]
+        );
+        assert_eq!(s.prune_operations(4_000).unwrap(), 1);
+        assert!(s.operation("old").unwrap().is_none());
+        assert_eq!(ids(s.unfinished_operations().unwrap()), ["running"]);
+        assert_eq!(
+            ids(s.finished_operations_since(0).unwrap()),
+            ["new", "recent"]
         );
     }
 

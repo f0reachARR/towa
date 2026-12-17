@@ -160,7 +160,7 @@ impl Node {
     pub fn put_machine(&self, spec: MachineSpec) -> Result<u64, ErrorDetail> {
         self.validate_shape(&spec)?;
         let mut st = self.state();
-        let existing = st.store.machine(&spec.id).map_err(internal)?;
+        let existing = st.machines.get(&spec.id).cloned();
         let deleted = match &existing {
             None => self.declared_new(&st, &spec)?,
             Some(r) => match declared_again(&st, r, &spec)? {
@@ -196,13 +196,17 @@ impl Node {
             status.error = None;
             status.conditions.clear();
         }
-        let revision = st
-            .store
+        let revision = self
+            .store()
             .write(|tx| {
                 tx.put_machine(&record)?;
                 Ok(tx.bump())
             })
             .map_err(internal)?;
+        st.machines.insert(id.clone(), record);
+        if deleted {
+            st.guests.phase_changed(&id, Phase::Running, Phase::Deleted);
+        }
         st.statuses.insert(id.clone(), status.clone());
         st.log.push(Event {
             revision,
@@ -230,7 +234,7 @@ impl Node {
 
     pub fn forget_machine(&self, id: &str) -> Result<(), ErrorDetail> {
         let mut st = self.state();
-        let Some(r) = st.store.machine(id).map_err(internal)? else {
+        let Some(r) = st.machines.get(id) else {
             return Ok(());
         };
         if !r.deleted {
@@ -239,13 +243,14 @@ impl Node {
                 "the machine has not been deleted",
             ));
         }
-        let revision = st
-            .store
+        let revision = self
+            .store()
             .write(|tx| {
                 tx.remove_machine(id)?;
                 Ok(tx.bump())
             })
             .map_err(internal)?;
+        st.machines.remove(id);
         st.statuses.remove(id);
         Self::emit(
             &mut st,
@@ -260,8 +265,7 @@ impl Node {
     /// change what is declared.
     pub fn running(&self, id: &str) -> Result<(Arc<dyn Runtime>, String), ErrorDetail> {
         let st = self.state();
-        let record = st.store.machine(id).map_err(internal)?;
-        let Some(record) = record.filter(|r| !r.deleted) else {
+        let Some(record) = st.machines.get(id).filter(|r| !r.deleted) else {
             return Err(err(ErrorKind::MachineNotFound, format!("no machine {id}")));
         };
         let phase = st.statuses.get(id).map(|s| s.phase());
@@ -272,10 +276,9 @@ impl Node {
             ));
         }
         let user = st
-            .store
-            .image(&record.spec.image_id)
-            .map_err(internal)?
-            .map(|i| i.user)
+            .images
+            .get(&record.spec.image_id)
+            .map(|i| i.user.clone())
             .unwrap_or_default();
         let rt = self
             .inner
@@ -292,26 +295,32 @@ impl Node {
         let st = self.state();
         let retention = self.inner.config.operation_retention.as_secs() as i64;
         let since = now().seconds - retention;
-        let mut operations = st.store.unfinished_operations().map_err(internal)?;
-        operations.extend(
-            st.store
-                .finished_operations_since(since)
-                .map_err(internal)?,
-        );
+        // Before the store: it takes the egress state, which is taken before the store
+        // (lock order: node state, egress state, store).
+        let node = node_status(&st, &self.inner.config);
+        let store = self.store();
+        let mut operations = store.unfinished_operations().map_err(internal)?;
+        // With the progress reported since they were written.
+        for op in &mut operations {
+            if let Some(p) = st.progress.get(&op.id) {
+                *op = p.clone();
+            }
+        }
+        operations.extend(store.finished_operations_since(since).map_err(internal)?);
         let mut machines: Vec<_> = st.statuses.values().cloned().collect();
         machines.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(NodeState {
-            revision: st.store.revision().map_err(internal)?,
-            node: Some(node_status(&st, &self.inner.config)),
+            revision: store.revision().map_err(internal)?,
+            node: Some(node),
             machines,
-            images: st.store.images().map_err(internal)?,
+            images: st.images.values().cloned().collect(),
             operations,
         })
     }
 
     pub fn subscribe(&self, from_revision: u64) -> Result<Subscription, ErrorDetail> {
         let st = self.state();
-        let current = st.store.revision().map_err(internal)?;
+        let current = self.store().revision().map_err(internal)?;
         if from_revision > current {
             return Err(err(
                 ErrorKind::RevisionExpired,
@@ -334,9 +343,8 @@ impl Node {
         spec: &MachineSpec,
     ) -> Result<(), ErrorDetail> {
         let guest_written = st
-            .store
-            .image(&spec.image_id)
-            .map_err(internal)?
+            .images
+            .get(&spec.image_id)
             .is_some_and(|i| i.guest_written);
         let takes = self
             .inner
@@ -360,7 +368,7 @@ impl Node {
 }
 
 fn check_image(st: &State, spec: &MachineSpec) -> Result<(), ErrorDetail> {
-    match st.store.image(&spec.image_id).map_err(internal)? {
+    match st.images.get(&spec.image_id) {
         Some(img) if img.state() == ImageState::Ready => Ok(()),
         None if st.importing.contains(&spec.image_id) => Ok(()),
         _ => Err(err(ErrorKind::ImageNotFound, "the node has no such image")
@@ -424,9 +432,19 @@ fn declared_again(
         }
         return Ok(Declared::Newer { deleted: true });
     }
-    if spec.desired() != DesiredState::Deleted {
-        check_change(st, r, spec)?;
+    if spec.desired() == DesiredState::Deleted {
+        return Ok(Declared::Newer { deleted: false });
     }
+    // Once a deletion is accepted, the machine goes: a newer declaration to keep it (running,
+    // stopped or suspended) would make it again from its image, which is not what the deletion
+    // asked for. Refused as after the deletion is carried out.
+    if r.spec.desired() == DesiredState::Deleted {
+        return Err(err(
+            ErrorKind::InvalidSpec,
+            "the machine is being deleted; forget it once deleted before reusing the id",
+        ));
+    }
+    check_change(st, r, spec)?;
     Ok(Declared::Newer { deleted: false })
 }
 

@@ -2,9 +2,9 @@
 
 use std::pin::Pin;
 
-use tokio::sync::{broadcast, mpsc};
-use tokio_stream::Stream;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status};
 use towa_node_proto::v1::node_server::{self, NodeServer};
 use towa_node_proto::v1::{
@@ -26,8 +26,25 @@ impl NodeService {
     }
 
     pub fn into_server(self) -> NodeServer<Self> {
-        NodeServer::new(self)
+        NodeServer::new(self).max_decoding_message_size(MESSAGE_MAX)
     }
+}
+
+/// The largest message towa-api may send: an egress configuration holds every machine of the
+/// node with egress (tonic's default, 4 MiB, would cap their number).
+pub const MESSAGE_MAX: usize = 16 * 1024 * 1024;
+
+/// Runs a call of the node that writes the store durably on a blocking thread, so that no
+/// async thread waits for the disk.
+async fn blocking<T: Send + 'static>(
+    node: &Node,
+    f: impl FnOnce(&Node) -> Result<T, ErrorDetail> + Send + 'static,
+) -> Result<T, Status> {
+    let node = node.clone();
+    tokio::task::spawn_blocking(move || f(&node))
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(Status::from)
 }
 
 fn missing(field: &str) -> Status {
@@ -45,7 +62,7 @@ impl node_server::Node for NodeService {
         req: Request<PutEgressRequest>,
     ) -> Result<Response<PutEgressResponse>, Status> {
         let config = req.into_inner().config.ok_or_else(|| missing("config"))?;
-        let version = self.node.put_egress(config)?;
+        let version = blocking(&self.node, move |n| n.put_egress(config)).await?;
         Ok(Response::new(PutEgressResponse { version }))
     }
 
@@ -67,7 +84,7 @@ impl node_server::Node for NodeService {
         req: Request<PutMachineRequest>,
     ) -> Result<Response<PutMachineResponse>, Status> {
         let spec = req.into_inner().spec.ok_or_else(|| missing("spec"))?;
-        let accepted_generation = self.node.put_machine(spec)?;
+        let accepted_generation = blocking(&self.node, move |n| n.put_machine(spec)).await?;
         Ok(Response::new(PutMachineResponse {
             accepted_generation,
         }))
@@ -77,7 +94,8 @@ impl node_server::Node for NodeService {
         &self,
         req: Request<ForgetMachineRequest>,
     ) -> Result<Response<ForgetMachineResponse>, Status> {
-        self.node.forget_machine(&req.into_inner().id)?;
+        let id = req.into_inner().id;
+        blocking(&self.node, move |n| n.forget_machine(&id)).await?;
         Ok(Response::new(ForgetMachineResponse {}))
     }
 
@@ -85,47 +103,30 @@ impl node_server::Node for NodeService {
         &self,
         _req: Request<GetStateRequest>,
     ) -> Result<Response<NodeState>, Status> {
-        Ok(Response::new(self.node.get_state()?))
+        Ok(Response::new(
+            blocking(&self.node, |n| n.get_state()).await?,
+        ))
     }
 
     type WatchStream = EventStream;
 
+    /// The events after the revision, then the live ones, read by the response itself (no task
+    /// per watcher). A watcher that falls behind the live stream ends with REVISION_EXPIRED.
     async fn watch(&self, req: Request<WatchRequest>) -> Result<Response<EventStream>, Status> {
         let sub = self.node.subscribe(req.into_inner().from_revision)?;
-        let (tx, rx) = mpsc::channel(64);
-        tokio::spawn(async move {
-            let mut last = 0;
-            for ev in sub.backlog {
-                last = ev.revision;
-                if tx.send(Ok(ev)).await.is_err() {
-                    return;
-                }
-            }
-            let mut live = sub.live;
-            loop {
-                match live.recv().await {
-                    Ok(ev) if ev.revision <= last => continue,
-                    Ok(ev) => {
-                        last = ev.revision;
-                        if tx.send(Ok(ev)).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // The watcher fell behind: it must start again from GetState.
-                        let status = ErrorDetail::new(
-                            ErrorKind::RevisionExpired,
-                            "the watcher fell behind; start again from GetState",
-                        )
-                        .into();
-                        let _ = tx.send(Err(status)).await;
-                        return;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return,
-                }
-            }
+        let last = sub.backlog.last().map_or(0, |e| e.revision);
+        let backlog = tokio_stream::iter(sub.backlog).map(|ev| Ok(Event::clone(&ev)));
+        let live = BroadcastStream::new(sub.live).filter_map(move |r| match r {
+            Ok(ev) if ev.revision <= last => None,
+            Ok(ev) => Some(Ok(Event::clone(&ev))),
+            Err(BroadcastStreamRecvError::Lagged(_)) => Some(Err(ErrorDetail::new(
+                ErrorKind::RevisionExpired,
+                "the watcher fell behind; start again from GetState",
+            )
+            .into())),
         });
-        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        // tonic ends the response at its first error: nothing goes after it.
+        Ok(Response::new(Box::pin(backlog.chain(live))))
     }
 
     async fn start_operation(
@@ -134,6 +135,7 @@ impl node_server::Node for NodeService {
     ) -> Result<Response<Operation>, Status> {
         let req = req.into_inner();
         let spec = req.spec.ok_or_else(|| missing("spec"))?;
-        Ok(Response::new(self.node.start_operation(req.id, spec)?))
+        let op = blocking(&self.node, move |n| n.start_operation(req.id, spec)).await?;
+        Ok(Response::new(op))
     }
 }

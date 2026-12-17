@@ -1,5 +1,7 @@
 //! Operations: images imported, committed and deleted.
 
+use std::sync::Arc;
+
 use towa_node_proto::v1::{
     CommitImage, DeleteImage, DesiredState, ErrorDetail, ErrorKind, Image, ImageState, ImportImage,
     Operation, OperationSpec, OperationState, Phase, Progress, event, operation, operation_spec,
@@ -20,7 +22,8 @@ impl Node {
             ));
         }
         let mut st = self.state();
-        if let Some(op) = st.store.operation(&id).map_err(internal)? {
+        let found = self.store().operation(&id).map_err(internal)?;
+        if let Some(op) = found {
             if op.spec.as_ref() == Some(&spec) {
                 return Ok(op);
             }
@@ -48,15 +51,15 @@ impl Node {
                 committing = Some((c.image_id.clone(), c.machine_id.clone()));
             }
             operation_spec::Kind::DeleteImage(del) => {
-                let Some(mut img) = st.store.image(&del.image_id).map_err(internal)? else {
+                let Some(mut img) = st.images.get(&del.image_id).cloned() else {
                     return Err(err(ErrorKind::ImageNotFound, "the node has no such image"));
                 };
                 img.state = ImageState::Deleting as i32;
                 deleting = Some(img);
             }
         }
-        let (r_op, r_img) = st
-            .store
+        let (r_op, r_img) = self
+            .store()
             .write(|tx| {
                 let r_img = match &deleting {
                     Some(img) => {
@@ -70,10 +73,17 @@ impl Node {
             })
             .map_err(internal)?;
         if let (Some(r), Some(img)) = (r_img, deleting) {
+            st.images.insert(img.id.clone(), img.clone());
             Self::emit(&mut st, r, event::Object::Image(img));
         }
-        if let operation_spec::Kind::ImportImage(imp) = kind {
-            st.importing.insert(imp.image_id.clone());
+        match kind {
+            operation_spec::Kind::ImportImage(imp) => {
+                st.importing.insert(imp.image_id.clone());
+            }
+            operation_spec::Kind::DeleteImage(del) => {
+                *st.deleting.entry(del.image_id.clone()).or_default() += 1;
+            }
+            operation_spec::Kind::CommitImage(_) => {}
         }
         if let Some((image, machine)) = committing {
             st.importing.insert(image.clone());
@@ -85,10 +95,50 @@ impl Node {
         Ok(op)
     }
 
-    /// Writes an operation and reports it.
-    fn save_operation(&self, op: &Operation, image: Option<ImageChange>) {
+    /// Reports an operation's progress, without writing it.
+    fn report_progress(&self, op: &Operation) {
         let mut st = self.state();
-        let result = st.store.write(|tx| {
+        let revision = match self.store().bump() {
+            Ok(r) => r,
+            Err(e) => {
+                internal(e);
+                return;
+            }
+        };
+        st.progress.insert(op.id.clone(), op.clone());
+        Self::emit(&mut st, revision, event::Object::Operation(op.clone()));
+    }
+
+    /// Writes an operation (with the change it made to an image) and reports it, on a
+    /// blocking thread.
+    async fn save_operation(&self, op: Operation, image: Option<ImageChange>) {
+        self.blocking(move |n| n.save_operation_now(&op, image))
+            .await;
+    }
+
+    fn save_operation_now(&self, op: &Operation, image: Option<ImageChange>) {
+        let mut st = self.state();
+        let image = match image {
+            Some(ImageChange::DeletionEnded { image, id, removed }) => {
+                let n = st.deleting.entry(id.clone()).or_default();
+                *n = n.saturating_sub(1);
+                let last = *n == 0;
+                if last {
+                    st.deleting.remove(&id);
+                }
+                match image {
+                    Some(_) if removed => Some(ImageChange::Remove(id)),
+                    // Still whole: machines may be declared on it again.
+                    Some(mut img) if last => {
+                        img.state = ImageState::Ready as i32;
+                        Some(ImageChange::Put(img))
+                    }
+                    _ => None,
+                }
+            }
+            other => other,
+        };
+        let result = self.store().write(|tx| {
             let r_img = match &image {
                 Some(ImageChange::Put(img)) => {
                     tx.put_image(img)?;
@@ -98,7 +148,7 @@ impl Node {
                     tx.remove_image(id)?;
                     Some(tx.bump())
                 }
-                None => None,
+                Some(ImageChange::DeletionEnded { .. }) | None => None,
             };
             tx.put_operation(op)?;
             Ok((r_img, tx.bump()))
@@ -112,13 +162,16 @@ impl Node {
         };
         match (r_img, image) {
             (Some(r), Some(ImageChange::Put(img))) => {
+                st.images.insert(img.id.clone(), img.clone());
                 Self::emit(&mut st, r, event::Object::Image(img))
             }
             (Some(r), Some(ImageChange::Remove(id))) => {
+                st.images.remove(&id);
                 Self::emit(&mut st, r, event::Object::ImageRemoved(id))
             }
             _ => {}
         }
+        st.progress.remove(&op.id);
         Self::emit(&mut st, r_op, event::Object::Operation(op.clone()));
     }
 
@@ -132,7 +185,7 @@ impl Node {
             return;
         };
         op.state = OperationState::Running as i32;
-        self.save_operation(&op, None);
+        self.save_operation(op.clone(), None).await;
         match kind {
             operation_spec::Kind::ImportImage(imp) => self.import_image(op, &imp).await,
             operation_spec::Kind::CommitImage(c) => self.commit_image(op, &c).await,
@@ -154,7 +207,7 @@ impl Node {
                 total,
                 unit: "bytes".into(),
             });
-            node.save_operation(&p, None);
+            node.report_progress(&p);
         };
         let result = self
             .inner
@@ -185,20 +238,18 @@ impl Node {
                 None
             }
         };
-        self.save_operation(&op, change);
+        self.save_operation(op, change).await;
         self.state().importing.remove(&imp.image_id);
-        self.wake_all();
+        self.wake_for_image(&imp.image_id, None);
     }
 
     /// Makes an image of a stopped machine's disk.
     async fn commit_image(&self, mut op: Operation, c: &CommitImage) {
         let (parent, class) = {
             let st = self.state();
-            let record = st.store.machine(&c.machine_id).ok().flatten();
-            let parent = record
-                .as_ref()
-                .and_then(|r| st.store.image(&r.spec.image_id).ok().flatten());
-            (parent, record.map(|r| r.spec.runtime_class))
+            let record = st.machines.get(&c.machine_id);
+            let parent = record.and_then(|r| st.images.get(&r.spec.image_id).cloned());
+            (parent, record.map(|r| r.spec.runtime_class.clone()))
         };
         // Fails closed: a class or a parent the node cannot tell about (a class no longer
         // configured, a store that cannot be read) marks the image as a guest's.
@@ -237,17 +288,28 @@ impl Node {
                 None
             }
         };
-        self.save_operation(&op, change);
+        self.save_operation(op, change).await;
         {
             let mut st = self.state();
             st.importing.remove(&c.image_id);
             st.committing.remove(&c.image_id);
         }
-        self.wake_all();
+        self.wake_for_image(&c.image_id, Some(&c.machine_id));
     }
 
-    /// Deletes an image once no machine is declared on it.
+    /// Deletes an image once no machine is declared on it, one deletion of it at a time. A
+    /// failed deletion puts the image back to ready, unless another deletion of it is still to
+    /// run.
     async fn delete_image(&self, mut op: Operation, del: &DeleteImage) {
+        let turn = self
+            .inner
+            .image_deletions
+            .lock()
+            .unwrap()
+            .entry(del.image_id.clone())
+            .or_default()
+            .clone();
+        let guard = turn.lock().await;
         loop {
             let changed = self.inner.machines_changed.notified();
             tokio::pin!(changed);
@@ -257,38 +319,54 @@ impl Node {
             }
             changed.await;
         }
-        let image = self.state().store.image(&del.image_id).ok().flatten();
+        let image = self.state().images.get(&del.image_id).cloned();
         let result = match &image {
             Some(img) => self.inner.images.delete(img).await,
             None => Ok(()),
         };
         op.finished_at = Some(now());
-        let change = match result {
-            Ok(()) => {
-                op.state = OperationState::Succeeded as i32;
-                image.map(|_| ImageChange::Remove(del.image_id.clone()))
-            }
+        let removed = result.is_ok();
+        match result {
+            Ok(()) => op.state = OperationState::Succeeded as i32,
             Err(f) => {
                 op.state = OperationState::Failed as i32;
                 op.error = Some(f.detail);
-                None
             }
+        }
+        let change = ImageChange::DeletionEnded {
+            image,
+            id: del.image_id.clone(),
+            removed,
         };
-        self.save_operation(&op, change);
+        self.save_operation(op, Some(change)).await;
+        drop(guard);
+        let mut turns = self.inner.image_deletions.lock().unwrap();
+        // Ours and the map's: no other deletion of the image waits for its turn.
+        if Arc::strong_count(&turn) == 2 {
+            turns.remove(&del.image_id);
+        }
     }
 
     fn image_in_use(&self, image_id: &str) -> bool {
-        let st = self.state();
-        st.store
-            .machines()
-            .map(|ms| ms.iter().any(|m| !m.deleted && m.spec.image_id == image_id))
-            .unwrap_or(true)
+        self.state()
+            .machines
+            .values()
+            .any(|m| !m.deleted && m.spec.image_id == image_id)
     }
 }
 
 enum ImageChange {
     Put(Image),
     Remove(String),
+    /// A DeleteImage ended (`removed` or failed): its count goes down, then the image is
+    /// removed, or put back to ready if it failed and no other deletion of it is pending.
+    /// Decided under the lock that writes it, so that a deletion started meanwhile keeps the
+    /// image DELETING.
+    DeletionEnded {
+        image: Option<Image>,
+        id: String,
+        removed: bool,
+    },
 }
 
 /// The user an operation named for its image, else `otherwise`.
@@ -327,9 +405,7 @@ fn check_import(st: &State, imp: &ImportImage) -> Result<(), ErrorDetail> {
             "the image reference is missing",
         ));
     }
-    if st.store.image(&imp.image_id).map_err(internal)?.is_some()
-        || st.importing.contains(&imp.image_id)
-    {
+    if st.images.contains_key(&imp.image_id) || st.importing.contains(&imp.image_id) {
         return Err(err(
             ErrorKind::AlreadyExists,
             "the node already has this image id",
@@ -347,18 +423,15 @@ fn check_commit(st: &State, c: &CommitImage) -> Result<(), ErrorDetail> {
         ));
     }
     check_user(&c.user)?;
-    if st.store.image(&c.image_id).map_err(internal)?.is_some()
-        || st.importing.contains(&c.image_id)
-    {
+    if st.images.contains_key(&c.image_id) || st.importing.contains(&c.image_id) {
         return Err(err(
             ErrorKind::AlreadyExists,
             "the node already has this image id",
         ));
     }
     let record = st
-        .store
-        .machine(&c.machine_id)
-        .map_err(internal)?
+        .machines
+        .get(&c.machine_id)
         .filter(|r| !r.deleted)
         .ok_or_else(|| err(ErrorKind::MachineNotFound, "the node has no such machine"))?;
     let status = st.statuses.get(&c.machine_id);

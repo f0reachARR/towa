@@ -285,7 +285,7 @@ pub async fn write_file(
             size: content.len() as u64,
         })),
     }];
-    for c in content.chunks(100 * 1024) {
+    for c in content.chunks(towa_node_proto::DATA_CHUNK_MAX) {
         msgs.push(WriteFileRequest {
             msg: Some(write_file_request::Msg::Data(c.to_vec())),
         });

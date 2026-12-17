@@ -152,6 +152,11 @@ pub fn user_spec_ok(spec: &str) -> bool {
 /// is refused as INVALID_ARGUMENT.
 pub const PORT_DATA_MAX: usize = 64 * 1024;
 
+/// The most data one message of a data plane stream carries towards the machine: exec stdin
+/// (`ExecRequest.stdin`), file content (`WriteFileRequest.data`) and port data. More is refused
+/// as INVALID_ARGUMENT.
+pub const DATA_CHUNK_MAX: usize = PORT_DATA_MAX;
+
 #[cfg(test)]
 mod hostname_tests {
     use super::{hostname_from, hostname_ok};

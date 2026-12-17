@@ -1,7 +1,7 @@
 //! The core of towa-node: takes declarations, keeps them, reconciles machines
 //! to them and reports what it sees. The gRPC server is a thin layer on top.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
@@ -9,20 +9,23 @@ use prost_types::Timestamp;
 use tokio::sync::{Notify, watch};
 use towa_node_proto::condition;
 use towa_node_proto::v1::{
-    Capacity, ErrorDetail, ErrorKind, Event, MachineStatus, Phase, event, operation_spec,
+    Capacity, ErrorDetail, ErrorKind, Event, Image, MachineStatus, Operation, Phase, event,
+    operation_spec,
 };
 
 use crate::events::EventLog;
 use crate::runtime::{ImageBackend, Observed, Runtime};
-use crate::store::{Store, StoreError};
+use crate::store::{MachineRecord, SharedStore, Store, StoreError};
 
 mod api;
 mod egress;
+mod guests;
 mod operations;
 mod reconcile;
 mod status;
 
 pub use crate::runtime::MIB;
+pub use guests::Guest;
 
 pub const COND_RECONCILING: condition::Type = condition::Type::Reconciling;
 
@@ -107,6 +110,12 @@ pub struct Node {
 struct Inner {
     node_id: String,
     config: Config,
+    /// Shared with the egress. Lock order: `state`, then the egress's state, then the store;
+    /// nothing that takes the egress's state runs while the store is held. Writes that must be
+    /// durable before they are reported (declarations, operations, deletions) run on blocking
+    /// threads, but under `state` (their revision orders their event), so callers of `state`
+    /// may still wait for them.
+    store: SharedStore,
     runtimes: HashMap<String, Arc<dyn Runtime>>,
     images: Arc<dyn ImageBackend>,
     state: Mutex<State>,
@@ -124,18 +133,35 @@ struct Inner {
     clock_checked: Mutex<HashSet<String>>,
     suspends: tokio::sync::Semaphore,
     restores: tokio::sync::Semaphore,
+    /// One image deletion at a time per image: two DeleteImage operations on one image take
+    /// turns.
+    image_deletions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 struct State {
-    store: Store,
     log: EventLog,
     statuses: HashMap<String, MachineStatus>,
+    /// The store's machines and images, kept in memory too: written to the store first, then
+    /// here, under this lock.
+    machines: HashMap<String, MachineRecord>,
+    images: BTreeMap<String, Image>,
     /// Images being imported or committed by an unfinished operation.
     importing: HashSet<String>,
     /// Images being committed by an unfinished operation, and the machine each is from.
     committing: HashMap<String, String>,
     /// Room taken by a create or start in progress.
     reserved: HashMap<String, Reservation>,
+    /// Unfinished DeleteImage operations per image: the last one to fail puts the image back
+    /// to ready.
+    deleting: HashMap<String, usize>,
+    /// Unfinished operations' progress since they were last written: reported, not kept (an
+    /// operation that resumes after a restart reports it again).
+    progress: HashMap<String, Operation>,
+    /// Running machines' guest agents, for the data plane.
+    guests: guests::Guests,
+    /// Machines found running when this process started, until they leave running: only
+    /// their egress check is lenient (docs/design/egress.md).
+    found_running: HashSet<String>,
 }
 
 enum Reservation {
@@ -168,18 +194,76 @@ fn phase_of(observed: Observed) -> Phase {
     }
 }
 
+/// What the node starts from: its id, machines, images, unfinished operations, and a fresh
+/// revision for the statuses rebuilt at start.
+#[allow(clippy::type_complexity)]
+fn load(
+    store: &mut Store,
+) -> Result<
+    (
+        String,
+        Vec<MachineRecord>,
+        BTreeMap<String, Image>,
+        Vec<Operation>,
+        u64,
+    ),
+    StoreError,
+> {
+    let node_id = store.node_id()?;
+    let records = store.machines()?;
+    let images = store
+        .images()?
+        .into_iter()
+        .map(|i| (i.id.clone(), i))
+        .collect();
+    let unfinished = store.unfinished_operations()?;
+    let revision = store.bump()?;
+    Ok((node_id, records, images, unfinished, revision))
+}
+
+/// The images that unfinished operations import or commit, commit (with their machines) and
+/// delete (with how many deletions of each).
+#[allow(clippy::type_complexity)]
+fn images_in_progress(
+    unfinished: &[Operation],
+) -> (
+    HashSet<String>,
+    HashMap<String, String>,
+    HashMap<String, usize>,
+) {
+    let (mut importing, mut committing, mut deleting) =
+        (HashSet::new(), HashMap::new(), HashMap::new());
+    for op in unfinished {
+        match op.spec.as_ref().and_then(|s| s.kind.as_ref()) {
+            Some(operation_spec::Kind::ImportImage(i)) => {
+                importing.insert(i.image_id.clone());
+            }
+            Some(operation_spec::Kind::CommitImage(c)) => {
+                importing.insert(c.image_id.clone());
+                committing.insert(c.image_id.clone(), c.machine_id.clone());
+            }
+            Some(operation_spec::Kind::DeleteImage(d)) => {
+                *deleting.entry(d.image_id.clone()).or_default() += 1;
+            }
+            None => {}
+        }
+    }
+    (importing, committing, deleting)
+}
+
 impl Node {
-    /// Opens the node on `store`, adopts what exists and starts reconciling.
+    /// Opens the node on `store` (shared with its egress, if it has one), adopts what exists
+    /// and starts reconciling.
     pub async fn start(
-        mut store: Store,
+        store: impl Into<SharedStore>,
         runtimes: Vec<Arc<dyn Runtime>>,
-        images: Arc<dyn ImageBackend>,
+        backend: Arc<dyn ImageBackend>,
         config: Config,
     ) -> Result<Node, StoreError> {
-        let node_id = store.node_id()?;
+        let shared: SharedStore = store.into();
+        let (node_id, records, images, unfinished, revision) = load(&mut shared.lock())?;
         let runtimes: HashMap<_, _> = runtimes.into_iter().map(|r| (r.class().name, r)).collect();
 
-        let records = store.machines()?;
         let mut statuses = HashMap::new();
         for r in &records {
             let phase = if r.deleted {
@@ -208,42 +292,38 @@ impl Node {
                 },
             );
         }
-        let unfinished = store.unfinished_operations()?;
-        let importing = unfinished
-            .iter()
-            .filter_map(|op| match op.spec.as_ref()?.kind.as_ref()? {
-                operation_spec::Kind::ImportImage(i) => Some(i.image_id.clone()),
-                operation_spec::Kind::CommitImage(c) => Some(c.image_id.clone()),
-                _ => None,
-            })
+        let (importing, committing, deleting) = images_in_progress(&unfinished);
+        let found_running = statuses
+            .values()
+            .filter(|s| s.phase() == Phase::Running)
+            .map(|s| s.id.clone())
             .collect();
-        let committing = unfinished
-            .iter()
-            .filter_map(|op| match op.spec.as_ref()?.kind.as_ref()? {
-                operation_spec::Kind::CommitImage(c) => {
-                    Some((c.image_id.clone(), c.machine_id.clone()))
-                }
-                _ => None,
-            })
-            .collect();
-        // Statuses rebuilt at start are reported under a fresh revision.
-        let revision = store.write(|tx| Ok(tx.bump()))?;
         let log = EventLog::new(revision, config.event_history);
         let config_limits = (config.max_suspends, config.max_restores);
 
+        let machines = records
+            .iter()
+            .map(|r| (r.id().to_owned(), r.clone()))
+            .collect();
         let node = Node {
             inner: Arc::new(Inner {
                 node_id,
                 config,
+                store: shared,
                 runtimes,
-                images,
+                images: backend,
                 state: Mutex::new(State {
-                    store,
                     log,
                     statuses,
+                    machines,
+                    images,
                     importing,
                     committing,
                     reserved: HashMap::new(),
+                    deleting,
+                    progress: HashMap::new(),
+                    guests: guests::Guests::default(),
+                    found_running,
                 }),
                 wakers: Mutex::new(HashMap::new()),
                 machines_changed: Notify::new(),
@@ -252,6 +332,7 @@ impl Node {
                 clock_checked: Mutex::new(HashSet::new()),
                 suspends: tokio::sync::Semaphore::new(config_limits.0.max(1)),
                 restores: tokio::sync::Semaphore::new(config_limits.1.max(1)),
+                image_deletions: Mutex::new(HashMap::new()),
             }),
         };
         if let Some(e) = &node.inner.config.egress {
@@ -265,6 +346,7 @@ impl Node {
                 }
             });
         }
+        node.spawn(node.clone().prune_operations());
         for r in records.iter().filter(|r| !r.deleted) {
             node.spawn_reconciler(r.id());
         }
@@ -294,6 +376,20 @@ impl Node {
         self.inner.state.lock().unwrap()
     }
 
+    /// The store: after `state` and the egress's state, if they are taken.
+    fn store(&self) -> MutexGuard<'_, Store> {
+        self.inner.store.lock()
+    }
+
+    /// Runs `f` on a blocking thread: for what writes the store durably (an fsync), so that
+    /// the calling task's thread does not wait for the disk.
+    async fn blocking<T: Send + 'static>(&self, f: impl FnOnce(&Node) -> T + Send + 'static) -> T {
+        let node = self.clone();
+        tokio::task::spawn_blocking(move || f(&node))
+            .await
+            .expect("a store write panicked")
+    }
+
     pub fn node_id(&self) -> &str {
         &self.inner.node_id
     }
@@ -309,18 +405,42 @@ impl Node {
         if new == old {
             return;
         }
-        let revision = match st.store.write(|tx| Ok(tx.bump())) {
+        // Kept only in what is reported: no write of its own.
+        let revision = match self.store().bump() {
             Ok(r) => r,
             Err(e) => {
                 internal(e);
                 return;
             }
         };
+        st.guests.phase_changed(id, old.phase(), new.phase());
+        if new.phase() != Phase::Running {
+            st.found_running.remove(id);
+        }
         st.statuses.insert(id.to_owned(), new.clone());
         st.log.push(Event {
             revision,
             object: Some(event::Object::Machine(new)),
         });
+    }
+
+    /// Removes finished operations older than `operation_retention` from the store, now and
+    /// then: they are no longer in `GetState` either.
+    async fn prune_operations(self) {
+        let retention = self.inner.config.operation_retention;
+        let every = retention.clamp(Duration::from_secs(1), Duration::from_secs(600));
+        loop {
+            let before = now().seconds - retention.as_secs() as i64;
+            match self
+                .blocking(move |n| n.store().prune_operations(before))
+                .await
+            {
+                Ok(0) => {}
+                Ok(n) => tracing::debug!(n, "finished operations pruned"),
+                Err(e) => tracing::warn!(error = %e, "pruning finished operations"),
+            }
+            tokio::time::sleep(every).await;
+        }
     }
 
     fn emit(st: &mut State, revision: u64, object: event::Object) {

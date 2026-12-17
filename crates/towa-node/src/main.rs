@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use tokio_stream::wrappers::TcpListenerStream;
-use towa_node::data::DataService;
+use towa_node::data::{DataService, serve};
 use towa_node::node::{self, MIB, Node};
 use towa_node::runtime::firecracker::{self, Firecracker};
 use towa_node::runtime::gvisor::{self, Gvisor};
@@ -22,7 +22,7 @@ use towa_node::runtime::thin::ThinPool;
 use towa_node::runtime::thin_images::ThinImages;
 use towa_node::runtime::{ImageBackend, Runtime};
 use towa_node::server::NodeService;
-use towa_node::store::Store;
+use towa_node::store::{SharedStore, Store};
 use towa_node_proto::v1::Capacity;
 
 #[derive(Deserialize)]
@@ -187,8 +187,11 @@ async fn main() {
     std::fs::create_dir_all(&cfg.state_dir)
         .unwrap_or_else(|e| fail(format!("{}: {e}", cfg.state_dir.display())));
     let db = cfg.state_dir.join("state.db");
-    let store = Store::open(&db).unwrap_or_else(|e| fail(format!("{}: {e}", db.display())));
-    let node_id = store.node_id().unwrap_or_else(|e| fail(e));
+    // One connection for the node and its egress; the runtimes open their own.
+    let store = SharedStore::new(
+        Store::open(&db).unwrap_or_else(|e| fail(format!("{}: {e}", db.display()))),
+    );
+    let node_id = store.lock().node_id().unwrap_or_else(|e| fail(e));
     let pool = Arc::new(
         ThinPool::open(&cfg.thin.pool, &cfg.prefix, &db)
             .await
@@ -208,7 +211,7 @@ async fn main() {
     ));
     let egress = match &cfg.egress {
         None => None,
-        Some(e) => Some(egress_settings(&cfg, e).await),
+        Some(e) => Some(egress_settings(&cfg, e, &store).await),
     };
     let node = Node::start(store, runtimes, images, node_config(&cfg, egress))
         .await
@@ -316,7 +319,11 @@ fn gvisor_runtime(
 }
 
 /// kanata, checked to have what towa-node needs, and the host's rules for it loaded.
-async fn egress_settings(cfg: &Config, e: &EgressConfig) -> node::EgressSettings {
+async fn egress_settings(
+    cfg: &Config,
+    e: &EgressConfig,
+    store: &SharedStore,
+) -> node::EgressSettings {
     if e.link_prefix.is_empty() || e.link_prefix.len() > 11 {
         fail("egress.link_prefix: 1 to 11 bytes");
     }
@@ -344,9 +351,7 @@ async fn egress_settings(cfg: &Config, e: &EgressConfig) -> node::EgressSettings
     )
     .await
     .unwrap_or_else(|err| fail(format!("egress: {err}")));
-    let own =
-        Store::open(&cfg.state_dir.join("state.db")).unwrap_or_else(|err| fail(format!("{err:?}")));
-    let egress = towa_node::egress::Egress::open(kanata, own)
+    let egress = towa_node::egress::Egress::open(kanata, store.clone())
         .unwrap_or_else(|err| fail(format!("egress: {err}")));
     node::EgressSettings {
         egress,
@@ -386,14 +391,10 @@ async fn serve(cfg: &Config, node: &Node, keys: Vec<ed25519_dalek::VerifyingKey>
     let control = tonic::transport::Server::builder()
         .add_service(NodeService::new(node.clone()).into_server())
         .serve_with_incoming(TcpListenerStream::new(control));
-    // HTTP/2 flow control: a stream's window well under the connection's, so that streams
-    // stalled on one connection (a forwarded port whose server stops reading, an exec whose
-    // stdin is not read) leave the connection's window to its other streams.
-    let data = tonic::transport::Server::builder()
-        .initial_stream_window_size(towa_node::data::STREAM_WINDOW)
-        .initial_connection_window_size(towa_node::data::CONNECTION_WINDOW)
-        .add_service(DataService::new(node.clone(), keys).into_server())
-        .serve_with_incoming(TcpListenerStream::new(data));
+    let data_service = DataService::new(node.clone(), keys);
+    let data = serve::builder(data_service.admission())
+        .add_service(data_service.into_server())
+        .serve_with_incoming(serve::incoming(data, serve::MAX_CONNECTIONS));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .unwrap_or_else(|e| fail(e));
     tokio::select! {

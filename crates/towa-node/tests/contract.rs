@@ -567,6 +567,38 @@ async fn a_repeated_deletion_is_accepted_before_and_after_it_finishes() {
 }
 
 #[tokio::test]
+async fn a_machine_being_deleted_is_not_declared_back() {
+    let mut h = Harness::new().await;
+    h.import("img").await;
+    h.put(spec("m1", 1, DesiredState::Running)).await.unwrap();
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+
+    // Both before the reconciler can act on the deletion.
+    h.node
+        .put_machine(spec("m1", 2, DesiredState::Deleted))
+        .unwrap();
+    for desired in [
+        DesiredState::Running,
+        DesiredState::Stopped,
+        DesiredState::Suspended,
+    ] {
+        let e = h.node.put_machine(spec("m1", 3, desired)).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidSpec, "{desired:?}: {e:?}");
+    }
+    // A newer deletion is still taken.
+    assert_eq!(
+        h.node
+            .put_machine(spec("m1", 3, DesiredState::Deleted))
+            .unwrap(),
+        3
+    );
+    h.wait_machine("m1", "deleted", |m| reconciled(m, 3, Phase::Deleted))
+        .await;
+    assert_eq!(h.runtime.observed("m1"), Observed::Absent);
+}
+
+#[tokio::test]
 async fn forgetting_a_machine_is_reported() {
     let mut h = Harness::new().await;
     h.import("img").await;
@@ -669,4 +701,43 @@ async fn the_runtime_class_cannot_change() {
     let e = ErrorDetail::from_status(&e).expect("a typed error");
     assert_eq!(e.kind(), ErrorKind::InvalidSpec);
     assert_eq!(e.metadata["field"], "runtime_class");
+}
+
+/// A watcher that falls behind the live events ends with REVISION_EXPIRED, after the events it
+/// did get.
+#[tokio::test]
+async fn a_watcher_that_falls_behind_is_told_to_start_again() {
+    use towa_node_proto::v1::node_server::Node as _;
+    let h = Harness::with_config(Config {
+        event_history: 16,
+        ..config()
+    })
+    .await;
+    let svc = NodeService::new(h.node.clone());
+    let from = h.node.get_state().unwrap().revision;
+    let mut stream = svc
+        .watch(tonic::Request::new(WatchRequest {
+            from_revision: from,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    // Tombstones at once: one event each, nothing else happens.
+    for i in 0..40 {
+        h.node
+            .put_machine(spec(&format!("gone-{i}"), 1, DesiredState::Deleted))
+            .unwrap();
+    }
+    let mut seen = 0;
+    let e = loop {
+        match stream.next().await.expect("an error before the end") {
+            Ok(_) => seen += 1,
+            Err(e) => break e,
+        }
+    };
+    assert!(seen < 40, "{seen} events");
+    assert_eq!(
+        ErrorDetail::from_status(&e).unwrap().kind(),
+        ErrorKind::RevisionExpired
+    );
 }

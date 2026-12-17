@@ -5,23 +5,27 @@
 //! `REVISION_EXPIRED` and the caller starts again from `GetState`.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use tokio::sync::broadcast;
 use towa_node_proto::v1::Event;
 
+/// One copy of each event, shared by the history and every watcher.
+pub type SharedEvent = Arc<Event>;
+
 pub struct EventLog {
-    history: VecDeque<Event>,
+    history: VecDeque<SharedEvent>,
     capacity: usize,
     /// The revision current when the history started (nothing at or before
     /// it is in the history).
     base: u64,
-    tx: broadcast::Sender<Event>,
+    tx: broadcast::Sender<SharedEvent>,
 }
 
 /// What a watcher gets: the events it missed, then the live stream.
 pub struct Subscription {
-    pub backlog: Vec<Event>,
-    pub live: broadcast::Receiver<Event>,
+    pub backlog: Vec<SharedEvent>,
+    pub live: broadcast::Receiver<SharedEvent>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -49,6 +53,7 @@ impl EventLog {
         {
             self.base = old.revision;
         }
+        let event = Arc::new(event);
         self.history.push_back(event.clone());
         let _ = self.tx.send(event);
     }

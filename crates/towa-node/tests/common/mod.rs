@@ -4,6 +4,7 @@
 
 pub mod exec;
 pub mod exec_cases;
+pub mod flaky;
 pub mod port;
 
 pub use std::path::{Path, PathBuf};
@@ -14,12 +15,12 @@ pub use tokio::task::JoinHandle;
 pub use tokio_stream::StreamExt;
 pub use tokio_stream::wrappers::TcpListenerStream;
 pub use tonic::transport::Channel;
-pub use towa_node::data::DataService;
+pub use towa_node::data::{DataService, serve};
 pub use towa_node::node::{Config, MIB, Node};
 pub use towa_node::runtime::fake::{FakeImages, FakeRuntime};
 pub use towa_node::runtime::{Failure, Observed};
 pub use towa_node::server::NodeService;
-pub use towa_node::store::Store;
+pub use towa_node::store::{SharedStore, Store};
 pub use towa_node_proto::v1::data_client::DataClient;
 pub use towa_node_proto::v1::node_client::NodeClient;
 pub use towa_node_proto::v1::{
@@ -32,11 +33,14 @@ pub use towa_node_proto::v1::{
 
 pub const CLASS: &str = "fake";
 pub use exec::{Data, public_key, token};
+pub use flaky::Flaky;
 
 pub struct Harness {
     pub config: Config,
     pub dir: tempfile::TempDir,
     pub runtime: Arc<FakeRuntime>,
+    /// The node's runtime: `runtime`, with failures a test may turn on.
+    pub flaky: Arc<Flaky>,
     pub images: Arc<FakeImages>,
     pub node: Node,
     pub server: JoinHandle<()>,
@@ -69,24 +73,26 @@ pub async fn serve_any(
     config: Config,
 ) -> (Node, JoinHandle<()>, NodeClient<Channel>, Data) {
     let mut config = config;
+    // One connection for the node and its egress, as towa-node has.
+    let store = SharedStore::new(Store::open(db).unwrap());
     // A restarted node reads its egress state again from the store, as the process would.
     if let Some(e) = config.egress.as_mut() {
         e.egress =
-            towa_node::egress::Egress::open(e.egress.kanata().clone(), Store::open(db).unwrap())
-                .unwrap();
+            towa_node::egress::Egress::open(e.egress.kanata().clone(), store.clone()).unwrap();
     }
-    let node = Node::start(Store::open(db).unwrap(), runtimes, images, config)
-        .await
-        .unwrap();
+    let node = Node::start(store, runtimes, images, config).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let svc = NodeService::new(node.clone()).into_server();
-    let data = DataService::new(node.clone(), vec![public_key()]).into_server();
+    let data = DataService::new(node.clone(), vec![public_key()]);
+    let admission = data.admission();
+    let data = data.into_server();
+    // As towa-node serves its data plane (the node protocol is served apart there).
     let server = tokio::spawn(async move {
-        tonic::transport::Server::builder()
+        serve::builder(admission)
             .add_service(svc)
             .add_service(data)
-            .serve_with_incoming(TcpListenerStream::new(listener))
+            .serve_with_incoming(serve::incoming(listener, serve::MAX_CONNECTIONS))
             .await
             .unwrap();
     });
@@ -130,10 +136,11 @@ impl Harness {
     pub async fn with_config(config: Config) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let runtime = Arc::new(FakeRuntime::new(CLASS));
+        let flaky = Arc::new(Flaky::new(runtime.clone()));
         let images = Arc::new(FakeImages::new());
-        let (node, server, client, data) = serve(
+        let (node, server, client, data) = serve_any(
             &db(dir.path()),
-            runtime.clone(),
+            vec![flaky.clone()],
             images.clone(),
             config.clone(),
         )
@@ -142,6 +149,7 @@ impl Harness {
             config,
             dir,
             runtime,
+            flaky,
             images,
             node,
             server,
@@ -154,9 +162,9 @@ impl Harness {
     pub async fn restart(&mut self) {
         self.node.shutdown();
         self.server.abort();
-        let (node, server, client, data) = serve(
+        let (node, server, client, data) = serve_any(
             &db(self.dir.path()),
-            self.runtime.clone(),
+            vec![self.flaky.clone()],
             self.images.clone(),
             self.config.clone(),
         )

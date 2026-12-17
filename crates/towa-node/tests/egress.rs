@@ -351,3 +351,165 @@ async fn a_delete_kanata_did_not_take_is_finished_once_it_does() {
         .await;
     assert_eq!(h.runtime.net_of("m2").unwrap().index, 0);
 }
+
+#[tokio::test]
+async fn a_restart_while_kanata_cannot_be_asked_keeps_running_machines() {
+    let (mut h, _kanata) = egress_harness().await;
+    put_egress(&mut h, config(1, &[("m1", web())])).await;
+    h.put(managed("m1", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    let starts = h.runtime.starts();
+
+    // towa-node restarts while the guest cannot read kanata's whoami.
+    h.flaky.set_configure_fails(true);
+    h.restart().await;
+    h.wait_machine("m1", "the check failing", |m| {
+        m.error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("whoami"))
+            && m.conditions
+                .iter()
+                .any(|c| c.r#type == "Reconciling" && c.status && c.reason == "Retrying")
+    })
+    .await;
+    // Tried again a few times (the backoff is short here), never stopped.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(h.runtime.observed("m1"), Observed::Running);
+    assert_eq!(h.runtime.starts(), starts);
+    assert_eq!(
+        machine(&h.state().await, "m1").unwrap().phase(),
+        Phase::Running
+    );
+
+    // Once it answers, the machine is checked and reconciled, still without a restart.
+    h.flaky.set_configure_fails(false);
+    h.wait_machine("m1", "reconciled", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    assert_eq!(h.runtime.starts(), starts);
+}
+
+#[tokio::test]
+async fn a_restart_that_finds_the_machine_seen_as_another_client_stops_it() {
+    let (mut h, _kanata) = egress_harness().await;
+    put_egress(&mut h, config(1, &[("m1", web())])).await;
+    h.put(managed("m1", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    let starts = h.runtime.starts();
+    h.runtime.set_egress_client("m1", "someone-else");
+    h.restart().await;
+    h.wait_machine("m1", "an error", |m| {
+        m.error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("someone-else"))
+    })
+    .await;
+    // Stopped, then started again by the usual steps (which fail the same way).
+    let runtime = h.runtime.clone();
+    h.wait_for("a stop and a start", |_| runtime.starts() > starts)
+        .await;
+}
+
+#[tokio::test]
+async fn a_fresh_start_that_cannot_be_checked_is_stopped() {
+    let (mut h, _kanata) = egress_harness().await;
+    put_egress(&mut h, config(1, &[("m1", web())])).await;
+    h.flaky.set_configure_fails(true);
+    h.put(managed("m1", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    let st = h
+        .wait_machine("m1", "the check failing", |m| {
+            m.error
+                .as_ref()
+                .is_some_and(|e| e.message.contains("whoami"))
+        })
+        .await;
+    assert_ne!(st.phase(), Phase::Running);
+    assert_ne!(h.runtime.observed("m1"), Observed::Running);
+}
+
+/// Without a resync to fall back on, PutEgress wakes the machines waiting for it.
+#[tokio::test]
+async fn put_egress_wakes_the_machines_waiting_for_it() {
+    let kanata = Arc::new(FakeKanata::new());
+    let mut h = Harness::with_config(towa_node::node::Config {
+        resync: Duration::from_secs(600),
+        max_backoff: Duration::from_secs(600),
+        ..egress_config(kanata.clone())
+    })
+    .await;
+    h.import("img").await;
+    h.put(managed("m1", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    h.wait_machine("m1", "waiting for egress", |m| {
+        m.conditions.iter().any(|c| c.reason == "EgressPending")
+    })
+    .await;
+    put_egress(&mut h, config(1, &[("m1", web())])).await;
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+}
+
+/// An unchanged configuration is not put again while kanata keeps it; a kanata that lost it
+/// (restarted) gets it again.
+#[tokio::test]
+async fn an_unchanged_configuration_is_not_put_again() {
+    let (mut h, kanata) = egress_harness().await;
+    put_egress(&mut h, config(1, &[("m1", web())])).await;
+    h.put(managed("m1", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    let puts = || kanata.state.lock().unwrap().configs.len();
+    let before = puts();
+    let applied = |v: u64| {
+        move |s: &NodeState| {
+            s.node
+                .as_ref()
+                .and_then(|n| n.egress.as_ref())
+                .is_some_and(|e| e.applied_version == v && e.error.is_empty())
+        }
+    };
+    // A newer version that assembles the same: applied without a put.
+    put_egress(&mut h, config(2, &[("m1", web())])).await;
+    h.wait_for("version 2 applied", applied(2)).await;
+    assert_eq!(puts(), before);
+    // kanata restarted: put again.
+    kanata.lose_generation();
+    put_egress(&mut h, config(3, &[("m1", web())])).await;
+    h.wait_for("version 3 applied", applied(3)).await;
+    assert_eq!(puts(), before + 1);
+}
+
+/// GetState and PutEgress at once never wait on each other for good (they share the store
+/// and the egress's state).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_state_and_put_egress_run_side_by_side() {
+    let (h, _kanata) = egress_harness().await;
+    let (a, b) = (h.node.clone(), h.node.clone());
+    let both = async move {
+        let reads = tokio::task::spawn_blocking(move || {
+            for _ in 0..500 {
+                a.get_state().unwrap();
+            }
+        });
+        let puts = tokio::task::spawn_blocking(move || {
+            for v in 1..=500 {
+                b.put_egress(config(v, &[("m1", web())])).unwrap();
+            }
+        });
+        reads.await.unwrap();
+        puts.await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(60), both)
+        .await
+        .expect("no deadlock");
+}

@@ -33,10 +33,29 @@ impl Node {
         self.run_reconciler(id, notify);
     }
 
-    pub(super) fn wake_all(&self) {
-        for n in self.inner.wakers.lock().unwrap().values() {
-            n.notify_one();
+    /// Wakes the reconcilers of the machines that `which` picks among those declared (not
+    /// tombstones). A reconciler busy when woken looks again once done (the wake is kept).
+    pub(super) fn wake_where(&self, which: impl Fn(&MachineRecord, Option<Phase>) -> bool) {
+        let ids: Vec<String> = {
+            let st = self.state();
+            st.machines
+                .values()
+                .filter(|r| !r.deleted && which(r, st.statuses.get(r.id()).map(|s| s.phase())))
+                .map(|r| r.id().to_owned())
+                .collect()
+        };
+        let wakers = self.inner.wakers.lock().unwrap();
+        for id in ids {
+            if let Some(n) = wakers.get(&id) {
+                n.notify_one();
+            }
         }
+    }
+
+    /// Wakes the machines waiting for `image` (imported or committed), and the machine it was
+    /// committed from.
+    pub(super) fn wake_for_image(&self, image: &str, committed_from: Option<&str>) {
+        self.wake_where(|r, _| r.spec.image_id == image || Some(r.id()) == committed_from);
     }
 
     pub(super) fn spawn_reconciler(&self, id: &str) {
@@ -66,13 +85,9 @@ impl Node {
         // The generation given up on, with why. Not retried until it changes.
         let mut given_up: Option<(u64, ErrorDetail)> = None;
         loop {
-            let record = match self.state().store.machine(id) {
-                Ok(Some(r)) if !r.deleted => r,
-                Ok(_) => return,
-                Err(e) => {
-                    internal(e);
-                    return;
-                }
+            let read = self.state().machines.get(id).cloned();
+            let Some(record) = read.filter(|r| !r.deleted) else {
+                return;
             };
             let generation = record.generation();
             let outcome = match &given_up {
@@ -93,11 +108,18 @@ impl Node {
                 Ok(Step::Done) => {
                     backoff = Duration::from_millis(200);
                     if record.spec.desired() == DesiredState::Deleted {
-                        if self.finish_deletion(&record) {
-                            return;
+                        let deleted = record.clone();
+                        match self.blocking(move |n| n.finish_deletion(&deleted)).await {
+                            Finished::Done => return,
+                            // A newer declaration came while deleting.
+                            Finished::Newer => continue,
+                            Finished::Failed => {
+                                let w = backoff;
+                                backoff = (backoff * 2).min(self.inner.config.max_backoff);
+                                let _ = tokio::time::timeout(w, notify.notified()).await;
+                                continue;
+                            }
                         }
-                        // A newer declaration came while deleting.
-                        continue;
                     }
                     self.update_status(id, |s| {
                         s.observed_generation = s.observed_generation.max(generation);
@@ -353,7 +375,7 @@ impl Node {
             // processes are not lost to a check that may pass later.
             if let Err(f) = self.egress_check(rt, e, id, n.addr).await {
                 self.suspend_again(rt, id).await;
-                return Err(f);
+                return Err(f.into_failure());
             }
         }
         self.update_status(id, |s| {
@@ -472,10 +494,7 @@ impl Node {
     /// Reserves room for the machine's disk, if it can be made now.
     fn reserve_create(&self, spec: &MachineSpec) -> Result<Option<Step>, Failure> {
         let mut st = self.state();
-        let image = st.store.image(&spec.image_id).map_err(|e| Failure {
-            detail: internal(e),
-            permanent: false,
-        })?;
+        let image = st.images.get(&spec.image_id).cloned();
         match image {
             Some(img) if img.state() == ImageState::Ready => {
                 // A machine that waited for its image (being committed) learns only now.
@@ -563,45 +582,52 @@ impl Node {
     }
 
     /// Turns the machine into a tombstone, unless a newer declaration came
-    /// in the meantime. Returns whether it did.
-    fn finish_deletion(&self, record: &MachineRecord) -> bool {
+    /// in the meantime.
+    fn finish_deletion(&self, record: &MachineRecord) -> Finished {
         let mut st = self.state();
         let id = record.id().to_owned();
-        match st.store.machine(&id) {
-            Ok(Some(cur)) if cur.generation() == record.generation() => {}
-            Ok(_) => return false,
-            Err(e) => {
-                internal(e);
-                return false;
-            }
+        match st.machines.get(&id) {
+            Some(cur) if cur.generation() == record.generation() => {}
+            _ => return Finished::Newer,
         }
         let tomb = MachineRecord {
             spec: record.spec.clone(),
             deleted: true,
         };
         let Some(mut status) = st.statuses.get(&id).cloned() else {
-            return false;
+            return Finished::Done;
         };
         status.phase = Phase::Deleted as i32;
         status.observed_generation = record.generation();
         status.error = None;
         status.conditions.clear();
-        let revision = match st.store.write(|tx| {
+        let revision = match self.store().write(|tx| {
             tx.put_machine(&tomb)?;
             Ok(tx.bump())
         }) {
             Ok(r) => r,
             Err(e) => {
                 internal(e);
-                return false;
+                return Finished::Failed;
             }
         };
+        st.machines.insert(id.clone(), tomb);
+        st.guests.phase_changed(&id, Phase::Running, Phase::Deleted);
         st.statuses.insert(id, status.clone());
         Self::emit(&mut st, revision, event::Object::Machine(status));
         drop(st);
         self.inner.machines_changed.notify_waiters();
-        true
+        Finished::Done
     }
+}
+
+/// What came of turning a deleted machine into a tombstone.
+enum Finished {
+    Done,
+    /// A newer declaration came while deleting: reconcile it.
+    Newer,
+    /// The store failed: try again after a pause.
+    Failed,
 }
 
 enum Step {

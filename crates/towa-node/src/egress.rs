@@ -18,7 +18,7 @@ use tokio::sync::{Notify, watch};
 use towa_node_proto::v1::{EgressConfig, EgressStatus, ErrorKind};
 
 use crate::runtime::Failure;
-use crate::store::Store;
+use crate::store::SharedStore;
 
 /// Allocation kind of the machines' addresses.
 pub const ADDRESS_KIND: &str = "egress";
@@ -165,6 +165,21 @@ impl Kanata for HttpKanata {
     }
 }
 
+/// The longest the applier waits between two attempts.
+pub const REAPPLY: Duration = Duration::from_secs(60);
+/// The pause after a failed attempt.
+const RETRY: Duration = Duration::from_secs(2);
+
+/// How long the applier waits after an attempt: a pause after a failure; otherwise until the
+/// next grant expires (`Ok(Some(at))`, in ms), but never longer than [`REAPPLY`].
+fn next_attempt(attempt: Result<Option<i64>, ()>, now: i64) -> Duration {
+    match attempt {
+        Err(()) => RETRY,
+        Ok(Some(at)) => Duration::from_millis((at - now).max(0) as u64 + 1).min(REAPPLY),
+        Ok(None) => REAPPLY,
+    }
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -227,6 +242,9 @@ struct State {
     clients: BTreeMap<String, Address>,
     /// kanata's generation after the last change we made.
     generation: Option<u64>,
+    /// What that change put: while kanata still has the generation, the same configuration is
+    /// not put again.
+    applied_value: Option<Value>,
     /// What the last successful change contained.
     applied_clients: BTreeSet<String>,
     applied_version: u64,
@@ -241,8 +259,9 @@ pub struct Egress {
 
 struct Inner {
     kanata: Arc<dyn Kanata>,
-    /// A connection of its own to the node's state store.
-    store: Mutex<Store>,
+    /// The node's state store (the node's connection, in towa-node), taken after `state`;
+    /// nothing takes `state` while it is held.
+    store: SharedStore,
     state: Mutex<State>,
     /// Wakes the applier.
     changed: Notify,
@@ -254,9 +273,10 @@ const CONFIG_KEY: &str = "egress_config";
 
 impl Egress {
     /// Loads what the store has. Call [`Egress::run`] to apply.
-    pub fn open(kanata: Arc<dyn Kanata>, store: Store) -> Result<Egress, String> {
+    pub fn open(kanata: Arc<dyn Kanata>, store: impl Into<SharedStore>) -> Result<Egress, String> {
+        let store: SharedStore = store.into();
         let (config, clients) = {
-            let st = &store;
+            let st = store.lock();
             let config = match st.blob(CONFIG_KEY).map_err(|e| e.to_string())? {
                 Some(b) => EgressConfig::decode(&*b).map_err(|e| e.to_string())?,
                 None => EgressConfig::default(),
@@ -272,7 +292,7 @@ impl Egress {
         Ok(Egress {
             inner: Arc::new(Inner {
                 kanata,
-                store: Mutex::new(store),
+                store,
                 state: Mutex::new(State {
                     config,
                     clients,
@@ -313,7 +333,6 @@ impl Egress {
             self.inner
                 .store
                 .lock()
-                .unwrap()
                 .put_blob(CONFIG_KEY, &config.encode_to_vec())
                 .map_err(|e| e.to_string())?;
             st.config = config;
@@ -346,26 +365,17 @@ impl Egress {
         {
             return Ok(None);
         }
-        let addr = {
-            let mut st = self.inner.state.lock().unwrap();
-            match st.clients.get(machine) {
-                Some(a) => *a,
-                None => {
-                    let index = self
-                        .inner
-                        .store
-                        .lock()
-                        .unwrap()
-                        .write(|tx| tx.allocate(ADDRESS_KIND, machine, 0, ADDRESSES - 1))
-                        .map_err(|e| Failure::retry(ErrorKind::Internal, e.to_string()))?
-                        .ok_or_else(|| {
-                            Failure::retry(ErrorKind::NoCapacity, "no egress address is left")
-                        })?;
-                    let a = Address { index };
-                    st.clients.insert(machine.to_owned(), a);
-                    a
-                }
-            }
+        let had = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .clients
+            .get(machine)
+            .copied();
+        let addr = match had {
+            Some(a) => a,
+            None => self.allocate(machine).await?,
         };
         self.wait_applied(|st| st.applied_clients.contains(machine))
             .await?;
@@ -392,12 +402,38 @@ impl Egress {
                 .insert(machine.to_owned(), addr);
             return Err(e);
         }
+        let store = self.inner.store.clone();
+        tokio::task::spawn_blocking(move || {
+            store
+                .lock()
+                .write(|tx| tx.release(ADDRESS_KIND, addr.index))
+        })
+        .await
+        .map_err(|e| Failure::retry(ErrorKind::Internal, e.to_string()))?
+        .map_err(|e| Failure::retry(ErrorKind::Internal, e.to_string()))
+    }
+
+    /// Allocates the machine an address (written on a blocking thread) and makes it a client.
+    /// Only the machine's reconciler attaches it, so no other allocation for it runs at once.
+    async fn allocate(&self, machine: &str) -> Result<Address, Failure> {
+        let (store, owner) = (self.inner.store.clone(), machine.to_owned());
+        let index = tokio::task::spawn_blocking(move || {
+            store
+                .lock()
+                .write(|tx| tx.allocate(ADDRESS_KIND, &owner, 0, ADDRESSES - 1))
+        })
+        .await
+        .map_err(|e| Failure::retry(ErrorKind::Internal, e.to_string()))?
+        .map_err(|e| Failure::retry(ErrorKind::Internal, e.to_string()))?
+        .ok_or_else(|| Failure::retry(ErrorKind::NoCapacity, "no egress address is left"))?;
+        let a = Address { index };
         self.inner
-            .store
+            .state
             .lock()
             .unwrap()
-            .write(|tx| tx.release(ADDRESS_KIND, addr.index))
-            .map_err(|e| Failure::retry(ErrorKind::Internal, e.to_string()))
+            .clients
+            .insert(machine.to_owned(), a);
+        Ok(a)
     }
 
     /// Asks the applier to run and waits until `done` holds, or until an attempt fails.
@@ -428,15 +464,11 @@ impl Egress {
     }
 
     /// Applies the configuration whenever it changes, a grant expires, or an attempt failed
-    /// (again after a pause).
+    /// (again after a pause), and at least every [`REAPPLY`] (kanata may have restarted).
     pub async fn run(self) {
         loop {
             let next = self.apply_once().await;
-            let wait = match next {
-                Err(()) => Duration::from_secs(2),
-                Ok(Some(at)) => Duration::from_millis((at - now_ms()).max(0) as u64 + 1),
-                Ok(None) => Duration::from_secs(60),
-            };
+            let wait = next_attempt(next, now_ms());
             let _ = tokio::time::timeout(wait, self.inner.changed.notified()).await;
         }
     }
@@ -444,7 +476,7 @@ impl Egress {
     /// One attempt. Returns when the next grant expires, or Err after a failure.
     async fn apply_once(&self) -> Result<Option<i64>, ()> {
         let now = now_ms();
-        let (config, clients, version, generation) = {
+        let (config, clients, version, generation, last) = {
             let st = self.inner.state.lock().unwrap();
             let clients: BTreeMap<String, Address> = st
                 .clients
@@ -452,7 +484,14 @@ impl Egress {
                 .filter(|(id, _)| st.config.machines.contains_key(*id))
                 .map(|(k, v)| (k.clone(), *v))
                 .collect();
-            (st.config.clone(), clients, st.config.version, st.generation)
+            let last = st.generation.and(st.applied_value.clone());
+            (
+                st.config.clone(),
+                clients,
+                st.config.version,
+                st.generation,
+                last,
+            )
         };
         let result = async {
             let (value, next) = kanata_config(&config, &clients, now)?;
@@ -460,10 +499,19 @@ impl Egress {
                 Some(g) => g,
                 None => self.inner.kanata.generation().await?,
             };
+            // The same as kanata has: put only if kanata lost it (restarted, its store made
+            // again), which its generation shows.
+            if last.as_ref() == Some(&value) {
+                let current = self.inner.kanata.generation().await?;
+                if current == expected {
+                    return Ok((current, next, value));
+                }
+                expected = current;
+            }
             let mut tried_again = false;
             loop {
                 match self.inner.kanata.put_config(expected, &value).await {
-                    Ok(g) => return Ok((g, next)),
+                    Ok(g) => return Ok((g, next, value)),
                     // kanata restarted, its store was made again, or someone else wrote it:
                     // the node is the only writer, so it writes over it.
                     Err(PutError::Conflict) if !tried_again => {
@@ -484,8 +532,9 @@ impl Egress {
         let out = {
             let mut st = self.inner.state.lock().unwrap();
             match result {
-                Ok((g, next)) => {
+                Ok((g, next, value)) => {
                     st.generation = Some(g);
+                    st.applied_value = Some(value);
                     st.applied_clients = clients.keys().cloned().collect();
                     st.applied_version = version;
                     st.error.clear();
@@ -493,8 +542,9 @@ impl Egress {
                 }
                 Err(e) => {
                     tracing::warn!("egress: {e}");
-                    // Read the generation again next time.
+                    // Read the generation again next time, and put whatever it is.
                     st.generation = None;
+                    st.applied_value = None;
                     st.error = e;
                     Err(())
                 }
@@ -509,6 +559,20 @@ impl Egress {
 mod tests {
     use super::*;
     use towa_node_proto::v1::{EgressRulesetRef, MachineEgress};
+
+    #[test]
+    fn the_applier_waits_for_the_next_grant_but_at_most_a_minute() {
+        assert_eq!(next_attempt(Err(()), 0), RETRY);
+        assert_eq!(next_attempt(Ok(None), 0), REAPPLY);
+        assert_eq!(
+            next_attempt(Ok(Some(10_000)), 1_000),
+            Duration::from_millis(9_001)
+        );
+        // A grant a day away: kanata is still looked at every minute.
+        assert_eq!(next_attempt(Ok(Some(86_400_000)), 0), REAPPLY);
+        // Already past: at once.
+        assert_eq!(next_attempt(Ok(Some(5)), 10), Duration::from_millis(1));
+    }
 
     #[test]
     fn addresses_are_slash_30s_of_the_range() {

@@ -9,6 +9,59 @@ use super::{EgressSettings, Node, err, internal};
 use crate::runtime::{Failure, Runtime};
 use crate::store::MachineRecord;
 
+/// Why a machine's egress check did not pass.
+pub(super) enum Check {
+    /// The guest, or kanata behind it, could not be asked.
+    Unanswered(Failure),
+    /// The answer shows that kanata does not take the machine's traffic as its own.
+    Failed(Failure),
+}
+
+impl Check {
+    pub(super) fn into_failure(self) -> Failure {
+        match self {
+            Check::Unanswered(f) | Check::Failed(f) => f,
+        }
+    }
+}
+
+/// Stops a machine whose egress did not pass its check.
+async fn stop_unconfined(rt: &Arc<dyn Runtime>, id: &str) {
+    if let Err(s) = rt.stop(id).await {
+        tracing::warn!(machine = %id, error = %s.detail.message, "stopping after a failed egress check");
+    }
+}
+
+/// The first of `tables` (`family name`) that the host has not loaded, asking nftables once
+/// for the names of its tables (not their rules).
+async fn missing_table(tables: &[String]) -> Option<String> {
+    if tables.is_empty() {
+        return None;
+    }
+    let listed = match tokio::process::Command::new("nft")
+        .args(["list", "tables"])
+        .output()
+        .await
+    {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => String::new(),
+    };
+    first_missing(tables, &listed).map(str::to_owned)
+}
+
+/// The first of `tables` not among the lines of `nft list tables` (`table <family> <name>`).
+fn first_missing<'a>(tables: &'a [String], listed: &str) -> Option<&'a str> {
+    let loaded: Vec<Vec<&str>> = listed
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("table "))
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    tables
+        .iter()
+        .find(|t| !loaded.contains(&t.split_whitespace().collect()))
+        .map(String::as_str)
+}
+
 impl Node {
     /// The node's egress, if the machine goes out through it.
     pub(super) fn egress_of(&self, spec: &MachineSpec) -> Option<&EgressSettings> {
@@ -27,15 +80,11 @@ impl Node {
         e: &EgressSettings,
         id: &str,
     ) -> Result<Option<crate::runtime::Net>, Failure> {
-        for t in &e.tables {
-            if !crate::runtime::net::has_table(t).await {
-                return Err(Failure::retry(
-                    ErrorKind::NodeUnhealthy,
-                    format!(
-                        "the nftables table {t} is not loaded: machines with egress do not start"
-                    ),
-                ));
-            }
+        if let Some(t) = missing_table(&e.tables).await {
+            return Err(Failure::retry(
+                ErrorKind::NodeUnhealthy,
+                format!("the nftables table {t} is not loaded: machines with egress do not start"),
+            ));
         }
         Ok(e.egress.attach(id).await?.map(|addr| crate::runtime::Net {
             addr,
@@ -44,7 +93,13 @@ impl Node {
     }
 
     /// A running machine with egress not checked under this process: configured and checked
-    /// again (see `egress_checked`).
+    /// again (see `egress_checked`). One found running when this process started ran before,
+    /// so it is stopped only on evidence that kanata does not take its traffic as its own (no
+    /// address, another client's name, an agent without egress); while the guest or kanata
+    /// cannot be asked, it keeps running and the check is tried again with the reconciler's
+    /// backoff. Its traffic stays fail-closed meanwhile: the host drops what kanata's
+    /// interception does not take. Any other (started under this process, its check or its
+    /// stop failed) is stopped on any failure, as just after a start.
     pub(super) async fn egress_recheck(
         &self,
         rt: &Arc<dyn Runtime>,
@@ -66,12 +121,22 @@ impl Node {
                 "a machine with egress ran without an address",
             ));
         };
-        self.egress_configure(rt, e, id, addr).await
+        match self.egress_check(rt, e, id, addr).await {
+            Ok(()) => Ok(()),
+            Err(Check::Unanswered(f)) if self.state().found_running.contains(id) => {
+                tracing::warn!(machine = %id, error = %f.detail.message, "the egress of a running machine cannot be checked now; it keeps running and is checked again");
+                Err(f)
+            }
+            Err(Check::Unanswered(f) | Check::Failed(f)) => {
+                stop_unconfined(rt, id).await;
+                Err(f)
+            }
+        }
     }
 
     /// Configures the guest of a machine just started with egress, and checks from inside that
-    /// kanata takes its traffic as the machine's. On failure the machine is stopped: it is not
-    /// running until this holds.
+    /// kanata takes its traffic as the machine's. On any failure the machine is stopped: it is
+    /// not running until this holds.
     pub(super) async fn egress_configure(
         &self,
         rt: &Arc<dyn Runtime>,
@@ -80,12 +145,10 @@ impl Node {
         addr: crate::egress::Address,
     ) -> Result<(), Failure> {
         let r = self.egress_check(rt, e, id, addr).await;
-        if r.is_err()
-            && let Err(s) = rt.stop(id).await
-        {
-            tracing::warn!(machine = %id, error = %s.detail.message, "stopping after a failed egress check");
+        if r.is_err() {
+            stop_unconfined(rt, id).await;
         }
-        r
+        r.map_err(Check::into_failure)
     }
 
     /// `egress_configure` without the stop.
@@ -95,18 +158,18 @@ impl Node {
         e: &EgressSettings,
         id: &str,
         addr: crate::egress::Address,
-    ) -> Result<(), Failure> {
+    ) -> Result<(), Check> {
         use towa_guest_proto::v1 as guest;
         let check = async {
-            let caps = rt.guest_capabilities(id).await?;
+            let caps = rt.guest_capabilities(id).await.map_err(Check::Unanswered)?;
             if !caps
                 .iter()
                 .any(|c| c == towa_guest_proto::capability::EGRESS)
             {
-                return Err(Failure::permanent(
+                return Err(Check::Failed(Failure::permanent(
                     ErrorKind::Unsupported,
                     "the guest agent does not know egress (too old)",
-                ));
+                )));
             }
             let reply = rt
                 .configure(
@@ -129,16 +192,18 @@ impl Node {
                         ..Default::default()
                     },
                 )
-                .await?;
+                .await
+                // The guest, or kanata behind it (whoami), did not answer.
+                .map_err(Check::Unanswered)?;
             if reply.egress_client != id {
-                return Err(Failure::retry(
+                return Err(Check::Failed(Failure::retry(
                     ErrorKind::NodeUnhealthy,
                     format!(
                         "kanata takes the machine's traffic as {:?}, not as the machine: \
                          is the interception in place?",
                         reply.egress_client
                     ),
-                ));
+                )));
             }
             Ok(())
         };
@@ -168,7 +233,7 @@ impl Node {
         }
         *last = Some(now);
         let mut st = self.state();
-        let revision = match st.store.write(|tx| Ok(tx.bump())) {
+        let revision = match self.store().bump() {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(error = %e, "telling the egress status");
@@ -193,10 +258,13 @@ impl Node {
             .egress
             .put(config)
             .map_err(|m| err(ErrorKind::InvalidSpec, m))?;
-        // Machines waiting for it go on.
-        self.wake_all();
+        // Machines waiting for it go on: those with egress that do not run (a running one
+        // needs nothing new from it).
+        self.wake_where(|r, phase| {
+            self.egress_of(&r.spec).is_some() && phase != Some(towa_node_proto::v1::Phase::Running)
+        });
         let mut st = self.state();
-        let revision = match st.store.write(|tx| Ok(tx.bump())) {
+        let revision = match self.store().bump() {
             Ok(r) => r,
             Err(e) => return Err(internal(e)),
         };
@@ -245,5 +313,28 @@ impl Node {
             next: page["next"].as_u64().unwrap_or(req.after),
             records,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tables_are_found_in_one_listing() {
+        let listed = "table inet kanata\ntable inet towa-egress\ntable ip nat\n";
+        let want = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            first_missing(&want(&["inet kanata", "inet  towa-egress"]), listed),
+            None
+        );
+        assert_eq!(
+            first_missing(&want(&["inet kanata", "ip towa-egress"]), listed),
+            Some("ip towa-egress")
+        );
+        assert_eq!(
+            first_missing(&want(&["inet kanata"]), ""),
+            Some("inet kanata")
+        );
     }
 }

@@ -8,10 +8,7 @@ use super::{Config, Reservation, State, now};
 /// What machines hold and what creates and starts in progress reserve.
 pub(super) fn allocated(st: &State) -> Capacity {
     let mut used = Capacity::default();
-    let Ok(records) = st.store.machines() else {
-        return used;
-    };
-    for r in records {
+    for r in st.machines.values() {
         let phase = st
             .statuses
             .get(r.id())
