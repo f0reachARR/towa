@@ -135,25 +135,34 @@ pub async fn create_machine_disk(pool: &ThinPool, spec: &MachineSpec, grow: Grow
     let thin_id = pool.make(&owner, Some(image)).await?;
     if sectors > image_sectors && grow == Grow::OnHost {
         let dev = pool.activate(thin_id, sectors).await?;
-        let dev_s = dev.to_string_lossy().into_owned();
-        let fsck = Command::new("e2fsck")
-            .args(["-f", "-p", &dev_s])
-            .output()
-            .await
-            .map_err(|e| internal(format!("e2fsck: {e}")))?;
-        // 0: clean, 1: fixed.
-        if fsck.status.code().is_none_or(|c| c > 1) {
-            pool.deactivate(thin_id).await?;
-            return Err(internal(format!(
-                "e2fsck of the new disk: {}",
-                String::from_utf8_lossy(&fsck.stdout).trim()
-            )));
-        }
-        let grown = run("resize2fs", &[&dev_s]).await;
+        let grown = grow_on_host(&dev.to_string_lossy()).await;
         pool.deactivate(thin_id).await?;
         grown?;
     }
     pool.complete(&owner, thin_id, sectors)
+}
+
+/// Grows the filesystem on `dev` to the device. resize2fs refuses a filesystem that is not
+/// clean, or was mounted since it was last checked; an imported image was checked once, when
+/// it was made, so a disk made of it is not checked again. Only a refusal (a committed image,
+/// one made before images were checked) costs a full check, then a second try.
+async fn grow_on_host(dev: &str) -> Result<()> {
+    if run("resize2fs", &[dev]).await.is_ok() {
+        return Ok(());
+    }
+    let fsck = Command::new("e2fsck")
+        .args(["-f", "-p", dev])
+        .output()
+        .await
+        .map_err(|e| internal(format!("e2fsck: {e}")))?;
+    // 0: clean, 1: fixed.
+    if fsck.status.code().is_none_or(|c| c > 1) {
+        return Err(internal(format!(
+            "e2fsck of the new disk: {}",
+            String::from_utf8_lossy(&fsck.stdout).trim()
+        )));
+    }
+    run("resize2fs", &[dev]).await.map(|_| ())
 }
 
 /// Lets the cgroup controllers through the root and `prefix`, the parent of

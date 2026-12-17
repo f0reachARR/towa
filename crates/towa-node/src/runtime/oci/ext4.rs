@@ -92,5 +92,27 @@ pub(super) fn make_ext4(rootfs: &Path, to: &Path) -> IoResult<()> {
     let unmounted = run_tool("umount", &[mnt.as_os_str()]);
     let _ = std::fs::remove_dir(&mnt);
     copied?;
-    unmounted
+    unmounted?;
+    checked(to)
+}
+
+/// Checks the new filesystem once, after its only mount: resize2fs then grows the disks made
+/// of it without a full check each (it demands one of a filesystem mounted since its last).
+fn checked(fs: &Path) -> IoResult<()> {
+    let out = Exec::new("e2fsck")
+        .args([
+            std::ffi::OsStr::new("-f"),
+            std::ffi::OsStr::new("-p"),
+            fs.as_os_str(),
+        ])
+        .output()
+        .map_err(|e| io_err(format!("running e2fsck: {e}")))?;
+    // 0: clean, 1: fixed.
+    match out.status.code() {
+        Some(0 | 1) => Ok(()),
+        _ => Err(io_err(format!(
+            "e2fsck of the new image: {}",
+            String::from_utf8_lossy(&out.stdout).trim()
+        ))),
+    }
 }

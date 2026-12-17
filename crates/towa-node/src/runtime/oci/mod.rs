@@ -54,7 +54,8 @@ const MAX_ENTRIES: u64 = 5_000_000;
 /// ([`Resolved::key`]). Raise it when the same layers would make a different file (how they
 /// are unpacked, `EXT4_ROOM`, how `make_ext4` runs): an image made the old way is then not
 /// shared with new imports.
-const BUILD: u32 = 1;
+/// 2: checked by e2fsck once made (disks of it grow without a check).
+const BUILD: u32 = 2;
 /// Progress is reported at most this often.
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
