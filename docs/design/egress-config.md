@@ -135,6 +135,7 @@ profile と ruleset は参照なので、その中身を変えると、それを
 | 期限つきの許可の期限切れ | そのマシンだけ（towa-node が追加の ruleset から外す） | 期限の時刻に towa-node が外す。towa-api が止まっていても外れる |
 
 ruleset と profile の変更は、適用の前に towa が kanata の `dry_run` を各ノードにかけ、影響を受けるクライアントをマシンに読み替えて返す。
+（2026-12-17 の注：この形は採らなかった。towa-api が kanata の検証のライブラリで、組み立てた設定を自分で検証する。ノードが止まっていても変更を受け付けるためである。[egress の作り](egress.md)）
 `reach_growth` が空でない変更と、上の約束に反する変更は、確認か拒否にする。
 同じ secret を同じホストの別のヘッダーに書く変更は、今の kanata では `reach_growth` に出ない（項目 9）。kanata がこの変更も報告するように足す（[kanata への要望](kanata-requests.md)）。
 
@@ -143,9 +144,9 @@ ruleset と profile の変更は、適用の前に towa が kanata の `dry_run`
 上位層と運用者が、層を辿らずにマシンの egress を把握できるように、towa は次を提供する。
 どれも towa の権限モデルで守り、kanata の管理 API を直接は見せない。
 
-- `GET /machines/{id}/egress`：マシンの egress の欄、kanata の `effective`（規則と出どころ）、`reach`（シークレットの届く先、名前だけ）を一度に返す。
+- `GET /machines/{id}/egress`：マシンの egress の欄、kanata の `effective`（規則と出どころ）、`reach`（シークレットの届く先、名前だけ）を一度に返す。今は、マシンの欄と、ノードに送る割り当て（`effective`）だけを返す。kanata の `effective` と `reach` は作っていない。
 - `POST /machines/{id}/egress:evaluate`：あるリクエストが通るか、どの規則で決まるか。
-- EgressRuleset と EgressProfile の変更の `dry_run`：影響を受けるマシンと、シークレットの届く先の増加。
+- EgressRuleset と EgressProfile の変更の `dry_run`：影響を受けるマシンと、シークレットの届く先の増加。今は作っていない。変更の要求が、増える届く先（`reach_growth`）を返して確認を求める。
 - egress の資源の変更履歴：towa の DB の世代として持ち、イベントとして記録する。
 - 拒否のイベント：kanata のログの、決めた規則と理由をそのまま載せる。
 

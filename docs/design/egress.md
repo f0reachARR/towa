@@ -14,7 +14,7 @@
 
 - フォークでの fake-ip の移しかえ。計画の 1e の項目に入っているが、フォークは段階 3 で作り、kanata の fake-ip の書き出しと取り込みも段階 3 で要る（[kanata への要望](kanata-requests.md)）。
 - broker（段階 2）。段階 1 の Credential は、secret source を参照するものだけを扱う。
-- `towa egress diff` と `towa egress apply`、`POST /machines/{id}/egress:evaluate`、Project が選べる profile の絞り込み（`allowed_profiles`）。完了条件の e2e が二つのランタイムで通ってから、同じ段階の後半で足す。
+- `towa egress diff` と `towa egress apply`、`POST /machines/{id}/egress:evaluate`。完了条件の e2e が二つのランタイムで通ってから、同じ段階の後半で足す。Project が選べる profile と ruleset の絞り込み（`allowed_profiles` と `allowed_rulesets`）は、2026-12-17 に足した。
 
 ## kanata 側の変更
 
