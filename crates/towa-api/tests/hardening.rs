@@ -1028,6 +1028,108 @@ async fn members_choose_egress_from_the_projects_lists() {
         )
         .await;
         assert_eq!(st, 409, "{name}: {v}");
+        // Nor a profile or ruleset nothing else uses, but a list names.
+        for (path, body) in [
+            (
+                "/v1/egress/rulesets/spare",
+                json!({"allow": [{"hosts": ["spare.test"]}]}),
+            ),
+            ("/v1/egress/profiles/spare", json!({"rulesets": ["web"]})),
+        ] {
+            let (st, v) = call(&api, &api.token, Method::PUT, path, Some(body)).await;
+            assert_eq!(st, 200, "{name}: {path}: {v}");
+        }
+        let spare =
+            json!({"allowed_profiles": ["wide", "spare"], "allowed_rulesets": ["extra", "spare"]});
+        let (st, v) = call(&api, &carol.token, Method::PATCH, &project, Some(spare)).await;
+        assert_eq!(st, 200, "{name}: {v}");
+        for path in ["/v1/egress/rulesets/spare", "/v1/egress/profiles/spare"] {
+            let (st, v) = call(&api, &api.token, Method::DELETE, path, None).await;
+            assert_eq!(
+                (st, v["error"]["project"].as_str()),
+                (409, Some(p.as_str())),
+                "{name}: {path}: {v}"
+            );
+        }
+        // A token of an admin without egress:grant changes no list (it could then choose
+        // anything); the default profile it still changes.
+        let no_grant = token(
+            &api,
+            &carol.token,
+            json!({"scopes": ["projects:admin", "machines:read"]}),
+        )
+        .await;
+        let (st, v) = call(
+            &api,
+            &no_grant,
+            Method::PATCH,
+            &project,
+            Some(json!({"allowed_rulesets": null})),
+        )
+        .await;
+        assert_eq!(st, 403, "{name}: {v}");
+        let (st, v) = call(
+            &api,
+            &no_grant,
+            Method::PATCH,
+            &project,
+            Some(json!({"default_profile": "basic"})),
+        )
+        .await;
+        assert_eq!(st, 200, "{name}: {v}");
+        // Nothing in the body changes nothing; null and [] empty a list.
+        let (st, v) = call(&api, &carol.token, Method::PATCH, &project, Some(json!({}))).await;
+        assert_eq!(
+            (st, &v["default_profile"]),
+            (200, &json!("basic")),
+            "{name}: {v}"
+        );
+        let (st, v) = call(
+            &api,
+            &carol.token,
+            Method::PATCH,
+            &project,
+            Some(json!({"allowed_profiles": null, "allowed_rulesets": []})),
+        )
+        .await;
+        assert_eq!(
+            (
+                st,
+                &v["allowed_profiles"],
+                &v["allowed_rulesets"],
+                &v["default_profile"]
+            ),
+            (200, &json!([]), &json!([]), &json!("basic")),
+            "{name}: {v}"
+        );
+        // A ruleset the machine has stays; one added beside it needs egress:grant again.
+        let (st, v) = call(
+            &api,
+            &carol.token,
+            Method::PUT,
+            &egress,
+            Some(json!({"profile": "basic", "rulesets": ["extra"]})),
+        )
+        .await;
+        assert_eq!(st, 200, "{name}: {v}");
+        let (st, v) = call(
+            &api,
+            &bob.token,
+            Method::PUT,
+            &egress,
+            Some(json!({"profile": "basic", "rulesets": ["extra"]})),
+        )
+        .await;
+        assert_eq!(st, 200, "{name}: {v}");
+        let (st, v) = call(
+            &api,
+            &bob.token,
+            Method::PUT,
+            &egress,
+            Some(json!({"profile": "basic", "rulesets": ["extra", "spare"]})),
+        )
+        .await;
+        assert_eq!(st, 403, "{name}: {v}");
 
         // The operator's bound on grants.
         let grants = format!("/v1/machines/{}/egress/grants", id(&m));

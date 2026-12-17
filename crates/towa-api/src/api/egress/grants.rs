@@ -84,7 +84,8 @@ fn grant_expiry(body: &Value, max_secs: Option<u64>) -> ApiResult<Option<i64>> {
 }
 
 /// A grant for a machine (a project admin's): allow rules, until `expires_ms` or, without it
-/// (allowed only when the operator set no `max_grant_secs`), until the machine is deleted. The node takes it out at its expiry, towa-api running or not.
+/// (allowed only when the operator set no `max_grant_secs`), until the machine is deleted.
+/// The node takes it out at its expiry, towa-api running or not.
 pub(super) async fn create_grant(
     State(s): State<AppState>,
     caller: Caller,

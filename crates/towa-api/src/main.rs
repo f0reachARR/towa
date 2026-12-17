@@ -64,7 +64,12 @@ fn usage() -> ! {
 
 fn load(path: &str) -> Config {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
-    toml::from_str(&text).unwrap_or_else(|e| fail(format!("{path}: {e}")))
+    let cfg: Config = toml::from_str(&text).unwrap_or_else(|e| fail(format!("{path}: {e}")));
+    if cfg.max_grant_secs == Some(0) {
+        // No expiry is both to come and no later than now: every grant would be refused.
+        fail(format!("{path}: max_grant_secs is at least 1"));
+    }
+    cfg
 }
 
 #[tokio::main]

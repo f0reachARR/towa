@@ -123,7 +123,7 @@ exec を許された人は exec で中継を動かせるので、`machines:exec`
 最初の運用者とそのトークンは、`towa-api bootstrap` で DB に直接作る。
 
 運用者として振る舞えるのは、`operator` のスコープを持ち、Project に絞っていない運用者のトークンだけである。
-Project に絞った運用者のトークンは運用者ではなく、絞った先の各 Project のメンバー（member）として振る舞う。
+Project に絞った運用者のトークンは運用者ではなく、`operator` のスコープを持てば、絞った先の各 Project のメンバー（member）として振る舞う。`operator` のスコープを持たなければ、運用者でない Principal のトークンと同じく、`members` の役割だけを持つ。
 運用者がその Project の `members` に入っていなくても member の役割を持ち、`members` で admin なら admin になる。
 Project、Node、Principal の作成、egress の資源の変更、他人のトークンの取り消しなど、運用者の操作はできない。
 絞ったトークンが運用者のままだと、Project の作成のような、どの Project にも属さない操作が絞り込みに関係なくできてしまう。

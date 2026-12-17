@@ -180,13 +180,19 @@ pub enum ProjectCmd {
         profile: String,
     },
     /// The egress profiles and rulesets members may choose without egress:grant, besides the
-    /// default profile (each list replaced whole; none given: emptied).
+    /// default profile. A list given replaces the project's whole; one not given stays.
     Allowed {
         project: String,
         #[arg(long = "profile")]
         profiles: Vec<String>,
         #[arg(long = "ruleset")]
         rulesets: Vec<String>,
+        /// Empty the profiles' list.
+        #[arg(long, conflicts_with = "profiles")]
+        no_profiles: bool,
+        /// Empty the rulesets' list.
+        #[arg(long, conflicts_with = "rulesets")]
+        no_rulesets: bool,
     },
 }
 

@@ -227,6 +227,8 @@ impl Caller {
     }
 
     /// An operator, or a machine's token whose authority is one: every role in every project.
+    /// The latter holds even for a machine made from an operator's narrowed token (a member of
+    /// its projects only): no escalation while MACHINE_SCOPES need no more than a member.
     pub fn has_every_role(&self) -> bool {
         self.is_operator() || (self.machine.is_some() && self.authority_operator)
     }

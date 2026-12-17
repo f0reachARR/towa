@@ -149,6 +149,11 @@ async fn change(
             allowed::names(&body, "allowed_rulesets")?,
         ),
     ];
+    // What the lists allow, members choose without egress:grant: a token without it adds
+    // nothing to them, whatever its authority's role.
+    if lists.iter().any(|(_, names)| names.is_some()) {
+        caller.require(&s.db, &id, Scope::EgressGrant).await?;
+    }
     let mut tx = s.db.begin().await?;
     // Queued with the writers that delete profiles and rulesets, so the checks below hold at
     // commit. They are written into machines made or changed later only: nothing assembled
@@ -162,16 +167,18 @@ async fn change(
             allowed::replace(&mut tx, &id, *kind, names).await?;
         }
     }
+    let out = project_json(&mut tx, &id).await?;
+    // The choices as they stand now, whichever the body changed.
     emit(
         &mut tx,
         Some(&id),
         EventKind::ProjectChanged,
         &id,
-        Value::Object(obj.clone()),
+        json!({"default_profile": out["default_profile"], "allowed_profiles": out["allowed_profiles"],
+               "allowed_rulesets": out["allowed_rulesets"]}),
         &caller.actor(),
     )
     .await?;
-    let out = project_json(&mut tx, &id).await?;
     crate::api::appended(&s.db, tx).await?;
     Ok(axum::Json(out))
 }
