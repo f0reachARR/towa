@@ -115,7 +115,8 @@ pub(super) struct RunWatch {
     /// How long to wait before looking again after the next run that ends within
     /// `Config::stable_run`.
     pub(super) crash_wait: Duration,
-    /// The generation the crash wait grew under: a new declaration starts it again from zero.
+    /// The generation the crash wait and the recheck's backoff grew under: a new declaration
+    /// starts them again (as does a step that acted, for the recheck).
     pub(super) generation: u64,
     /// The backoff of `Step::Recheck`.
     pub(super) recheck: Duration,
@@ -139,6 +140,7 @@ impl RunWatch {
         if generation != self.generation {
             self.generation = generation;
             self.crash_wait = Duration::ZERO;
+            self.recheck = Duration::from_millis(200);
         }
     }
 }

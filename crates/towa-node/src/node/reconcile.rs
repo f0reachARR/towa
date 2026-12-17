@@ -112,6 +112,7 @@ impl Node {
                 // What was watched was the run before this step's action (stopped, suspended
                 // or started here): its end is not a death, and the new run is watched anew.
                 run.ended = None;
+                run.recheck = Duration::from_millis(200);
             }
             let wait = match outcome {
                 Ok(step @ (Step::Done | Step::Recheck)) => {
