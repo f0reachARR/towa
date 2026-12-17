@@ -300,6 +300,73 @@ async fn a_deleted_machine_takes_its_line_and_changes_no_more() {
     }
 }
 
+/// Deleting a tree bumps the egress version for what the deletions change only: once for its
+/// root (egress, its token's Credential), not again for each child without egress or
+/// Credentials, each deleted in its own transaction (every bump pushes every egress node).
+#[tokio::test]
+async fn a_tree_deleted_bumps_the_egress_version_once() {
+    for (name, db, _d) in common::dbs().await {
+        let node = TestNode::with_egress().await;
+        let api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        spawn_setup(&api, &s.project).await;
+        let machines = format!("/v1/projects/{}/machines", s.project);
+        let root = api
+            .post(
+                &machines,
+                "root",
+                json!({"template": "net", "egress": {"profile": "agent"},
+                       "spawn": {"classes": [CLASS], "max_children": 3}}),
+            )
+            .await;
+        let rtoken = machine_token(&api, &root).await;
+        let mut children = vec![];
+        for _ in 0..3 {
+            let (st, child) = call(
+                &api,
+                &rtoken,
+                Method::POST,
+                &machines,
+                Some(json!({"template": "small"})),
+            )
+            .await;
+            assert_eq!(st, 201, "{name}: {child}");
+            children.push(id(&child));
+        }
+        let before = egress_version(&api).await;
+        let (st, v) = call(
+            &api,
+            &api.token,
+            Method::DELETE,
+            &format!("/v1/machines/{}", id(&root)),
+            None,
+        )
+        .await;
+        assert_eq!(st, 202, "{name}: {v}");
+        for c in &children {
+            let m = api.get(&format!("/v1/machines/{c}")).await;
+            assert_eq!(m["desired_state"], "deleted", "{name}: {m}");
+        }
+        assert_eq!(egress_version(&api).await, before + 1, "{name}");
+
+        // A machine without egress or Credentials, alone: no bump.
+        let lone = api
+            .post(&machines, "lone", json!({"template": "small"}))
+            .await;
+        let before = egress_version(&api).await;
+        let (st, v) = call(
+            &api,
+            &api.token,
+            Method::DELETE,
+            &format!("/v1/machines/{}", id(&lone)),
+            None,
+        )
+        .await;
+        assert_eq!(st, 202, "{name}: {v}");
+        assert_eq!(egress_version(&api).await, before, "{name}");
+    }
+}
+
 /// S30: a change of a machine's list that commits while a change of the machine waits for its
 /// row is the one the change is judged by. PostgreSQL only: SQLite runs one transaction at once.
 #[tokio::test]

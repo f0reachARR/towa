@@ -198,17 +198,36 @@ pub async fn bump(tx: &mut Tx<'_>) -> Result<i64, sqlx::Error> {
     )
 }
 
-/// Bumps the egress version if deleting `machine` changes what is assembled: it has egress, or
-/// its token's Credentials (revoked with it) or its principal (disabled with it) are in use.
-/// First in the deletion's transaction, as `bump`.
-pub async fn bump_for_deletion(tx: &mut Tx<'_>, machine: &str) -> Result<(), sqlx::Error> {
-    let assembled = sqlx::query(
-        "SELECT 1 FROM machines WHERE id = $1 AND network = $2 \
+/// Bumps the egress version if deleting `machine` changes what is assembled: it has egress,
+/// its token's Credentials (revoked with it) are in use, or a principal disabled with it owns
+/// Credentials not revoked. With `lineage` (the API's deletion, which disables the principals of
+/// every machine below it and revokes their tokens: `crate::auth::end_machine_principal`), the
+/// principals are those of the whole line, and a machine below it with egress counts too (it
+/// follows in its own transaction, which checks itself again). A machine deleted already
+/// counts for nothing: its deletion changed what is assembled when it was made. A principal
+/// disabled already changes nothing by being disabled again, so that the deletions of a tree's
+/// machines one by one do not each push the nodes a configuration that did not change. Read
+/// before the deletion's own writes, and first in its transaction, as `bump`.
+pub async fn bump_for_deletion(
+    tx: &mut Tx<'_>,
+    machine: &str,
+    lineage: bool,
+) -> Result<(), sqlx::Error> {
+    let line = if lineage {
+        crate::tree::self_and_below("$1")
+    } else {
+        "SELECT CAST($1 AS TEXT)".to_owned()
+    };
+    // Only the two fixed forms of `line` above.
+    let assembled = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM machines WHERE id IN ({line}) AND network = $2 AND forgotten = 0 \
+         AND desired <> $3 \
          UNION ALL SELECT 1 FROM credentials WHERE revoked = 0 AND (machine = $1 \
-         OR owner IN (SELECT id FROM principals WHERE machine = $1))",
-    )
+         OR owner IN (SELECT id FROM principals WHERE disabled = 0 AND machine IN ({line})))"
+    )))
     .bind(machine)
     .bind(Network::Egress.as_str())
+    .bind(crate::states::Desired::Deleted.as_str())
     .fetch_optional(&mut **tx)
     .await?
     .is_some();

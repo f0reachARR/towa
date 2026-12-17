@@ -286,11 +286,12 @@ async fn hold(
     id: &str,
     change: &Change,
 ) -> ApiResult<Option<Current>> {
-    // A deletion revokes the tokens of the machine and of every machine below it, and with
-    // them their Credentials: the egress version first, always (deletions are rare; a check
-    // of the whole line would cost more than the push it saves).
+    // A deletion revokes the machine's token's Credentials and disables the principals of
+    // every machine below it: the egress version first when that changes what is assembled
+    // (a tree's machines are deleted one by one, each in its own transaction; a bump each
+    // would push every egress node the same configuration as many times).
     if change.desired == Some(Desired::Deleted) {
-        crate::egress::bump(tx).await?;
+        crate::egress::bump_for_deletion(tx, id, true).await?;
     }
     hold_operated(tx, caller, id, change.by_delete).await?;
     let cur = sqlx::query(
