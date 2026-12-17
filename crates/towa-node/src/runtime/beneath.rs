@@ -149,11 +149,13 @@ pub(crate) fn take_out(dir: &Path, name: &str, uid: u32, to: &Path) -> std::io::
         Path::new(&format!("/proc/self/fd/{}", fd.as_raw_fd())),
         std::fs::Permissions::from_mode(0o600),
     )?;
-    match std::fs::remove_file(to) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let dst = cstr(to)?;
+    // Linked at a fresh name beside `to`, then renamed over it: `to` (a diff's base) is never
+    // missing, whatever fails.
+    let mut tmp = to.as_os_str().to_owned();
+    tmp.push(format!(".taking-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let _ = std::fs::remove_file(&tmp);
+    let dst = cstr(&tmp)?;
     // SAFETY: NUL-terminated paths that outlive the call. Following the fd's magic link
     // links its inode (an O_PATH fd included), with no capability needed.
     if unsafe {
@@ -168,19 +170,28 @@ pub(crate) fn take_out(dir: &Path, name: &str, uid: u32, to: &Path) -> std::io::
     {
         return Err(std::io::Error::last_os_error());
     }
-    // The jail's name goes; if it no longer names the file (swapped), the file is kept anyway
-    // and the jail's thing stays in the jail.
+    let changed = |why: String| {
+        let _ = std::fs::remove_file(&tmp);
+        std::io::Error::other(format!(
+            "{name} in {} changed while it was taken: {why}",
+            dir.display()
+        ))
+    };
+    // The jail's name goes. If it no longer names the file (swapped), what is there now goes
+    // or stays in the jail, and the file must have no name left in the jail: it has two links
+    // (`tmp` and one the jail made) otherwise.
     let from = cstr(Path::new(name))?;
     // SAFETY: a NUL-terminated path that outlives the call.
     if unsafe { libc::unlinkat(d.as_raw_fd(), from.as_ptr(), 0) } != 0 {
-        let e = std::io::Error::last_os_error();
-        let _ = std::fs::remove_file(to);
-        return Err(std::io::Error::other(format!(
-            "{name} in {} changed while it was taken: {e}",
-            dir.display()
-        )));
+        return Err(changed(std::io::Error::last_os_error().to_string()));
     }
-    Ok(())
+    let links = fstat(&fd)?.nlink();
+    if links != 1 {
+        return Err(changed(format!("{links} links")));
+    }
+    std::fs::rename(&tmp, to).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Hard-links the image file `from` (root's, in a directory only root can reach) as `name` in
@@ -216,6 +227,23 @@ mod tests {
         let m = std::fs::metadata(keep.join("memory")).unwrap();
         assert_eq!(m.permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read(keep.join("memory")).unwrap(), b"memory");
+    }
+
+    #[test]
+    fn what_is_at_the_destination_is_replaced_or_kept_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let (jail, keep) = (d.path().join("jail"), d.path().join("keep"));
+        std::fs::create_dir_all(&jail).unwrap();
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::write(keep.join("vmstate"), b"base").unwrap();
+        // Refused: the base stays.
+        std::fs::write(jail.join("snap.vmstate"), b"new").unwrap();
+        assert!(take_out(&jail, "snap.vmstate", me() + 1, &keep.join("vmstate")).is_err());
+        assert_eq!(std::fs::read(keep.join("vmstate")).unwrap(), b"base");
+        // Taken: replaced, nothing else left beside it.
+        take_out(&jail, "snap.vmstate", me(), &keep.join("vmstate")).unwrap();
+        assert_eq!(std::fs::read(keep.join("vmstate")).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&keep).unwrap().count(), 1);
     }
 
     #[test]

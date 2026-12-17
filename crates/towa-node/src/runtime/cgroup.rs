@@ -4,7 +4,7 @@
 //! `/sys/fs/cgroup/<prefix>/<name>`. The cgroup, not a process found by its command line
 //! (which any process can forge), says whether the machine runs; `cgroup.kill` kills all of
 //! it; `cgroup.events` says when it is empty, with a file-modified event the moment it
-//! changes, so nothing polls.
+//! changes; it is looked at again each second as well (a removed cgroup need not say so).
 
 use std::future::Future;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

@@ -273,8 +273,9 @@ impl ThinPool {
 
     pub async fn deactivate(&self, thin_id: u64) -> Result<()> {
         let name = self.device_name(thin_id);
-        // No node may still be an active device (udev missed it): the kernel is asked then.
-        if self.device(thin_id).exists() || self.in_kernel(&name).await {
+        // Whether it is active is whether its node is there (no process for the usual case of
+        // nothing to do); one udev missed is found by `activate`, which makes its node.
+        if self.device(thin_id).exists() {
             let removed = run("dmsetup", &["remove", "--retry", &name]).await;
             // Removed meanwhile is removed.
             if removed.is_err() && self.in_kernel(&name).await {
