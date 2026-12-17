@@ -18,7 +18,7 @@ use crate::auth::{Caller, Scope, still_valid};
 use crate::db::Db;
 use crate::error::{ApiError, ApiResult};
 use crate::events::{Event, EventKind, from_row};
-use crate::retention::oldest_event;
+use crate::retention::{head, oldest_event};
 use sqlx::Row;
 
 pub fn routes() -> Router<AppState> {
@@ -189,6 +189,9 @@ async fn page(
 ) -> ApiResult<(Vec<Event>, i64, bool)> {
     let mut out = vec![];
     let mut cursor = after;
+    // Read first: at the end, the cursor goes there, past the events the filter left out (a
+    // reader of a quiet project is not left behind the events that retention deletes).
+    let top = head(&db.pool).await?;
     // Unreadable events are skipped; read on until enough or the end.
     loop {
         let (sql, binds) = select(f, member.map(|m| m.0));
@@ -229,7 +232,7 @@ async fn page(
             }
         }
         if end {
-            return Ok((out, cursor, false));
+            return Ok((out, cursor.max(top), false));
         }
     }
 }
@@ -252,6 +255,7 @@ async fn list(
         )
         .await?
         .get::<String, _>("id");
+        let top = head(&s.db.pool).await?;
         let rows =
             match q.after {
                 Some(after) => sqlx::query(
@@ -275,11 +279,15 @@ async fn list(
                 }
             };
         let events: Vec<Event> = rows.iter().map(from_row).filter(|e| f.allows(e)).collect();
-        let cursor = rows
+        let mut cursor = rows
             .last()
             .map(|r| r.get::<i64, _>("seq"))
             .or(q.after)
             .unwrap_or(0);
+        // All of the machine's events up to the head were read.
+        if rows.len() < limit {
+            cursor = cursor.max(top);
+        }
         let oldest = oldest_event(&s.db.pool).await?;
         return Ok(axum::Json(
             json!({"events": events, "cursor": cursor, "oldest": oldest}),

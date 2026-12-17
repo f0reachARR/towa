@@ -466,7 +466,7 @@ paths:
           $ref: '#/components/responses/Error'
         '404':
           $ref: '#/components/responses/Error'
-          description: NOT_FOUND（ない、またはその project の admin でない）。
+          description: NOT_FOUND（ない、保持期間で消えた、またはその project の admin でない）。
         '500':
           $ref: '#/components/responses/Error'
   /v1/images/{id}:
@@ -3130,7 +3130,7 @@ components:
         cursor:
           type: integer
           format: int64
-          description: 次に `after` に渡す番号（読み飛ばしたイベントを含めて、読んだところまで）。
+          description: 次に `after` に渡す番号（読み飛ばしたイベントを含めて、読んだところまで。最後まで読んだら、書き終えた最後の番号）。
         oldest:
           type: integer
           format: int64

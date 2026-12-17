@@ -108,6 +108,12 @@ async fn old_events_go_once_every_webhook_of_their_project_has_them() {
         let api = TestApi::start(db.clone()).await;
         let page = api.get("/v1/events?after=0").await;
         assert_eq!(page["oldest"], 1, "{name}: nothing deleted yet");
+        let quiet = api
+            .post("/v1/projects", "quiet", json!({"name": "quiet"}))
+            .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
 
         let s1 = event(&db, Some("pa")).await;
         webhook(&db, "wh_a", "pa", s1).await;
@@ -139,6 +145,14 @@ async fn old_events_go_once_every_webhook_of_their_project_has_them() {
             .map(|e| e["seq"].as_i64().unwrap())
             .collect();
         assert_eq!(got, vec![s4, s6], "{name}");
+
+        // A reader of a quiet project reads to the head of the log, past the others' events:
+        // kept on, its cursor stays ahead of what retention deletes.
+        let page = api
+            .get(&format!("/v1/events?project={quiet}&after=0"))
+            .await;
+        assert_eq!(page["events"], json!([]), "{name}");
+        assert_eq!(page["cursor"], s6, "{name}");
 
         // The stream from before `oldest` says so first (without an id), from after it does not.
         let gap = first_frame(&api, "after=0").await;
@@ -208,8 +222,26 @@ async fn grants_go_once_they_ended_longer_than_the_retention_ago() {
         grant(&db, "expired_untold", Some(old), None, false).await;
         grant(&db, "expired_recent", Some(recent), None, true).await;
         grant(&db, "forever", None, None, false).await;
+        // A grant of a machine deleted (forgotten) long ago goes; its grants were not revoked.
+        sqlx::query(
+            "INSERT INTO grants (id, machine, project, allow, expires_ms, revoked, created_ms, \
+             version, applied, ended) VALUES ('of_gone', 'gone', 'p', '[]', NULL, 0, 0, 1, 1, 1)",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO machines (id, project, template, image, runtime_class, vcpus, memory_bytes, \
+             disk_bytes, node, desired, generation, egress_principal, phase, observed_generation, \
+             rejected_generation, forgotten, created_ms, updated_ms) \
+             VALUES ('gone', 'p', 't', 'i', 'c', 1, 1, 1, 'n', 'deleted', 1, 'e', 'deleted', 1, 0, 1, 0, $1)",
+        )
+        .bind(old)
+        .execute(&db.pool)
+        .await
+        .unwrap();
         let p = prune(&db, RETENTION, 1).await.unwrap();
-        assert_eq!(p.grants, 2, "{name}");
+        assert_eq!(p.grants, 3, "{name}");
         let left: Vec<String> = sqlx::query("SELECT id FROM grants ORDER BY id")
             .fetch_all(&db.pool)
             .await

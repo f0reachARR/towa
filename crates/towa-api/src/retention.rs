@@ -6,7 +6,8 @@
 //! deleted before it is delivered. The highest number deleted is kept in `counters`
 //! (`events_pruned`, raised in the transaction that deletes), and readers are told the number
 //! after it (`oldest`): every event from it on is kept, and one before it may be gone. A grant
-//! goes once it ended (revoked, or expired and told) longer than the retention ago.
+//! goes once it ended (revoked, or expired and told) longer than the retention ago, or once its
+//! machine was forgotten that long ago (a deleted machine's grants are not revoked).
 //!
 //! Deletes are batched, each batch its own short transaction, so that a large table is not held
 //! in one long one.
@@ -45,15 +46,27 @@ pub async fn prune(db: &Db, retention: Duration, batch: i64) -> anyhow::Result<P
 }
 
 async fn prune_events(db: &Db, cutoff: i64, batch: i64) -> anyhow::Result<u64> {
+    // The last old event, found by age (`events_time`): the batches stop there instead of
+    // reading through the young events.
+    let upto: Option<i64> = sqlx::query("SELECT MAX(seq) FROM events WHERE time_ms < $1")
+        .bind(cutoff)
+        .fetch_one(&db.pool)
+        .await?
+        .get(0);
+    let Some(upto) = upto else {
+        return Ok(0);
+    };
     let mut deleted = 0;
     let mut after = 0i64;
     loop {
         let seqs: Vec<i64> = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT seq FROM events WHERE seq > $2 AND {EVENT_GOES} ORDER BY seq LIMIT $3"
+            "SELECT seq FROM events WHERE seq > $2 AND seq <= $4 AND {EVENT_GOES} \
+             ORDER BY seq LIMIT $3"
         )))
         .bind(cutoff)
         .bind(after)
         .bind(batch)
+        .bind(upto)
         .fetch_all(&db.pool)
         .await?
         .iter()
@@ -100,6 +113,7 @@ async fn prune_grants(db: &Db, cutoff: i64, batch: i64) -> anyhow::Result<u64> {
             "DELETE FROM grants WHERE id IN (SELECT id FROM grants WHERE \
              (revoked = $2 AND revoked_ms < $1) \
              OR (revoked = $3 AND ended = $2 AND expires_ms IS NOT NULL AND expires_ms < $1) \
+             OR machine IN (SELECT id FROM machines WHERE forgotten = $2 AND updated_ms < $1) \
              ORDER BY id LIMIT $4)",
         )
         .bind(cutoff)
@@ -114,6 +128,18 @@ async fn prune_grants(db: &Db, cutoff: i64, batch: i64) -> anyhow::Result<u64> {
             return Ok(deleted);
         }
     }
+}
+
+/// The last event number given out. Every event up to it has committed (the counter's row
+/// orders the commits), so a reader that found nothing more may take its cursor there.
+pub async fn head<'e, E>(db: E) -> Result<i64, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Any>,
+{
+    Ok(sqlx::query("SELECT n FROM counters WHERE id = 'events'")
+        .fetch_one(db)
+        .await?
+        .get(0))
 }
 
 /// The first event number every event from which is kept (`oldest` in the event lists). Read
