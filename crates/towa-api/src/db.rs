@@ -408,6 +408,16 @@ ALTER TABLE images ADD COLUMN user_override TEXT;
     r#"
 ALTER TABLE machines ADD COLUMN hostname TEXT;
 "#,
+    // One node, one row (docs/design/api.md, "ノード"): two rows on one node would each send it
+    // the egress configuration of their machines only. A database that has two already keeps
+    // the older row's node ID; the newer row learns it again at its next hello, and is refused.
+    r#"
+UPDATE nodes SET node_id = NULL WHERE node_id IS NOT NULL AND EXISTS (
+    SELECT 1 FROM nodes o WHERE o.node_id = nodes.node_id
+    AND (o.created_ms < nodes.created_ms OR (o.created_ms = nodes.created_ms AND o.id < nodes.id))
+);
+CREATE UNIQUE INDEX nodes_node_id ON nodes (node_id);
+"#,
 ];
 
 /// The PostgreSQL advisory lock that migrations hold (any number of its own: "towa" in ASCII).

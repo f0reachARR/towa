@@ -62,12 +62,22 @@ async fn create(
     if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
         return Err(ApiError::invalid("endpoint", "an http:// or https:// URL"));
     }
+    let same = same_endpoint(&endpoint)
+        .ok_or_else(|| ApiError::invalid("endpoint", "an http:// or https:// URL"))?;
     let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
     };
     let tx = &mut p.tx;
     let result: ApiResult<Reply> = async move {
+        // One node, one row: two would each send it the egress configuration of their machines
+        // only. Another spelling of one node's address is caught at its first hello, by its ID.
+        for r in sqlx::query("SELECT name, endpoint FROM nodes").fetch_all(&mut **tx).await? {
+            if same_endpoint(&r.get::<String, _>(1)).as_ref() == Some(&same) {
+                return Err(ApiError::conflict(Kind::AlreadyExists, "a node has this endpoint")
+                    .with("node", r.get::<String, _>(0)));
+            }
+        }
         let id = new_id("nod");
         let r = sqlx::query("INSERT INTO nodes (id, name, endpoint, node_id, hello, created_ms) VALUES ($1, $2, $3, NULL, NULL, $4)")
             .bind(&id)
@@ -87,6 +97,19 @@ async fn create(
     }
     .await;
     p.finish(result).await
+}
+
+/// An endpoint in one spelling (host in lower case, the default port and path left out), to
+/// tell two registrations of one address apart from two nodes.
+fn same_endpoint(endpoint: &str) -> Option<String> {
+    let u = reqwest::Url::parse(endpoint).ok()?;
+    Some(format!(
+        "{}://{}:{}{}",
+        u.scheme(),
+        u.host_str()?,
+        u.port_or_known_default()?,
+        u.path().trim_end_matches('/')
+    ))
 }
 
 async fn list(State(s): State<AppState>, caller: Caller) -> ApiResult<axum::Json<Value>> {

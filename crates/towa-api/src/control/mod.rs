@@ -308,26 +308,57 @@ async fn check_node(
     recorded: Option<&str>,
     hello: &HelloResponse,
 ) -> anyhow::Result<()> {
-    match recorded {
-        Some(id) if *id != hello.node_id => {
-            let mut tx = db.begin().await?;
-            emit(
-                &mut tx,
-                None,
-                EventKind::NodeMismatch,
-                node,
-                json!({"expected": id, "answered": hello.node_id}),
-                &Actor::default(),
-            )
-            .await?;
-            tx.commit().await?;
-            db.events.notify_waiters();
-            // Not again at once.
-            tokio::time::sleep(cfg.max_backoff).await;
-            anyhow::bail!("node {node} answered as {}, not {id}", hello.node_id);
-        }
-        _ => Ok(()),
+    if let Some(id) = recorded
+        && *id != hello.node_id
+    {
+        mismatch(
+            db,
+            cfg,
+            node,
+            json!({"expected": id, "answered": hello.node_id}),
+        )
+        .await?;
+        anyhow::bail!("node {node} answered as {}, not {id}", hello.node_id);
     }
+    // Registered twice (two addresses of one node): the other row has it, this one gets nothing.
+    let other: Option<String> = sqlx::query("SELECT id FROM nodes WHERE node_id = $1 AND id <> $2")
+        .bind(&hello.node_id)
+        .bind(node)
+        .fetch_optional(&db.pool)
+        .await?
+        .map(|r| r.get(0));
+    if let Some(other) = other {
+        mismatch(
+            db,
+            cfg,
+            node,
+            json!({"expected": recorded, "answered": hello.node_id, "registered_as": other}),
+        )
+        .await?;
+        anyhow::bail!(
+            "node {node} answered as {}, which is node {other}",
+            hello.node_id
+        );
+    }
+    Ok(())
+}
+
+/// `node.mismatch`, then a wait: not again at once.
+async fn mismatch(db: &Db, cfg: &Config, node: &str, data: Value) -> anyhow::Result<()> {
+    let mut tx = db.begin().await?;
+    emit(
+        &mut tx,
+        None,
+        EventKind::NodeMismatch,
+        node,
+        data,
+        &Actor::default(),
+    )
+    .await?;
+    tx.commit().await?;
+    db.events.notify_waiters();
+    tokio::time::sleep(cfg.max_backoff).await;
+    Ok(())
 }
 
 /// Keeps what the node said of itself; the node is registered at its first answer.
