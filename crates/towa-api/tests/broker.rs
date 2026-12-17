@@ -321,7 +321,13 @@ async fn owners_register_their_values_and_only_bound_machines_get_them() {
             "{name}: the binding went with it"
         );
 
-        // A slot with fields: only those the inject rules write leave towa-broker.
+        // A slot with fields: only those the inject rules write leave towa-broker. The project
+        // lets its members add the ruleset (S47).
+        api.patch(
+            &format!("/v1/projects/{}", s.project),
+            json!({"allowed_rulesets": ["oauth"]}),
+        )
+        .await;
         let (st, v) = api
             .call(
                 &alice_token,

@@ -174,6 +174,20 @@ pub(super) async fn delete_resource(
             );
         }
     }
+    // A project's allowed lists name only what there is (projects::change checks the same).
+    let allowed =
+        sqlx::query("SELECT project FROM project_egress_allowed WHERE kind = $1 AND name = $2")
+            .bind(kind.as_str())
+            .bind(&name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some(p) = allowed {
+        return Err(ApiError::precondition(format!(
+            "a project's allowed_{} names it",
+            kind.section()
+        ))
+        .with("project", p.get::<String, _>(0)));
+    }
     if kind == ResourceKind::SecretSources {
         stays_grpc(&mut tx, &name).await?;
     }

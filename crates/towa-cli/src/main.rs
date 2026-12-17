@@ -223,6 +223,16 @@ async fn project(c: &Client, cmd: ProjectCmd) -> Value {
             &format!("/v1/projects/{project}"),
             json!({"default_profile": if profile.is_empty() { Value::Null } else { json!(profile) }}),
         ).await,
+        ProjectCmd::Allowed { project, profiles, rulesets, no_profiles, no_rulesets } => {
+            let mut body = serde_json::Map::new();
+            if no_profiles || !profiles.is_empty() {
+                body.insert("allowed_profiles".into(), json!(profiles));
+            }
+            if no_rulesets || !rulesets.is_empty() {
+                body.insert("allowed_rulesets".into(), json!(rulesets));
+            }
+            c.patch(&format!("/v1/projects/{project}"), Value::Object(body)).await
+        }
     }
 }
 

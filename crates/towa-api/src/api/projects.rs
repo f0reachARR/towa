@@ -10,7 +10,8 @@ use sqlx::Row;
 
 use super::{AppState, Begun, Reply, check_name, field, project};
 use crate::auth::{Caller, Role, Scope};
-use crate::db::now_ms;
+use crate::db::{Tx, now_ms};
+use crate::egress::{ResourceKind, allowed};
 use crate::error::{ApiError, ApiResult};
 use crate::events::{EventKind, emit};
 use crate::ids::new_id;
@@ -67,7 +68,7 @@ async fn create(
 async fn list(State(s): State<AppState>, caller: Caller) -> ApiResult<axum::Json<Value>> {
     caller.require_scope(Scope::MachinesRead)?;
     // What `Caller::visible_projects` gives, with the names, in one query.
-    let rows = if caller.has_every_role() {
+    let rows = if caller.sees_every_project() {
         sqlx::query("SELECT id, name FROM projects ORDER BY created_ms")
             .fetch_all(&s.db.pool)
             .await?
@@ -95,25 +96,31 @@ async fn show(
     Path(p): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
     let id = project(&s.db, &caller, &p, Scope::MachinesRead).await?;
-    let r = sqlx::query("SELECT id, name, default_profile, created_ms FROM projects WHERE id = $1")
-        .bind(&id)
-        .fetch_one(&s.db.pool)
-        .await?;
-    Ok(axum::Json(project_json(&r)))
+    let mut conn = s.db.pool.acquire().await?;
+    Ok(axum::Json(project_json(&mut conn, &id).await?))
 }
 
-fn project_json(r: &sqlx::any::AnyRow) -> Value {
-    json!({
+async fn project_json(conn: &mut sqlx::AnyConnection, id: &str) -> ApiResult<Value> {
+    let r = sqlx::query("SELECT id, name, default_profile, created_ms FROM projects WHERE id = $1")
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(json!({
         "id": r.get::<String, _>("id"),
         "name": r.get::<String, _>("name"),
         // Written into a machine's egress field when its creation names no profile; a later
         // change does not follow into machines (ADR 5).
         "default_profile": r.get::<Option<String>, _>("default_profile"),
+        // What members choose without egress:grant, besides the default profile.
+        "allowed_profiles": allowed::list(&mut *conn, id, ResourceKind::Profiles).await?,
+        "allowed_rulesets": allowed::list(&mut *conn, id, ResourceKind::Rulesets).await?,
         "created_ms": r.get::<i64, _>("created_ms"),
-    })
+    }))
 }
 
-/// Only `default_profile` changes (an EgressProfile's name, or null).
+/// The project's egress choices change: `default_profile` (an EgressProfile's name, or null),
+/// `allowed_profiles` and `allowed_rulesets` (lists of names, replaced whole; null empties).
+/// What the body leaves out stays.
 async fn change(
     State(s): State<AppState>,
     caller: Caller,
@@ -121,22 +128,69 @@ async fn change(
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<axum::Json<Value>> {
     let id = project(&s.db, &caller, &p, Scope::ProjectsAdmin).await?;
-    if let Some(obj) = body.as_object()
-        && let Some(k) = obj.keys().find(|k| *k != "default_profile")
-    {
-        return Err(ApiError::invalid(k, "only default_profile can change"));
+    const FIELDS: [&str; 3] = ["default_profile", "allowed_profiles", "allowed_rulesets"];
+    let obj = body
+        .as_object()
+        .ok_or_else(|| ApiError::invalid("body", "an object"))?;
+    if let Some(k) = obj.keys().find(|k| !FIELDS.contains(&k.as_str())) {
+        return Err(ApiError::invalid(
+            k,
+            "only default_profile, allowed_profiles and allowed_rulesets can change",
+        ));
     }
     let profile = super::opt_field(&body, "default_profile")?.map(str::to_owned);
+    let lists = [
+        (
+            ResourceKind::Profiles,
+            allowed::names(&body, "allowed_profiles")?,
+        ),
+        (
+            ResourceKind::Rulesets,
+            allowed::names(&body, "allowed_rulesets")?,
+        ),
+    ];
+    // What the lists allow, members choose without egress:grant: a token without it adds
+    // nothing to them, whatever its authority's role.
+    if lists.iter().any(|(_, names)| names.is_some()) {
+        caller.require(&s.db, &id, Scope::EgressGrant).await?;
+    }
     let mut tx = s.db.begin().await?;
-    // Queued with the writers that delete profiles, so the check below holds at commit. The
-    // default is written into machines made later only: nothing assembled changes now.
+    // Queued with the writers that delete profiles and rulesets, so the checks below hold at
+    // commit. They are written into machines made or changed later only: nothing assembled
+    // changes now.
     super::egress::hold_version(&mut tx).await?;
-    if let Some(name) = &profile {
-        let found =
-            sqlx::query("SELECT name FROM egress_resources WHERE kind = 'profiles' AND name = $1")
-                .bind(name)
-                .fetch_optional(&mut *tx)
-                .await?;
+    if obj.contains_key("default_profile") {
+        set_default(&mut tx, &id, profile.as_deref()).await?;
+    }
+    for (kind, names) in &lists {
+        if let Some(names) = names {
+            allowed::replace(&mut tx, &id, *kind, names).await?;
+        }
+    }
+    let out = project_json(&mut tx, &id).await?;
+    // The choices as they stand now, whichever the body changed.
+    emit(
+        &mut tx,
+        Some(&id),
+        EventKind::ProjectChanged,
+        &id,
+        json!({"default_profile": out["default_profile"], "allowed_profiles": out["allowed_profiles"],
+               "allowed_rulesets": out["allowed_rulesets"]}),
+        &caller.actor(),
+    )
+    .await?;
+    crate::api::appended(&s.db, tx).await?;
+    Ok(axum::Json(out))
+}
+
+/// The project's default profile: one there is, or none.
+async fn set_default(tx: &mut Tx<'_>, id: &str, profile: Option<&str>) -> ApiResult<()> {
+    if let Some(name) = profile {
+        let found = sqlx::query("SELECT name FROM egress_resources WHERE kind = $1 AND name = $2")
+            .bind(ResourceKind::Profiles.as_str())
+            .bind(name)
+            .fetch_optional(&mut **tx)
+            .await?;
         if found.is_none() {
             return Err(ApiError::invalid(
                 "default_profile",
@@ -145,25 +199,11 @@ async fn change(
         }
     }
     sqlx::query("UPDATE projects SET default_profile = $1 WHERE id = $2")
-        .bind(profile.as_deref())
-        .bind(&id)
-        .execute(&mut *tx)
+        .bind(profile)
+        .bind(id)
+        .execute(&mut **tx)
         .await?;
-    emit(
-        &mut tx,
-        Some(&id),
-        EventKind::ProjectChanged,
-        &id,
-        json!({"default_profile": profile}),
-        &caller.actor(),
-    )
-    .await?;
-    let r = sqlx::query("SELECT id, name, default_profile, created_ms FROM projects WHERE id = $1")
-        .bind(&id)
-        .fetch_one(&mut *tx)
-        .await?;
-    crate::api::appended(&s.db, tx).await?;
-    Ok(axum::Json(project_json(&r)))
+    Ok(())
 }
 
 async fn members(

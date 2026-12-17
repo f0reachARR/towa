@@ -505,6 +505,18 @@ ALTER TABLE grants ADD COLUMN revoked_ms BIGINT;
 CREATE INDEX events_time ON events (time_ms);
 INSERT INTO counters (id, n) VALUES ('events_pruned', 0);
 "#,
+    // The egress profiles and rulesets a project's members may choose without egress:grant
+    // (docs/design/egress.md): `kind` is the resource's (`profiles`, `rulesets`). The project's
+    // default profile is allowed besides. None at first: projects made before allow only it.
+    r#"
+CREATE TABLE project_egress_allowed (
+    project TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (project, kind, name)
+);
+CREATE INDEX project_egress_allowed_name ON project_egress_allowed (kind, name);
+"#,
 ];
 
 /// The PostgreSQL advisory lock that migrations hold (any number of its own: "towa" in ASCII).

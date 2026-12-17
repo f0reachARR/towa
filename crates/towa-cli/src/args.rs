@@ -143,7 +143,7 @@ pub enum TokenCmd {
         projects: Vec<String>,
         #[arg(long)]
         expires_in_secs: Option<i64>,
-        /// Delegate: another principal holds it.
+        /// Delegate: another principal holds it (from an operator's token only).
         #[arg(long)]
         holder: Option<String>,
         #[arg(long, default_value = "")]
@@ -178,6 +178,21 @@ pub enum ProjectCmd {
     DefaultProfile {
         project: String,
         profile: String,
+    },
+    /// The egress profiles and rulesets members may choose without egress:grant, besides the
+    /// default profile. A list given replaces the project's whole; one not given stays.
+    Allowed {
+        project: String,
+        #[arg(long = "profile")]
+        profiles: Vec<String>,
+        #[arg(long = "ruleset")]
+        rulesets: Vec<String>,
+        /// Empty the profiles' list.
+        #[arg(long, conflicts_with = "profiles")]
+        no_profiles: bool,
+        /// Empty the rulesets' list.
+        #[arg(long, conflicts_with = "rulesets")]
+        no_rulesets: bool,
     },
 }
 
@@ -532,6 +547,9 @@ pub enum Scope {
     ProjectsAdmin,
     #[value(name = "tokens:write")]
     TokensWrite,
+    /// Reading one's own Credentials (credentials:write implies it).
+    #[value(name = "credentials:read")]
+    CredentialsRead,
     #[value(name = "credentials:write")]
     CredentialsWrite,
     #[value(name = "egress:grant")]

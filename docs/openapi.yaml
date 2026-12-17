@@ -96,7 +96,7 @@ paths:
       x-towa-scope: none
       description: 'scope は求めない。取り消されたものも含め作成順に、呼び手が見てよいものだけを DB で選んで返す：
 
-        運用者はすべて、ほかは自分が owner のもの（トークンが credentials:write を持ち、共有先の project があれば
+        運用者はすべて、ほかは自分が owner のもの（トークンが credentials:read か credentials:write を持ち、共有先の project があれば
 
         それに届くもの）と、共有先の project で machines:read を持つもの。
 
@@ -126,7 +126,7 @@ paths:
       - credentials
       summary: Credential を一つ見る
       x-towa-scope: none
-      description: scope は求めない。見てよくない Credential（運用者でもなく、credentials:write を持ち共有先の project に届く owner のトークンでもなく、共有先の project で machines:read もない）は NOT_FOUND。
+      description: scope は求めない。見てよくない Credential（運用者でもなく、credentials:read か credentials:write を持ち共有先の project に届く owner のトークンでもなく、共有先の project で machines:read もない）は NOT_FOUND。
       responses:
         '200':
           description: Credential（ログインがあればその状態を `login` に）。
@@ -306,7 +306,7 @@ paths:
       x-towa-scope: operator
       description: 'egress の版を上げ、消したあとの設定を検証してから消す（宛先が増えるかどうかは確かめない）。
 
-        profile は、それを既定とする project があれば消せない。
+        profile は、それを既定とする project があれば消せない。profile と ruleset は、project の allowed_profiles か allowed_rulesets が名前を挙げていれば消せない（`project` に一つ）。
 
         secret source は、外の broker が登録されているか、取り消されていない Credential が使っていれば消せない。
 
@@ -950,6 +950,8 @@ paths:
 
         machine を操作できる者（shared_with）でなければならない。
 
+        project の既定の profile、allowed_profiles、allowed_rulesets の外の profile と ruleset を選ぶには、project での egress:grant も要る（変更の前から欄にあるものは残せる）。
+
         '
       requestBody:
         required: true
@@ -983,7 +985,7 @@ paths:
           $ref: '#/components/responses/Error'
         '403':
           $ref: '#/components/responses/Error'
-          description: PERMISSION_DENIED（scope がない、または machine が呼び手と共有されていない）。
+          description: PERMISSION_DENIED（scope がない、machine が呼び手と共有されていない、または project が許す範囲の外の profile か ruleset を egress:grant なしに選んだ）。
         '404':
           $ref: '#/components/responses/Error'
         '409':
@@ -1006,6 +1008,8 @@ paths:
       summary: machine に grant（allow だけの規則）を足す
       x-towa-scope: egress:grant
       description: 'project の admin の操作。`expires_ms` までか、なければ machine が消えるまで効く。期限はノードが外す。
+
+        運用者が towa-api の設定で `max_grant_secs` を決めたときは、`expires_ms` が要り、今から上限より先にはできない（縮めずに INVALID_SPEC）。
 
         egress の版を上げ、kanata の検証を通してから書く（宛先が増えるかどうかは確かめない）。
 
@@ -1031,7 +1035,7 @@ paths:
           $ref: '#/components/responses/Error'
           description: 'INVALID_SPEC（`allow` が空でない {hosts, ports} の並びでない、hosts と ports 以外の欄、hosts が空、
 
-            `expires_ms` が未来の UNIX ミリ秒でない、Idempotency-Key がない）、または EGRESS_INVALID（kanata の検証が拒んだ）。
+            `expires_ms` が未来の UNIX ミリ秒でない、上限があるのに `expires_ms` がないか上限より先、Idempotency-Key がない）、または EGRESS_INVALID（kanata の検証が拒んだ）。
 
             '
         '401':
@@ -1535,12 +1539,14 @@ paths:
       operationId: updateProject
       tags:
       - projects
-      summary: プロジェクトの default_profile を変える
-      description: '変えられるのは `default_profile` だけで、ほかのキーは INVALID_SPEC。
+      summary: プロジェクトの egress の選択肢（default_profile、allowed_profiles、allowed_rulesets）を変える
+      description: '変えられるのは `default_profile`、`allowed_profiles`、`allowed_rulesets` だけで、ほかのキーは INVALID_SPEC。
 
-        `default_profile` を省くと null（なし）を書く：`{}` は既定のプロファイルを外す。
+        本文にある欄だけを変え、省いた欄はそのまま（`{}` は何も変えない）。`default_profile` の null は既定を外す。
 
-        変えても、すでにあるマシンには及ばない。
+        一覧は全体を置き換え、null か空の一覧で空にする。名前は存在する EgressProfile と EgressRuleset に限る（ほかは INVALID_SPEC）。一覧を変えるには egress:grant も要る（ないと 403）。
+
+        egress:grant のないメンバーは、既定の profile と一覧にあるものだけを機械に選べる。変えても、すでにあるマシンには及ばない。
 
         '
       x-towa-scope: projects:admin
@@ -1765,6 +1771,7 @@ paths:
       summary: マシンを作る
       description: "Template からマシンを作る。望む状態と generation 1 で行を書き、制御ループがノードに宣言する。\n応答はマシン（`201`）。同じ Idempotency-Key\
         \ の再送には最初の応答を返す。\n\n- Template の `network` が `egress` なら、egress の欄（`egress`）を決める。省くとプロジェクトの既定のプロファイル。\n\
+        \  プロジェクトの既定の profile、allowed_profiles、allowed_rulesets の外を選ぶには egress:grant も要る（ないと `403`。子は親の欄に縛られるので問わない）。\n\
         \  `none` の Template に `egress` を送ると `400`。\n- `spawn` を付けると、マシン自身のトークンを作り（towa-broker の `machine_token_slot`\
         \ に入れる Credential として）、\n  そのマシンが子を作れるようにする（ADR 6）。`machines:exec` も要り、egress のある Template でなければならない。\n\
         - マシンのトークンで呼ぶと、そのマシンの子を作る。親の `spawn` の範囲（クラス、Template、子の数、大きさ、深さ）と、\n  親の egress（同じプロファイル、親の持つルールセットと\
@@ -2274,6 +2281,8 @@ paths:
 
         projects は呼び出し元の範囲の部分集合、期限は親より後にならない（親の期限で切られる）。
 
+        holder を替える（委任）のは運用者のトークンだけ。
+
         '
       x-towa-scope: tokens:write
       requestBody:
@@ -2533,6 +2542,7 @@ components:
       - images:write
       - projects:admin
       - tokens:write
+      - credentials:read
       - credentials:write
       - egress:grant
       - operator
@@ -2655,7 +2665,7 @@ components:
           description: トークンを提示する主体の ID（委任でなければ authority と同じ）。
         operator:
           type: boolean
-          description: authority が運用者か（機械のトークンでは常に false）。
+          description: このトークンが運用者として振る舞うか（authority が運用者で、operator のスコープを持ち、project に絞っていない。機械のトークンでは常に false）。
         scopes:
           type: array
           items:
@@ -2785,7 +2795,7 @@ components:
           type:
           - string
           - 'null'
-          description: 持つ主体の ID（既定は呼び出し元の holder）。無効な主体や機械の主体は不可。
+          description: 持つ主体の ID（既定は呼び出し元の holder）。呼び出し元の holder 以外を指定できるのは運用者のトークンだけ（ほかは、主体があるかどうかにかかわらず 403）。無効な主体や機械の主体は不可。
         description:
           type:
           - string
@@ -2860,6 +2870,8 @@ components:
       - id
       - name
       - default_profile
+      - allowed_profiles
+      - allowed_rulesets
       - created_ms
       properties:
         id:
@@ -2871,6 +2883,16 @@ components:
           - string
           - 'null'
           description: 作成時にプロファイルを指定しなかった機械の egress に書く EgressProfile の名前。後で変えても既存の機械には及ばない。
+        allowed_profiles:
+          type: array
+          items:
+            type: string
+          description: egress:grant のないメンバーが機械に選べる EgressProfile（default_profile のほかに）。名前順。
+        allowed_rulesets:
+          type: array
+          items:
+            type: string
+          description: egress:grant のないメンバーが機械に足せる EgressRuleset。名前順。
         created_ms:
           type: integer
           format: int64
@@ -2882,7 +2904,23 @@ components:
           type:
           - string
           - 'null'
-          description: EgressProfile の名前か null。省くと null を書く。存在しないプロファイルは INVALID_SPEC。
+          description: EgressProfile の名前か null（既定を外す）。省くと変えない。存在しないプロファイルは INVALID_SPEC。
+        allowed_profiles:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+          maxItems: 100
+          description: EgressProfile の名前の一覧（全体を置き換える。null は空）。省くと変えない。
+        allowed_rulesets:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+          maxItems: 100
+          description: EgressRuleset の名前の一覧（全体を置き換える。null は空）。省くと変えない。
     ProjectMember:
       type: object
       required:

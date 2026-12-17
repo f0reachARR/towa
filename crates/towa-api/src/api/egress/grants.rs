@@ -57,8 +57,35 @@ fn grant_allow(v: Option<&Value>) -> ApiResult<Value> {
     Ok(Value::Array(rules.clone()))
 }
 
-/// A grant for a machine (a project admin's): allow rules, until `expires_ms` or, without it,
-/// until the machine is deleted. The node takes it out at its expiry, towa-api running or not.
+/// A grant's expiry as asked for: a time to come, no later than the operator's bound
+/// (`max_grant_secs`) from now if there is one; none (until the machine's deletion) only
+/// without a bound. Refused, not shortened: the approver decided on the time asked for.
+fn grant_expiry(body: &Value, max_secs: Option<u64>) -> ApiResult<Option<i64>> {
+    let now = now_ms();
+    let expires_ms = match body.get("expires_ms") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_i64().filter(|t| *t > now).ok_or_else(|| {
+            ApiError::invalid("expires_ms", "a time to come, in UNIX milliseconds")
+        })?),
+    };
+    let Some(max) = max_secs else {
+        return Ok(expires_ms);
+    };
+    let latest = now.saturating_add(i64::try_from(max).unwrap_or(i64::MAX).saturating_mul(1000));
+    match expires_ms {
+        Some(t) if t <= latest => Ok(Some(t)),
+        _ => Err(ApiError::invalid(
+            "expires_ms",
+            format!(
+                "a grant lasts at most {max} seconds here: an expiry no later than that is required"
+            ),
+        )),
+    }
+}
+
+/// A grant for a machine (a project admin's): allow rules, until `expires_ms` or, without it
+/// (allowed only when the operator set no `max_grant_secs`), until the machine is deleted.
+/// The node takes it out at its expiry, towa-api running or not.
 pub(super) async fn create_grant(
     State(s): State<AppState>,
     caller: Caller,
@@ -72,12 +99,7 @@ pub(super) async fn create_grant(
     }
     let project: String = r.get("project");
     let allow = grant_allow(body.get("allow"))?;
-    let expires_ms = match body.get("expires_ms") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_i64().filter(|t| *t > now_ms()).ok_or_else(|| {
-            ApiError::invalid("expires_ms", "a time to come, in UNIX milliseconds")
-        })?),
-    };
+    let expires_ms = grant_expiry(&body, s.max_grant_secs)?;
     let mut p = match idem.begin(&s.db, &caller, &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,

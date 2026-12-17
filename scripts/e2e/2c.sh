@@ -438,6 +438,8 @@ plaintext = true
 header = "authorization"
 TOML
 towa egress put rulesets github $D/github.toml >/dev/null
+# alice adds the ruleset herself: the project allows it its members (S47).
+towa project allowed e2e --ruleset github >/dev/null
 cat > $D/github-app.json <<JSON
 {"client_id": "Iv1.e2e", "slot": "github.token",
  "device_authorization_url": "http://127.0.0.1:$PG/login/device/code",

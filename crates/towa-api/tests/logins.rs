@@ -365,6 +365,12 @@ impl World {
                    "resources": {"vcpus": 1, "memory_bytes": 256 * MIB, "disk_bytes": 1024 * MIB}}),
         )
         .await;
+        // The members choose these themselves (S47).
+        api.patch(
+            &format!("/v1/projects/{}", s.project),
+            json!({"allowed_profiles": ["agent"], "allowed_rulesets": ["github"]}),
+        )
+        .await;
         let (st, v) = put(
             &api,
             &api.token,

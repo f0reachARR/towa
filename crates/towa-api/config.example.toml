@@ -13,6 +13,10 @@ data_signing_key_file = "/etc/towa-api/data.key"
 # Events (the audit log too) and ended egress grants older than this are deleted, hourly; an
 # event only once every webhook of its project has it. 0: never (docs/design/api.md, "保持").
 # retention_days = 90
+# The longest an egress grant may last, in seconds (docs/design/egress.md): with it, a grant
+# needs an expiry no later than this from now. Unset: no bound, and a grant without an expiry
+# lasts until its machine is deleted.
+# max_grant_secs = 86400
 
 # Egress (stage 1e): what kanata's validation needs to know of the nodes' kanata. Keep it the
 # same as the kanata settings on every node, or towa-api accepts what the nodes refuse.

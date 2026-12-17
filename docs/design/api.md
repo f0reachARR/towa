@@ -78,6 +78,10 @@ egress の Principal（[ADR 5](../adr/0005-principal-egress.md)）は、作成�
 
 - スコープは親の部分集合、期限は親以前、Project の絞り込みは親の部分集合にする。
 - 持ち主を別の Principal に替えられる（委任）。権限の元は替えられない。
+  持ち主を替えられるのは、運用者のトークン（Project に絞っていないもの）だけである。
+  持ち主はイベントに残るので、誰でも替えられると、他人の同意なしにその人を持ち主として記録できてしまう（2026-12-17 のレビュー、S28）。
+  運用者でないトークンが別の Principal を指定すると、その Principal があるかどうかにかかわらず `403` で断る。
+  そのため、利用者を権限の元とする委任のトークンは、今は API では作れない。
 - マシンでの絞り込みは、API のトークンには持たせない。マシンごとの権限は、データプレーンのトークン（段階 1d、[マシンの中の操作](machine-ops.md#データプレーンのトークン)）が担う。例外は、マシンの中から使うマシンのトークンで、自分の子孫にだけ届く（段階 2c、[ADR 6](../adr/0006-machine-authority-and-broker.md)）。
 - 親を取り消すと、子もすべて使えなくなる（使うたびに親をたどって確かめる）。
 
@@ -88,21 +92,22 @@ egress の Principal（[ADR 5](../adr/0005-principal-egress.md)）は、作成�
 1. トークンが有効である（期限、取り消し、親の連鎖、二人の Principal が無効でない）。
 2. 操作に要るスコープをトークンが持つ。
 3. 対象の Project をトークンが絞り込みで外していない。
-4. 権限の元の Principal が、その Project で要る役割を持つ（運用者は全 Project）。
+4. 権限の元の Principal が、その Project で要る役割を持つ（運用者は全 Project。Project に絞った運用者のトークンは、絞った先で member 以上。後述）。
 
 スコープと役割は次のとおりである。
 
 | スコープ | 行えること | 要る役割 |
 | --- | --- | --- |
 | `machines:read` | Machine、Image、Template、Operation、Event を読む | viewer |
-| `machines:write` | Machine の作成、望む状態の変更、削除。Lease。共有の一覧の変更（段階 2f） | member |
+| `machines:write` | Machine の作成、望む状態の変更、削除。Lease。共有の一覧の変更（段階 2f）。egress の欄では、Project が許す範囲の外を選ぶのに `egress:grant` も要る | member |
 | `machines:exec` | データプレーンのトークンの発行（exec、PTY セッション、ファイル、ポートの転送） | member |
 | `machines:port` | データプレーンのトークンの発行（ポートの転送だけ）。`machines:exec` はこれを含む | member |
 | `images:write` | Image の取り込みと削除、Template の作成と削除 | member |
-| `projects:admin` | Project のメンバーの変更 | admin |
+| `projects:admin` | Project のメンバーの変更。Project の egress の選択肢（既定の profile、メンバーが選べる profile と ruleset の一覧。[egress](egress.md#api-の資源)）の変更 | admin |
 | `tokens:write` | 自分のトークンから狭めたトークンを作る、取り消す | （役割は問わない） |
+| `credentials:read` | 自分の Credential を読む、一覧する。`credentials:write` はこれを含む | （役割は問わない） |
 | `credentials:write` | 自分の Credential を取り消す（段階 1e）。自分の値を送って、自分の Credential を登録する（段階 2a）。マシンの外でのログインを始める（段階 2g。Project で共有するには、その Project の `projects:admin` も要る） | （役割は問わない） |
-| `egress:grant` | マシンへの期限つきの許可の作成と取り消し（段階 1e） | admin |
+| `egress:grant` | マシンへの期限つきの許可の作成と取り消し（段階 1e）。Project が許す範囲の外の profile と ruleset をマシンに選ぶ | admin |
 | `operator` | Node、Principal、Project の作成。egress の資源（secret source、ruleset、profile）の変更と、Credential の登録（段階 1e）。OAuth App の変更（段階 2g） | 運用者 |
 
 `machines:port` は、ポートを転送できてもコマンドを動かせないトークンのためにある（上位層のプレビューの入口などが持つ。[ポートの転送](machine-ops.md#ポートの転送)）。
@@ -112,12 +117,21 @@ exec を許された人は exec で中継を動かせるので、`machines:exec`
 段階 2f から、Machine を操作するスコープ（`machines:write`、`machines:exec`、`machines:port`、commit の `images:write`）は、役割に加えて、マシンの共有の一覧に入っていることも求める（[マシンを操作できる人](sharing.md)）。
 
 段階 1e より前に作ったトークンは、作ったときの全スコープしか持たないので、`credentials:write` と `egress:grant` を持たない。
+`credentials:read` は、取り消しや登録をさせずに自分の Credential を見せるトークンのためにある。`credentials:write` を持つトークンは `credentials:read` も持つものとして扱い、そこから `credentials:read` だけのトークンを作れる。
 スコープ、エラーの種類、イベントの種類は、コードでは列挙型で定義している（`towa-api` の `auth::Scope`、`error::Kind`、`events::EventKind`）。egress の資源と API は [egress](egress.md#api-の資源) に書いた。
 
 最初の運用者とそのトークンは、`towa-api bootstrap` で DB に直接作る。
 
-Principal を作れるのは、運用者であってもなくても、Project にも期限にも絞っていない運用者のトークンだけである。
-新しい Principal のトークンには親も期限もなく、全スコープを持ち、作ったトークンを取り消しても残るので、絞ったトークンから作れると、絞りを抜けられてしまう。
+運用者として振る舞えるのは、`operator` のスコープを持ち、Project に絞っていない運用者のトークンだけである。
+Project に絞った運用者のトークンは運用者ではなく、`operator` のスコープを持てば、絞った先の各 Project のメンバー（member）として振る舞う。`operator` のスコープを持たなければ、運用者でない Principal のトークンと同じく、`members` の役割だけを持つ。
+運用者がその Project の `members` に入っていなくても member の役割を持ち、`members` で admin なら admin になる。
+Project、Node、Principal の作成、egress の資源の変更、他人のトークンの取り消しなど、運用者の操作はできない。
+絞ったトークンが運用者のままだと、Project の作成のような、どの Project にも属さない操作が絞り込みに関係なくできてしまう。
+そこで、絞ったトークンは、絞った先で働く利用者のトークンと同じに扱う（2026-12-17 のレビュー、S24）。
+`GET /v1/whoami` の `operator` は、そのトークンが運用者として振る舞うかを返す。
+
+Principal を作れるのは、さらに期限もない運用者のトークンだけである。
+新しい Principal のトークンには親も期限もなく、全スコープを持ち、作ったトークンを取り消しても残るので、期限つきのトークンから作れると、期限を抜けられてしまう。
 トークンが届かない Project は、存在しない Project と同じ `404` で答える。
 
 ## 冪等キー

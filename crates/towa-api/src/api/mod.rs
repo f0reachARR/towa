@@ -47,6 +47,9 @@ pub struct AppState {
     pub webhooks: std::sync::Arc<crate::webhooks::Settings>,
     /// The operator's login settings (whether OAuth Apps' endpoints may be http).
     pub logins: std::sync::Arc<crate::logins::Settings>,
+    /// The longest a grant may last, in seconds (the operator's); None: no bound, and a grant
+    /// may have no expiry.
+    pub max_grant_secs: Option<u64>,
 }
 
 impl AppState {
@@ -59,7 +62,13 @@ impl AppState {
             broker: None,
             webhooks: Default::default(),
             logins: Default::default(),
+            max_grant_secs: None,
         }
+    }
+
+    pub fn with_max_grant_secs(mut self, max: Option<u64>) -> Self {
+        self.max_grant_secs = max;
+        self
     }
 
     pub fn with_logins(mut self, settings: crate::logins::Settings) -> Self {
