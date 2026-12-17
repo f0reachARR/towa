@@ -347,14 +347,18 @@ async fn run(
                 continue;
             }
             if let Err(err) = deliver(http, &url, &secret, &e).await {
-                // The events before it, not taken, are past (the failures counted as they were).
+                // The events before it, not taken, are past (the failures counted as they were),
+                // while the webhook is as read: kinds changed meanwhile may take them.
                 if moved {
                     sqlx::query(
-                        "UPDATE webhooks SET cursor = $1 WHERE id = $2 AND cursor < $1 AND enabled = 1 AND lease_owner = $3",
+                        "UPDATE webhooks SET cursor = $1 WHERE id = $2 AND cursor < $1 AND enabled = 1 \
+                         AND lease_owner = $3 AND url = $4 AND kinds = $5",
                     )
                     .bind(cursor)
                     .bind(id)
                     .bind(owner)
+                    .bind(&url)
+                    .bind(&kinds_text)
                     .execute(&db.pool)
                     .await?;
                 }
@@ -378,7 +382,9 @@ async fn run(
 }
 
 /// The cursor at `cursor` and a success at once, the lease held longer: only while this run
-/// holds it and the webhook is as read (`url`, `kinds`). False when it no longer is.
+/// holds it and the webhook is as read (`url`, `kinds`). False when it no longer is. Due again
+/// from now (`next_ms`), not from 0: webhooks due are taken longest waiting first, and one just
+/// run goes after those that wait.
 async fn advance(
     db: &Db,
     id: &str,
@@ -387,16 +393,18 @@ async fn advance(
     kinds: &str,
     cursor: i64,
 ) -> anyhow::Result<bool> {
+    let now = now_ms();
     let held = sqlx::query(
-        "UPDATE webhooks SET cursor = $1, attempts = 0, failing_since_ms = NULL, last_error = NULL, next_ms = 0, \
+        "UPDATE webhooks SET cursor = $1, attempts = 0, failing_since_ms = NULL, last_error = NULL, next_ms = $7, \
          lease_until_ms = $2 WHERE id = $3 AND cursor < $1 AND enabled = 1 AND lease_owner = $4 AND url = $5 AND kinds = $6",
     )
     .bind(cursor)
-    .bind(now_ms() + LEASE_MS)
+    .bind(now + LEASE_MS)
     .bind(id)
     .bind(owner)
     .bind(url)
     .bind(kinds)
+    .bind(now)
     .execute(&db.pool)
     .await?
     .rows_affected();

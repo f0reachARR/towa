@@ -5,7 +5,6 @@ use serde_json::json;
 use sqlx::Row;
 
 use crate::db::{Db, Tx, now_ms};
-use crate::egress::Network;
 use crate::events::{Actor, EventKind, emit};
 use crate::states;
 
@@ -39,7 +38,7 @@ pub async fn delete_orphans(db: &Db) -> anyhow::Result<usize> {
 
 async fn delete_one(db: &Db, id: &str, ancestor: &str) -> anyhow::Result<bool> {
     let Some(m) = sqlx::query(
-        "SELECT project, generation, network, restore_policy FROM machines \
+        "SELECT project, generation, restore_policy FROM machines \
          WHERE id = $1 AND forgotten = 0 AND desired <> $2",
     )
     .bind(id)
@@ -49,13 +48,10 @@ async fn delete_one(db: &Db, id: &str, ancestor: &str) -> anyhow::Result<bool> {
     else {
         return Ok(false);
     };
-    let (project, generation, network, policy): (String, i64, String, String) =
-        (m.get(0), m.get(1), m.get(2), m.get(3));
+    let (project, generation, policy): (String, i64, String) = (m.get(0), m.get(1), m.get(2));
     let mut tx = db.begin().await?;
-    // Its token's Credentials leave the nodes' egress configuration: the version first.
-    if network == Network::Egress.as_str() {
-        crate::egress::bump(&mut tx).await?;
-    }
+    // It and its token's Credentials leave the nodes' egress configuration: the version first.
+    crate::egress::bump_for_deletion(&mut tx, id).await?;
     let n = sqlx::query(
         "UPDATE machines SET desired = $1, generation = generation + 1, updated_ms = $2 \
          WHERE id = $3 AND generation = $4 AND committing = 0 AND forgotten = 0",

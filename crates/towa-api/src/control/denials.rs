@@ -6,8 +6,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sqlx::Row;
 use tonic::transport::Channel;
-use towa_node_proto::v1::ReadDenialsRequest;
 use towa_node_proto::v1::node_client::NodeClient;
+use towa_node_proto::v1::{HelloRequest, ReadDenialsRequest};
 
 use super::Config;
 use crate::db::{Db, Tx, now_ms};
@@ -73,17 +73,30 @@ async fn denials_session(
     channel: Channel,
     session: &mut tokio::sync::watch::Receiver<Option<Channel>>,
 ) -> anyhow::Result<()> {
-    let hello: Option<String> = sqlx::query("SELECT hello FROM nodes WHERE id = $1")
+    let row = sqlx::query("SELECT hello, node_id FROM nodes WHERE id = $1")
         .bind(node)
         .fetch_optional(&db.pool)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("the node was removed"))?
-        .get(0);
+        .ok_or_else(|| anyhow::anyhow!("the node was removed"))?;
+    let (hello, recorded): (Option<String>, Option<String>) = (row.get(0), row.get(1));
     if !node_has_egress(hello) {
         tokio::time::sleep(cfg.resync.max(Duration::from_secs(1))).await;
         return Ok(());
     }
     let mut client = NodeClient::new(channel);
+    // The connection reconnects by itself, to whatever answers at the address now: after an
+    // error, the session may not have noticed yet. The node checked again, as the session does,
+    // so that another node's store does not reset this one's cursor.
+    let answered = client
+        .hello(HelloRequest {
+            capabilities: vec![],
+        })
+        .await?
+        .into_inner()
+        .node_id;
+    if recorded.as_deref() != Some(answered.as_str()) {
+        anyhow::bail!("the node answered as {answered}");
+    }
     loop {
         let cur =
             sqlx::query("SELECT denials_store, denials_after, hello FROM nodes WHERE id = $1")

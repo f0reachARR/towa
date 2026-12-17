@@ -198,6 +198,26 @@ pub async fn bump(tx: &mut Tx<'_>) -> Result<i64, sqlx::Error> {
     )
 }
 
+/// Bumps the egress version if deleting `machine` changes what is assembled: it has egress, or
+/// its token's Credentials (revoked with it) or its principal (disabled with it) are in use.
+/// First in the deletion's transaction, as `bump`.
+pub async fn bump_for_deletion(tx: &mut Tx<'_>, machine: &str) -> Result<(), sqlx::Error> {
+    let assembled = sqlx::query(
+        "SELECT 1 FROM machines WHERE id = $1 AND network = $2 \
+         UNION ALL SELECT 1 FROM credentials WHERE revoked = 0 AND (machine = $1 \
+         OR owner IN (SELECT id FROM principals WHERE machine = $1))",
+    )
+    .bind(machine)
+    .bind(Network::Egress.as_str())
+    .fetch_optional(&mut **tx)
+    .await?
+    .is_some();
+    if assembled {
+        bump(tx).await?;
+    }
+    Ok(())
+}
+
 pub async fn version(conn: &mut sqlx::AnyConnection) -> Result<i64, sqlx::Error> {
     Ok(sqlx::query("SELECT n FROM counters WHERE id = 'egress'")
         .fetch_one(&mut *conn)

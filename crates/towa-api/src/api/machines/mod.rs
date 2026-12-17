@@ -194,6 +194,10 @@ async fn apply(
     let project: String = r.get("project");
     let if_match = if_match(headers)?;
     let mut tx = s.db.begin().await?;
+    // A deletion revokes the machine's token and its Credentials: the egress version first.
+    if change.desired == Some(Desired::Deleted) {
+        crate::egress::bump_for_deletion(&mut tx, id).await?;
+    }
     let cur = sqlx::query(
         "SELECT m.desired, m.generation, m.restore_policy, m.runtime_class, n.hello \
          FROM machines m JOIN nodes n ON n.id = m.node WHERE m.id = $1",
