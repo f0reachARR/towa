@@ -177,7 +177,7 @@ towa は、承認の依頼を資源として持たない。
   - マシンの作成と egress の欄の変更で、`egress:grant` を持たない呼び出し元が選べるのは、Project の既定の profile、`allowed_profiles` の profile、`allowed_rulesets` の ruleset だけである。それ以外を選ぶと `403` で断る。`egress:grant` を持つ Project の admin は、運用者の用意したものを何でも選べる。
   - 変更の前からマシンの欄にある profile と ruleset は、一覧になくても残せる。admin が選んだ profile のマシンで、メンバーが Credential の割り当てだけを変えられるようにするためである。
   - マシンのトークンが作る子は、この判定をしない。子の欄は、親の profile と親の ruleset の一部に限られる（[ADR 6](../adr/0006-machine-authority-and-broker.md)）。
-  - 一覧を変えられるのは、`default_profile` と同じく Project の `projects:admin`（Project の admin と運用者）で、トークンが `egress:grant` も持つときに限る。admin は `egress:grant` で何でも選べるので、一覧を変えられても、admin ができることは広がらない。`egress:grant` を外したトークンが一覧に足せると、足したものをそのまま選べて、外した意味がなくなる。
+  - 一覧と既定の profile を変えられるのは、Project の `projects:admin`（Project の admin と運用者）で、トークンが `egress:grant` も持つときに限る。admin は `egress:grant` で何でも選べるので、一覧を変えられても、admin ができることは広がらない。`egress:grant` を外したトークンが一覧に足せると、足したものをそのまま選べて、外した意味がなくなる。既定の profile も、メンバーが `egress:grant` なしで選べるので同じである（2026-12-17、レビューで直した）。`egress:grant` のないトークンは、既定の profile を今と同じ値（ないときは `null`）でだけ送れる。違う値は、`null` で外すときも `403` で断る。
   - 変えると、`project.changed` のイベントに、変えた後の既定の profile と二つの一覧を載せる。
   - 一覧は、名前ごとに全体を置き換える。`null` か空の一覧で空にする。本文に書かなかった欄は変わらない。名前は、ある profile と ruleset に限る。一覧が名前を挙げている profile と ruleset は消せない（`409`）。
   - これまで、メンバーは `machines:write` だけでどの profile も ruleset も選べた。一覧は空から始まるので、移行のあとは、既定の profile 以外を選ぶのに `egress:grant` か一覧への追加が要る。

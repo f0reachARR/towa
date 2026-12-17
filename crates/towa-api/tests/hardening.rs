@@ -1053,7 +1053,7 @@ async fn members_choose_egress_from_the_projects_lists() {
             );
         }
         // A token of an admin without egress:grant changes no list (it could then choose
-        // anything); the default profile it still changes.
+        // anything), nor the default profile, which members choose too: only sends it as it is.
         let no_grant = token(
             &api,
             &carol.token,
@@ -1078,6 +1078,17 @@ async fn members_choose_egress_from_the_projects_lists() {
         )
         .await;
         assert_eq!(st, 200, "{name}: {v}");
+        for other in [json!("wide"), Value::Null] {
+            let (st, v) = call(
+                &api,
+                &no_grant,
+                Method::PATCH,
+                &project,
+                Some(json!({"default_profile": other})),
+            )
+            .await;
+            assert_eq!(st, 403, "{name}: {other}: {v}");
+        }
         // Nothing in the body changes nothing; null and [] empty a list.
         let (st, v) = call(&api, &carol.token, Method::PATCH, &project, Some(json!({}))).await;
         assert_eq!(

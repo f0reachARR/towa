@@ -1544,7 +1544,7 @@ paths:
 
         本文にある欄だけを変え、省いた欄はそのまま（`{}` は何も変えない）。`default_profile` の null は既定を外す。
 
-        一覧は全体を置き換え、null か空の一覧で空にする。名前は存在する EgressProfile と EgressRuleset に限る（ほかは INVALID_SPEC）。一覧を変えるには egress:grant も要る（ないと 403）。
+        一覧は全体を置き換え、null か空の一覧で空にする。名前は存在する EgressProfile と EgressRuleset に限る（ほかは INVALID_SPEC）。一覧を変えるには egress:grant も要る（ないと 403）。`default_profile` も、今と違う値にするには（null で外すときも）egress:grant が要る（ないと 403）。今と同じ値なら要らない。
 
         egress:grant のないメンバーは、既定の profile と一覧にあるものだけを機械に選べる。変えても、すでにあるマシンには及ばない。
 

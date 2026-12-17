@@ -160,7 +160,18 @@ async fn change(
     // changes now.
     super::egress::hold_version(&mut tx).await?;
     if obj.contains_key("default_profile") {
-        set_default(&mut tx, &id, profile.as_deref()).await?;
+        // Members choose the default profile without egress:grant, as they do the lists':
+        // another one needs it too. Read after the hold, so no other writer changes it between.
+        let current: Option<String> =
+            sqlx::query("SELECT default_profile FROM projects WHERE id = $1")
+                .bind(&id)
+                .fetch_one(&mut *tx)
+                .await?
+                .get(0);
+        if current != profile {
+            caller.require_in(&mut *tx, &id, Scope::EgressGrant).await?;
+            set_default(&mut tx, &id, profile.as_deref()).await?;
+        }
     }
     for (kind, names) in &lists {
         if let Some(names) = names {
