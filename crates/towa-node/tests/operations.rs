@@ -130,3 +130,22 @@ async fn two_deletions_of_one_image_take_turns() {
     assert_eq!(images.deletes.load(Ordering::SeqCst), 1);
     assert!(node.get_state().unwrap().images.is_empty());
 }
+
+#[tokio::test]
+async fn finished_operations_leave_the_store_after_their_retention() {
+    let mut h = Harness::with_config(Config {
+        operation_retention: Duration::from_secs(1),
+        ..config()
+    })
+    .await;
+    h.import("img").await;
+    let store = Store::open(&db(h.dir.path())).unwrap();
+    assert!(store.operation("import-img").unwrap().is_some());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while store.operation("import-img").unwrap().is_some() {
+        assert!(tokio::time::Instant::now() < deadline, "not pruned");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The image it made stays.
+    assert!(image(&h.state().await, "img").is_some());
+}

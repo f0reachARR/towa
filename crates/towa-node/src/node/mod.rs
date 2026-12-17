@@ -287,6 +287,7 @@ impl Node {
                 }
             });
         }
+        node.spawn(node.clone().prune_operations());
         for r in records.iter().filter(|r| !r.deleted) {
             node.spawn_reconciler(r.id());
         }
@@ -343,6 +344,22 @@ impl Node {
             revision,
             object: Some(event::Object::Machine(new)),
         });
+    }
+
+    /// Removes finished operations older than `operation_retention` from the store, now and
+    /// then: they are no longer in `GetState` either.
+    async fn prune_operations(self) {
+        let retention = self.inner.config.operation_retention;
+        let every = retention.clamp(Duration::from_secs(1), Duration::from_secs(600));
+        loop {
+            let before = now().seconds - retention.as_secs() as i64;
+            match self.state().store.prune_operations(before) {
+                Ok(0) => {}
+                Ok(n) => tracing::debug!(n, "finished operations pruned"),
+                Err(e) => tracing::warn!(error = %e, "pruning finished operations"),
+            }
+            tokio::time::sleep(every).await;
+        }
     }
 
     fn emit(st: &mut State, revision: u64, object: event::Object) {

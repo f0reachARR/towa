@@ -43,6 +43,10 @@ CREATE TABLE IF NOT EXISTS images (
   id     TEXT PRIMARY KEY,
   image  BLOB NOT NULL
 );
+-- finished: 0 while the operation runs, else when it finished (unix seconds, at least 2). A
+-- towa-node before 2026-12-17 wrote 1 for every finished one: such rows are given their time
+-- when the store is opened (`Store::init`). Both read 0 as unfinished, anything else as
+-- finished.
 CREATE TABLE IF NOT EXISTS operations (
   id        TEXT PRIMARY KEY,
   operation BLOB NOT NULL,
@@ -150,7 +154,28 @@ impl Store {
                 }
             }
         }
+        store.date_finished_operations()?;
         Ok(store)
+    }
+
+    /// Gives finished operations that an older towa-node marked with 1 the time they finished,
+    /// so that they are kept and pruned by it.
+    fn date_finished_operations(&self) -> Result<()> {
+        let rows: Vec<(String, Vec<u8>)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, operation FROM operations WHERE finished = 1")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for (id, b) in rows {
+            let op = Operation::decode(b.as_slice())?;
+            self.conn.execute(
+                "UPDATE operations SET finished = ?2 WHERE id = ?1 AND finished = 1",
+                params![id, finished_value(&op)],
+            )?;
+        }
+        Ok(())
     }
 
     fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -303,22 +328,20 @@ impl Store {
 
     /// Operations that finished at or after `since_unix` (seconds).
     pub fn finished_operations_since(&self, since_unix: i64) -> Result<Vec<Operation>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT operation FROM operations WHERE finished != 0 ORDER BY id")?;
-        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
-        let mut out = Vec::new();
-        for b in rows {
-            let op = Operation::decode(b?.as_slice())?;
-            if op
-                .finished_at
-                .as_ref()
-                .is_some_and(|t| t.seconds >= since_unix)
-            {
-                out.push(op);
-            }
-        }
-        Ok(out)
+        let mut stmt = self.conn.prepare(
+            "SELECT operation FROM operations WHERE finished != 0 AND finished >= ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([since_unix.max(FINISHED_MIN)], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|b| Ok(Operation::decode(b?.as_slice())?))
+            .collect()
+    }
+
+    /// Removes the operations that finished before `before_unix` (seconds). Returns how many.
+    pub fn prune_operations(&self, before_unix: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM operations WHERE finished != 0 AND finished < ?1",
+            [before_unix],
+        )?)
     }
 
     /// A complete volume: (thin id, sectors).
@@ -389,6 +412,17 @@ impl Store {
     }
 }
 
+/// The least `finished` value of a finished operation (1 is an older towa-node's mark).
+const FINISHED_MIN: i64 = 2;
+
+/// The `finished` column of an operation: 0 while it runs, else when it finished.
+fn finished_value(op: &Operation) -> i64 {
+    match &op.finished_at {
+        None => 0,
+        Some(t) => t.seconds.max(FINISHED_MIN),
+    }
+}
+
 /// A write transaction.
 pub struct Tx<'a> {
     tx: Transaction<'a>,
@@ -438,7 +472,7 @@ impl Tx<'_> {
     }
 
     pub fn put_operation(&mut self, op: &Operation) -> Result<()> {
-        let finished = op.finished_at.is_some();
+        let finished = finished_value(op);
         self.tx.execute(
             "INSERT INTO operations (id, operation, finished) VALUES (?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET operation = excluded.operation,
@@ -587,6 +621,55 @@ mod tests {
         assert_eq!(
             s.allocations("slot").unwrap(),
             vec![(1, "a".into()), (2, "e".into()), (3, "c".into())]
+        );
+    }
+
+    fn finished_op(id: &str, at: Option<i64>) -> Operation {
+        Operation {
+            id: id.into(),
+            finished_at: at.map(|seconds| prost_types::Timestamp { seconds, nanos: 0 }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn finished_operations_are_kept_by_when_and_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        {
+            let s = Store::open(&path).unwrap();
+            // As a towa-node before the finish time was kept would have written them.
+            for (op, finished) in [
+                (finished_op("old", Some(1_000)), 1),
+                (finished_op("recent", Some(5_000)), 1),
+                (finished_op("running", None), 0),
+            ] {
+                s.conn
+                    .execute(
+                        "INSERT INTO operations (id, operation, finished) VALUES (?1, ?2, ?3)",
+                        params![op.id, op.encode_to_vec(), finished],
+                    )
+                    .unwrap();
+            }
+        }
+        let mut s = Store::open(&path).unwrap();
+        s.write(|tx| tx.put_operation(&finished_op("new", Some(6_000))))
+            .unwrap();
+        let ids = |ops: Vec<Operation>| ops.into_iter().map(|o| o.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(s.finished_operations_since(4_000).unwrap()),
+            ["new", "recent"]
+        );
+        assert_eq!(
+            ids(s.finished_operations_since(0).unwrap()),
+            ["new", "old", "recent"]
+        );
+        assert_eq!(s.prune_operations(4_000).unwrap(), 1);
+        assert!(s.operation("old").unwrap().is_none());
+        assert_eq!(ids(s.unfinished_operations().unwrap()), ["running"]);
+        assert_eq!(
+            ids(s.finished_operations_since(0).unwrap()),
+            ["new", "recent"]
         );
     }
 
