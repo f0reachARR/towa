@@ -221,7 +221,14 @@ impl Node {
         seen.running = observed == Observed::Running;
         self.update_status(id, |s| s.phase = phase_of(observed) as i32);
         for _ in 0..MAX_ACTIONS {
-            let Some(action) = self.decide(&rt, record, observed).await? else {
+            let decided = match self.decide(&rt, record, observed).await {
+                Ok(d) => d,
+                Err(f) => {
+                    self.observe_after_failure(record, seen).await;
+                    return Err(f);
+                }
+            };
+            let Some(action) = decided else {
                 return Ok(self.settled(record));
             };
             // The disk is being committed: nothing touches it until that is done.
@@ -526,6 +533,20 @@ impl Node {
             Step::Recheck
         } else {
             Step::Done
+        }
+    }
+
+    /// After a failed decision on a running machine, observes it again: the decision may have
+    /// stopped it (an egress recheck that failed). Then it acted: the end of its run is not a
+    /// death, and the error's backoff applies.
+    async fn observe_after_failure(&self, record: &MachineRecord, seen: &mut Seen) {
+        if !seen.running {
+            return;
+        }
+        let now = self.refresh_phase(record).await;
+        if now != Some(Observed::Running) {
+            seen.running = false;
+            seen.acted = true;
         }
     }
 

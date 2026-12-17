@@ -14,7 +14,8 @@ use crate::store::MachineRecord;
 
 impl Node {
     /// Waits `wait` at most for a wake, or for the machine's run to end (watched from now if
-    /// the step just taken saw it running, `running`, and it was not watched yet). An end lets
+    /// the step just taken saw it running at its end, `running`, and it was not watched yet: a
+    /// machine the step stopped is not watched, nor is its end a death). An end lets
     /// go of the machine's guest at once; a run that ended soon after it was watched (a crash
     /// loop) is looked at again only after a wait that grows with each such end.
     pub(super) async fn wait_or_end(
