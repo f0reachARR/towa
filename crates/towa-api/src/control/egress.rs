@@ -22,8 +22,9 @@ pub(super) struct Gate {
     refused: Option<(i64, Instant)>,
 }
 
-/// Steps come at the resync's ticks: a refusal answered at once is timed from the start of its
-/// step, and the step that comes `retry` after it, a little early, may send again.
+/// Steps come at the resync's ticks: a refusal answered at once is timed from when it was asked
+/// (early in its step), and the step that comes `retry` after it, a little early, may send
+/// again.
 const SLACK: Duration = Duration::from_millis(500);
 
 impl Gate {
@@ -70,7 +71,6 @@ pub(super) async fn sync(
     gate: &mut Gate,
     woke: &mut Woke,
 ) -> anyhow::Result<()> {
-    let asked = Instant::now();
     let row = sqlx::query("SELECT hello, egress_status FROM nodes WHERE id = $1")
         .bind(node)
         .fetch_one(&db.pool)
@@ -102,6 +102,8 @@ pub(super) async fn sync(
         return Ok(());
     }
     let a = world.assemble(Some(node));
+    // Timed from here: the reads and the assembly before it are not the node's time.
+    let asked = Instant::now();
     let sent = client
         .put_egress(PutEgressRequest {
             config: Some(EgressConfig {
