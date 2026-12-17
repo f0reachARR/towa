@@ -32,12 +32,17 @@ async fn data_beyond_a_chunk_is_refused() {
         .await;
     s.send(exec_request::Msg::Stdin(vec![b'x'; DATA_CHUNK_MAX + 1]))
         .await;
-    let e = loop {
-        match s.next().await {
-            Ok(_) => continue,
-            Err(e) => break e,
+    // Bounded: a node that took it would have cat echo without end.
+    let e = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match s.next().await {
+                Ok(_) => continue,
+                Err(e) => break e,
+            }
         }
-    };
+    })
+    .await
+    .expect("the stream ends with an error");
     assert_eq!(e.kind(), ErrorKind::InvalidArgument, "{e:?}");
 
     // A file: refused, and nothing is written.
@@ -141,6 +146,12 @@ async fn streams_are_checked_and_counted_before_their_first_message() {
         .expect("refused at once")
         .unwrap();
     assert_eq!(r.unwrap_err().kind(), ErrorKind::NoCapacity);
+    // A call of one message counts against the machine too, before its message is read: only
+    // that machine's calls wait for room.
+    let e = stat_file(&mut h.data, "m", "/").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NoCapacity, "{e:?}");
+    running_machine(&mut h, "m2").await;
+    stat_file(&mut h.data, "m2", "/").await.unwrap();
     // The first message must name the token's machine.
     drop(held);
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -162,8 +173,9 @@ async fn connections_beyond_the_bound_wait() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let svc = NodeService::new(h.node.clone()).into_server();
+    let admission = DataService::new(h.node.clone(), vec![public_key()]).admission();
     tokio::spawn(async move {
-        serve::builder()
+        serve::builder(admission)
             .add_service(svc)
             .serve_with_incoming(serve::incoming(listener, 1))
             .await

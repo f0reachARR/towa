@@ -391,8 +391,9 @@ async fn serve(cfg: &Config, node: &Node, keys: Vec<ed25519_dalek::VerifyingKey>
     let control = tonic::transport::Server::builder()
         .add_service(NodeService::new(node.clone()).into_server())
         .serve_with_incoming(TcpListenerStream::new(control));
-    let data = serve::builder()
-        .add_service(DataService::new(node.clone(), keys).into_server())
+    let data_service = DataService::new(node.clone(), keys);
+    let data = serve::builder(data_service.admission())
+        .add_service(data_service.into_server())
         .serve_with_incoming(serve::incoming(data, serve::MAX_CONNECTIONS));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .unwrap_or_else(|e| fail(e));

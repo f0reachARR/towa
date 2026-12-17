@@ -99,10 +99,10 @@ async fn stalled_streams_do_not_hold_up_a_new_exec() {
     // the client are the client's.
     let data = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = data.local_addr().unwrap();
-    let svc = DataService::new(h.node.clone(), vec![public_key()]).into_server();
+    let svc = DataService::new(h.node.clone(), vec![public_key()]);
     tokio::spawn(
-        serve::builder()
-            .add_service(svc)
+        serve::builder(svc.admission())
+            .add_service(svc.into_server())
             .serve_with_incoming(serve::incoming(data, serve::MAX_CONNECTIONS)),
     );
     let mut stalled = vec![];

@@ -84,10 +84,12 @@ pub async fn serve_any(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let svc = NodeService::new(node.clone()).into_server();
-    let data = DataService::new(node.clone(), vec![public_key()]).into_server();
+    let data = DataService::new(node.clone(), vec![public_key()]);
+    let admission = data.admission();
+    let data = data.into_server();
     // As towa-node serves its data plane (the node protocol is served apart there).
     let server = tokio::spawn(async move {
-        serve::builder()
+        serve::builder(admission)
             .add_service(svc)
             .add_service(data)
             .serve_with_incoming(serve::incoming(listener, serve::MAX_CONNECTIONS))

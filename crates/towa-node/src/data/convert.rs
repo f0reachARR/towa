@@ -9,7 +9,7 @@ use towa_node_proto::v1::{
 
 /// A guest error as a node error. A status without a guest error means the
 /// connection to the guest broke, most often because the machine stopped.
-pub(super) fn from_guest(status: Status) -> Status {
+pub(crate) fn from_guest(status: Status) -> Status {
     match guest::ErrorDetail::from_status(&status) {
         Some(d) => {
             let kind = match d.kind() {

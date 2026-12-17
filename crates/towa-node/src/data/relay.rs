@@ -68,11 +68,15 @@ pub(super) async fn exec_up<T: Send + 'static>(
                 refuse(&errors, invalid("start or attach after the first message")).await;
                 return;
             }
-            Some(exec_request::Msg::Stdin(d)) if check_chunk(d.len()).is_err() => {
+            Some(exec_request::Msg::Stdin(d)) => {
                 if let Err(e) = check_chunk(d.len()) {
                     refuse(&errors, e).await;
+                    return;
                 }
-                return;
+                let m = guest_request(exec_request::Msg::Stdin(d));
+                if to_guest.send(m).await.is_err() {
+                    return;
+                }
             }
             Some(m) => {
                 if to_guest.send(guest_request(m)).await.is_err() {
