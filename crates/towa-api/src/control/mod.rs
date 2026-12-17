@@ -24,9 +24,11 @@ use crate::states;
 mod denials;
 mod egress;
 mod images;
+mod lineage;
 mod machines;
 
 pub use egress::grants_expired;
+pub use lineage::delete_orphans;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -90,17 +92,28 @@ pub fn spawn(db: Db, cfg: Config) -> tokio::task::JoinHandle<()> {
 /// Suspends machines left idle (ADR 3): running, with `idle_suspend_secs`, no lease running,
 /// and nothing for that long since the later of the last start, connect or lease release
 /// (`active_ms`) and the last lease's end. Each in its own transaction, under the same
-/// conditions it was picked by: a lease taken or a change made meanwhile wins.
+/// conditions it was picked by: a lease taken or a change made meanwhile wins. Also tells the
+/// grants that expired, and deletes the machines whose parent was deleted (across nodes: a
+/// parent and its child may be on two).
 async fn idle_loop(db: Db, cfg: Config) {
     loop {
-        if let Err(e) = suspend_idle(&db).await {
-            tracing::warn!(error = %e, "suspending idle machines");
-        }
-        if let Err(e) = grants_expired(&db).await {
-            tracing::warn!(error = %e, "grants that expired");
+        logged("suspending idle machines", suspend_idle(&db).await);
+        logged("grants that expired", grants_expired(&db).await);
+        if logged(
+            "machines whose parent was deleted",
+            delete_orphans(&db).await,
+        )
+        .unwrap_or(0)
+            > 0
+        {
+            db.events.notify_waiters();
         }
         tokio::time::sleep(cfg.resync).await;
     }
+}
+
+fn logged<T>(what: &str, r: anyhow::Result<T>) -> Option<T> {
+    r.inspect_err(|e| tracing::warn!(error = %e, "{what}")).ok()
 }
 
 /// The idle condition on `machines` at `$1` (now), with `$2` the desired state and `$3` the

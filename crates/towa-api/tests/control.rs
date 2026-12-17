@@ -572,6 +572,64 @@ async fn the_migration_keeps_one_row_per_node_id() {
     }
 }
 
+/// Machines whose parent went but which the API's deletion did not get to (it is best effort,
+/// after its commit): the control loop deletes them, a grandchild too.
+#[tokio::test]
+async fn no_machine_outlives_its_parent() {
+    for (name, db, _d) in common::dbs().await {
+        let node = TestNode::start().await;
+        let api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        let machines = format!("/v1/projects/{}/machines", s.project);
+        let mut ids = vec![];
+        for key in ["p", "c", "g"] {
+            let m = api.post(&machines, key, json!({"template": "small"})).await;
+            ids.push(m["id"].as_str().unwrap().to_owned());
+        }
+        let (parent, child, grandchild) = (&ids[0], &ids[1], &ids[2]);
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::DELETE,
+                &format!("/v1/machines/{parent}"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(st, 202, "{name}");
+        // As if they were made by it and its deletion stopped before them.
+        for (id, p) in [(child, parent), (grandchild, child)] {
+            sqlx::query("UPDATE machines SET parent = $1 WHERE id = $2")
+                .bind(p)
+                .bind(id)
+                .execute(&api.db.pool)
+                .await
+                .unwrap();
+        }
+        // The loop may have got there first.
+        let _ = towa_api::control::delete_orphans(&api.db).await.unwrap();
+        for id in [parent, child, grandchild] {
+            api.wait("forgotten", &format!("/v1/machines/{id}"), |v| {
+                v["forgotten"] == true
+            })
+            .await;
+        }
+        assert_eq!(
+            towa_api::control::delete_orphans(&api.db).await.unwrap(),
+            0,
+            "{name}"
+        );
+        let ev = api.get("/v1/events?limit=1000").await;
+        let with: Vec<&Value> = ev["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "machine.desired" && !e["data"]["with_ancestor"].is_null())
+            .collect();
+        assert_eq!(with.len(), 2, "{name}: {with:?}");
+    }
+}
+
 /// towa-api forgot a machine on the node and died before writing it down.
 #[tokio::test]
 async fn a_forget_cut_short_finishes_without_making_the_machine_again() {
