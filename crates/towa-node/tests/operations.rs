@@ -158,6 +158,7 @@ async fn an_import_wakes_the_machines_waiting_for_it() {
 async fn finished_operations_leave_the_store_after_their_retention() {
     let mut h = Harness::with_config(Config {
         operation_retention: Duration::from_secs(1),
+        operation_memory: Duration::from_secs(1),
         ..config()
     })
     .await;

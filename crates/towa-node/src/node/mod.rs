@@ -41,6 +41,10 @@ pub struct Config {
     pub max_backoff: Duration,
     /// How long finished operations stay in `GetState`.
     pub operation_retention: Duration,
+    /// How long a finished operation stays in the store (at least `operation_retention`): a
+    /// `StartOperation` with its ID within this time answers it instead of doing it again, so
+    /// a towa-api that was away past the retention does not run a commit or a deletion twice.
+    pub operation_memory: Duration,
     pub event_history: usize,
     /// The data plane's address, told to towa-api in Hello.
     pub data_endpoint: String,
@@ -93,6 +97,7 @@ impl Default for Config {
             resync: Duration::from_secs(10),
             max_backoff: Duration::from_secs(60),
             operation_retention: Duration::from_secs(3600),
+            operation_memory: Duration::from_secs(7 * 24 * 3600),
             event_history: 4096,
             data_endpoint: String::new(),
             egress: None,
@@ -424,10 +429,11 @@ impl Node {
         });
     }
 
-    /// Removes finished operations older than `operation_retention` from the store, now and
-    /// then: they are no longer in `GetState` either.
+    /// Removes finished operations older than `operation_memory` (and `operation_retention`)
+    /// from the store, now and then.
     async fn prune_operations(self) {
-        let retention = self.inner.config.operation_retention;
+        let config = &self.inner.config;
+        let retention = config.operation_retention.max(config.operation_memory);
         let every = retention.clamp(Duration::from_secs(1), Duration::from_secs(600));
         loop {
             let before = now().seconds - retention.as_secs() as i64;
