@@ -174,7 +174,7 @@ impl IntoResponse for Reply {
 const IDEMPOTENCY_TTL_MS: i64 = 24 * 3600 * 1000;
 
 /// The start of a request run once per `Idempotency-Key` of the caller's
-/// authority: either the first answer again, or a transaction to do the
+/// token: either the first answer again, or a transaction to do the
 /// work in. The key's record and what the work writes commit together
 /// (`Pending::finish`). The same key with another request (method, path,
 /// body) is refused.
@@ -211,11 +211,13 @@ pub async fn idempotent(
         })?;
     let hash = sha256_hex(format!("{method} {path}\n{body}").as_bytes());
     let mut tx = db.begin().await?;
-    // A machine's token keeps its keys apart from its principal's and its other machines'
-    // (they share the authority): no one gets another's answer by sending the same key.
+    // Keys are the token's own (kept in the column `authority`): a delegation or a narrowed
+    // token of the same authority never gets another token's answer by sending the same key.
+    // A machine's token keeps its keys as before, apart from its principal's and its other
+    // machines'.
     let scope = match &caller.machine {
         Some(m) => format!("{}#{m}", caller.authority),
-        None => caller.authority.clone(),
+        None => caller.token.clone(),
     };
     if let Some(r) = stored(&mut tx, &scope, key).await? {
         return replay(r, &hash).map(Begun::Replay);

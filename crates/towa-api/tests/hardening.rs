@@ -603,3 +603,43 @@ async fn a_token_without_the_scope_learns_no_ids() {
         }
     }
 }
+
+/// S29: an idempotency key is the token's: another token of the same authority (a delegation,
+/// a narrowed one) neither gets its answer nor is refused for it.
+#[tokio::test]
+async fn idempotency_keys_are_each_tokens_own() {
+    for (name, db, _d) in common::dbs().await {
+        let api = TestApi::start(db).await;
+        let other = token(
+            &api,
+            &api.token,
+            json!({"scopes": ["operator", "machines:read"]}),
+        )
+        .await;
+        let first = api
+            .post("/v1/projects", "same-key", json!({"name": "first"}))
+            .await;
+        let (st, v) = api
+            .call(
+                &other,
+                Method::POST,
+                "/v1/projects",
+                Some("same-key"),
+                Some(json!({"name": "second"})),
+            )
+            .await;
+        assert_eq!(st, 201, "{name}: {v}");
+        assert_ne!(v["id"], first["id"], "{name}");
+        // The same request again with the same token: its own first answer.
+        let (st, again) = api
+            .call(
+                &other,
+                Method::POST,
+                "/v1/projects",
+                Some("same-key"),
+                Some(json!({"name": "second"})),
+            )
+            .await;
+        assert_eq!((st, &again["id"]), (201, &v["id"]), "{name}");
+    }
+}
