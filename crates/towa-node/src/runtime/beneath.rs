@@ -152,7 +152,8 @@ pub(crate) fn take_out(dir: &Path, name: &str, uid: u32, to: &Path) -> std::io::
     // Linked at a fresh name beside `to`, then renamed over it: `to` (a diff's base) is never
     // missing, whatever fails.
     let mut tmp = to.as_os_str().to_owned();
-    tmp.push(format!(".taking-{}", std::process::id()));
+    // One take per machine at a time: a fixed name, which one left by a crash is removed at.
+    tmp.push(".taking");
     let tmp = PathBuf::from(tmp);
     let _ = std::fs::remove_file(&tmp);
     let dst = cstr(&tmp)?;
@@ -185,7 +186,7 @@ pub(crate) fn take_out(dir: &Path, name: &str, uid: u32, to: &Path) -> std::io::
     if unsafe { libc::unlinkat(d.as_raw_fd(), from.as_ptr(), 0) } != 0 {
         return Err(changed(std::io::Error::last_os_error().to_string()));
     }
-    let links = fstat(&fd)?.nlink();
+    let links = fstat(&fd).map_err(|e| changed(e.to_string()))?.nlink();
     if links != 1 {
         return Err(changed(format!("{links} links")));
     }

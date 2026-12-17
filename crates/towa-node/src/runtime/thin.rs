@@ -198,7 +198,7 @@ impl ThinPool {
         // A half-made volume from an earlier try.
         self.deactivate(id).await?;
         let _g = self.ops.lock().await;
-        let _ = self.message(&format!("delete {id}")).await;
+        let _ = self.delete(id).await;
         match origin {
             None => self.message(&format!("create_thin {id}")).await?,
             Some(o) => self.message(&format!("create_snap {id} {o}")).await?,
@@ -260,7 +260,10 @@ impl ThinPool {
             let pool = self.pool_device();
             let table = format!("0 {sectors} thin {} {thin_id}", pool.display());
             let made = run("dmsetup", &["create", &name, "--table", &table]).await;
-            if made.is_err() && !dev.exists() {
+            if made.is_ok() && !dev.exists() {
+                // Made, with no node (no udev): the node is made.
+                run("dmsetup", &["mknodes", &name]).await?;
+            } else if made.is_err() && !dev.exists() {
                 // Active in the kernel with no node (udev missed it): the node is made.
                 if !self.in_kernel(&name).await {
                     made?;
@@ -283,6 +286,20 @@ impl ThinPool {
             }
         }
         Ok(())
+    }
+
+    /// Deletes the volume `id` from the pool. If that fails while it is still active with no
+    /// node (udev missed it, so `deactivate` saw nothing to do), it is deactivated and the
+    /// delete tried again: only a failed delete asks the kernel.
+    async fn delete(&self, id: u64) -> Result<()> {
+        let msg = format!("delete {id}");
+        let first = self.message(&msg).await;
+        let name = self.device_name(id);
+        if first.is_err() && self.in_kernel(&name).await {
+            run("dmsetup", &["remove", "--retry", &name]).await?;
+            return self.message(&msg).await;
+        }
+        first
     }
 
     /// Whether the kernel has the device `name`, whatever /dev holds.
@@ -308,7 +325,7 @@ impl ThinPool {
         self.deactivate(id).await?;
         {
             let _g = self.ops.lock().await;
-            if let Err(e) = self.message(&format!("delete {id}")).await {
+            if let Err(e) = self.delete(id).await {
                 // Gone already is fine; anything else is not.
                 if !e.detail.message.contains("No data available")
                     && !e.detail.message.contains("ENODATA")
