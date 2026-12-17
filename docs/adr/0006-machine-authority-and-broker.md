@@ -25,7 +25,7 @@ towa-broker は、kanata の broker v2 の `Resolve` を実装する別のプロ
 各ノードの kanata から、`grpc` の secret source として mTLS でつなぐ。
 
 - 問い合わせのたびに、クライアントの名前からマシンを引き、そのマシンにその Credential が今結びついているかを確かめる。結びついていなければ値を返さない。
-- 返す値には短い `ttl` を付ける。取り消しは、これまでどおり towa が設定を配り直し、kanata のキャッシュを捨てさせた時点から効く（[ADR 5](0005-principal-egress.md#broker-で使うときに確かめる)）。
+- 返す値には短い `ttl` を付ける。取り消しは、これまでどおり towa が設定を配り直し、kanata がそのクライアントのキャッシュを捨てた時点から効く（[ADR 5](0005-principal-egress.md#broker-で使うときに確かめる)）。
 - 値は towa の DB に暗号化して置く。鍵は当面、towa-api と towa-broker が起動時のファイルから読む共通鍵にする。暗号文には鍵の ID を添え、後から鍵を替えられるようにする。
 - 利用者は `credentials:write` で、自分の値を送って自分の Credential を作れる。利用者が送れるのは自分の値だけなので、他人の値を指す `ref` は生じない。ほかの Principal を持ち主にして値を登録できるのは、運用者だけである。外部の secret source を指す Credential の登録は、これまでどおり運用者に限る。
 - OAuth のトークンの交換（kanata の `Rewrite`）は、この ADR の範囲に含めない。
@@ -106,3 +106,5 @@ towa-broker は、kanata の broker v2 の `Resolve` を実装する別のプロ
 
 - towa-broker は `Rewrite` を実装しない（`UNIMPLEMENTED` のまま）。マシンの中でのログインは、別のリポジトリの broker が、`ref` とマシンの組ごとに持つ。
 - towa は、外の broker が呼ぶ gRPC の API（`Watch` と `Check`）を towa-api に足し、ログインを忘れるべき時と、割り当てを確かめ直す手段を渡す。
+
+2026-12-17、取り消しが効く時点の記述を、kanata がクライアントの定義の変更でキャッシュを捨てる実装に合わせて改めた（[ADR 5](0005-principal-egress.md) の改訂の記録）。

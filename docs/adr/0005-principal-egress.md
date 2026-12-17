@@ -81,7 +81,7 @@ suspended のマシンでは、復元の前に結びつきを確かめ直す。
 段階 2 で、towa が kanata の `grpc` の secret source として broker（towa-broker）を持つ。
 
 - broker は、クライアントの名前からマシンを引き、そのマシンに Credential が結びついているかを、問い合わせのたびに確かめる。kanata の設定に誤りがあっても、別のマシンに値は渡らない。
-- kanata は broker への問い合わせを、クライアントごとに毎秒 20 回（瞬間的に 40 回、同時に 8 本）までに制限している。`ttl` を 0 にして毎回問い合わせると、この上限に当たる。そこで、broker は短い `ttl` を返し、Credential を取り消したときは towa が設定を配り直して kanata のキャッシュを捨てさせる（`POST /v1/secrets/{name}/refresh`）。取り消しは、配り直した時点から効く。
+- kanata は broker への問い合わせを、クライアントごとに毎秒 20 回（瞬間的に 40 回、同時に 8 本）までに制限している。`ttl` を 0 にして毎回問い合わせると、この上限に当たる。そこで、broker は短い `ttl` を返し、Credential を取り消したときは towa が設定を配り直す。kanata は、クライアントの定義が変わるとそのクライアントのキャッシュを捨てるので、取り消しは配り直した時点から効く。
 - 利用者ごとの OAuth のトークンを、上位層が登録して broker から渡せる。kanata の rewrite rule を使えば、マシンの中で OAuth のログインを行っても、本物のトークンはゲストに入らない。
 
 段階 1 では、broker を使わず、secret source を参照する Credential だけを扱う。
@@ -126,3 +126,5 @@ PoC の[項目 9](../design/poc/09-kanata-secret-change.md) で、動いてい�
 
 - 個人の Credential を持つマシンの共有を許さず、共有のマシンには Project が共有する Credential だけを結びつける。共有したまま個人の Credential を使わせる形は作らない。
 - 子孫のマシンは、根のマシンの一覧に従う。親のマシンのトークンは子孫に届くので、親と子で別の一覧を持っても守れないためである。
+
+2026-12-17、取り消しのときに kanata の `POST /v1/secrets/{name}/refresh` を呼ぶという記述を、実装に合わせて改めた。towa はこれを呼ばず、kanata がクライアントの定義の変更でそのクライアントのキャッシュを捨てることに頼っている。

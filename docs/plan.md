@@ -35,7 +35,7 @@ SSH は上位層の一つのアプリとして、同じ API の PTY セッショ
 人の返事は分単位で届くが、HTTP クライアントのタイムアウトは秒単位なので、待つ形は成り立たないためである。
 代わりに、次の流れを作るためのプリミティブを提供する。
 
-1. kanata が通信を拒否し、towa が拒否をイベントとして記録する（towa-node が kanata のカーソルつきの拒否のイベントを読む。[ADR 2](adr/0002-egress-identity.md)）。拒否の応答には、kanata の profile の `hint` で「承認を依頼できる」ことを書ける。
+1. kanata が通信を拒否し、towa が拒否をイベントとして記録する（towa-api が towa-node を通して kanata のカーソルつきの拒否のイベントを読み、読んだ位置は towa-api が持つ。[ADR 2](adr/0002-egress-identity.md)）。拒否の応答には、kanata の profile の `hint` で「承認を依頼できる」ことを書ける。
 2. 上位層がイベントを受けて、人に承認を求める。
 3. 承認されたら、上位層が towa の API で期限つきの許可を与える。towa は allow だけを持つ ruleset を、そのマシンの kanata のクライアントの追加の ruleset として配り、期限が来たら towa-node が外す（kanata の ruleset 自体は期限を持たない）。
 4. エージェントが再試行する。
@@ -177,6 +177,7 @@ kanata の管理 API には呼び出し元ごとの権限がないので、towa 
 
 AI の呼び出し元が Lease を更新し続けたりマシンを作り続けたりすると、費用が際限なく増える。
 Project ごとに、マシンの数、メモリ、ディスク（Image を含む）、Checkpoint と suspend のイメージの容量、Lease の最長期間に上限を設ける。
+段階 3 で作る（2026-12-17 に決めた）。作る前に、docs/design/ に案を書く。
 
 ## ランタイムの能力
 
@@ -349,6 +350,7 @@ towa-broker と towa-mcp を先に作り、その上に、マシンの中のエ�
 - 動いているマシンのディスクだけのスナップショット（ランタイムクラスをまたいでディスクを引き継ぐため。段階 2 では、親と子が別の Image を使う形を先にした）。
 - towa-build（Dockerfile のビルドと `docker export` での取り込み）。
 - 後からつなぐ Volume。
+- Project ごとの割り当て量（上の「割り当て量」）。
 
 ### 段階 4：複数ノード
 
@@ -384,7 +386,6 @@ towa-broker と towa-mcp を先に作り、その上に、マシンの中のエ�
 - 使われなくなった Image を消す期限やポリシー。
 - PTY セッションが何を持つか。人に向けた生のバイト列の再開だけにするか、AI（towa-mcp）に向けて、端末の画面の状態（vt100 の変換、ANSI の除去）、コマンドの待ちの検出（`tcgetpgrp`）、終了コード（OSC 133）も towa-guest-agent か towa-mcp で持つか。生のバイト列の位置で再開すると、全画面のプログラム（vim、tmux、Claude Code）やリサイズを挟んだときに画面が崩れる。複数のクライアントが同時につないだときの端末の大きさの決め方も決める。
 - Git over SSH の代わり。任意の OCI イメージには、chloe の専用の rootfs にあった `/etc/gitconfig`（`git@github.com:` を `https://github.com/` に書き換え、`$GH_TOKEN` を使う helper）がない。towa-guest-agent が `/run` の設定（`GIT_CONFIG_GLOBAL` など）で補うか、上位層か Image の責務にするか。
-- egress の ruleset を誰が書けるか、コードと画面のどちらで持つか、期限つきの許可の上限（[egress の設定がマシンにどう効くか](design/egress-config.md#決めていないこと)）。
 - suspend のイメージのメモリのファイルを暗号化するか。
 - ノードの VMM や runsc を上げるときの、suspended のマシンの扱い。
 - suspended のマシンを戻すためのメモリの確保の方法。
