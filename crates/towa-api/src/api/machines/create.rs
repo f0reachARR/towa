@@ -2,8 +2,9 @@
 //! steps in the transaction (the parent locked, the egress field, the placement on the node,
 //! the row, the machine's own token).
 
-use axum::extract::{OriginalUri, Path, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use crate::api::Idem;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::Row;
 use sqlx::any::AnyRow;
@@ -11,7 +12,7 @@ use sqlx::any::AnyRow;
 use super::spawn::{Parent, Spawn, check_policy, check_within, lock_parent, read_parent};
 use super::{desired, idle_suspend, machine_json, restore_policy};
 use crate::api::images::{claim_image, resources};
-use crate::api::{AppState, Begun, Reply, check_name, field, idempotent, opt_field, project};
+use crate::api::{AppState, Begun, Reply, check_name, field, opt_field, project};
 use crate::auth::{Caller, Scope};
 use crate::broker::Broker;
 use crate::db::{Tx, now_ms};
@@ -86,9 +87,7 @@ impl Request {
 pub(super) async fn create(
     State(s): State<AppState>,
     caller: Caller,
-    headers: HeaderMap,
-    method: Method,
-    OriginalUri(uri): OriginalUri,
+    idem: Idem,
     Path(p): Path<String>,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
@@ -111,7 +110,7 @@ pub(super) async fn create(
             "a machine made by a machine follows its root's list: change it there",
         ));
     }
-    let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
+    let mut p = match idem.begin(&s.db, &caller, &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
     };
@@ -564,15 +563,7 @@ async fn insert_machine(
     )
     .execute(&mut **tx)
     .await;
-    if let Err(e) = r {
-        if crate::db::is_unique_violation(&e) {
-            return Err(ApiError::conflict(
-                Kind::AlreadyExists,
-                "a machine in this project has this name",
-            ));
-        }
-        return Err(e.into());
-    }
+    r.map_err(|e| crate::api::unique(e, "a machine in this project has this name"))?;
     emit(
         tx,
         Some(m.project),

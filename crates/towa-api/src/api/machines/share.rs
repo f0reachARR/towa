@@ -108,8 +108,7 @@ pub(super) async fn put_shared_with(
         .bind(&id)
         .fetch_one(&mut *tx)
         .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(axum::Json(machine_json(&m)))
 }
 

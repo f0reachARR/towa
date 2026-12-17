@@ -47,7 +47,7 @@ pub(crate) fn machine_json(r: &sqlx::any::AnyRow) -> Value {
         "network": r.get::<String, _>("network"),
         // profile, added rulesets and Credentials by slot (GET .../egress has what is in
         // effect).
-        "egress": r.get::<Option<String>, _>("egress").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+        "egress": crate::api::json_col(r, "egress"),
         "resources": {
             "vcpus": r.get::<i64, _>("vcpus"),
             "memory_bytes": r.get::<i64, _>("memory_bytes"),
@@ -62,19 +62,19 @@ pub(crate) fn machine_json(r: &sqlx::any::AnyRow) -> Value {
         "observed": {
             "phase": r.get::<String, _>("phase"),
             "generation": r.get::<i64, _>("observed_generation"),
-            "error": r.get::<Option<String>, _>("error").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+            "error": crate::api::json_col(r, "error"),
         },
         // Why the latest declaration has not reached the node yet (it is
         // sent again), or why the node refused it (it is not).
-        "declaration_error": r.get::<Option<String>, _>("declaration_error").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+        "declaration_error": crate::api::json_col(r, "declaration_error"),
         "restore_policy": r.get::<String, _>("restore_policy"),
         // Suspended when idle this long with no lease (null: never).
         "idle_suspend_secs": r.get::<Option<i64>, _>("idle_suspend_ms").map(|ms| ms / 1000),
         // The node's last restore of it: from its image, or afresh (cold_boot).
-        "last_restore": r.get::<Option<String>, _>("last_restore").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+        "last_restore": crate::api::json_col(r, "last_restore"),
         // The machine that made it with its own token (ADR 6), and what it may make itself.
         "parent": r.get::<Option<String>, _>("parent"),
-        "spawn": r.get::<Option<String>, _>("spawn").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+        "spawn": crate::api::json_col(r, "spawn"),
         "forgotten": r.get::<i64, _>("forgotten") != 0,
         "created_ms": r.get::<i64, _>("created_ms"),
         "updated_ms": r.get::<i64, _>("updated_ms"),
@@ -260,8 +260,7 @@ async fn apply(
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(machine_json(&m))
 }
 

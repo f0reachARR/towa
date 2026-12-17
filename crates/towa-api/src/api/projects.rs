@@ -1,16 +1,17 @@
 //! Projects and their members.
 
+use crate::api::Idem;
 use axum::Router;
-use axum::extract::{OriginalUri, Path, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::routing::{get, post, put};
 use serde_json::{Value, json};
 use sqlx::Row;
 
-use super::{AppState, Begun, Reply, check_name, field, idempotent, project};
+use super::{AppState, Begun, Reply, check_name, field, project};
 use crate::auth::{Caller, Role, Scope};
 use crate::db::now_ms;
-use crate::error::{ApiError, ApiResult, Kind};
+use crate::error::{ApiError, ApiResult};
 use crate::events::{EventKind, emit};
 use crate::ids::new_id;
 
@@ -28,15 +29,13 @@ pub fn routes() -> Router<AppState> {
 async fn create(
     State(s): State<AppState>,
     caller: Caller,
-    headers: HeaderMap,
-    method: Method,
-    OriginalUri(uri): OriginalUri,
+    idem: Idem,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
     caller.require_operator()?;
     let name = field(&body, "name")?.to_owned();
     check_name("name", &name)?;
-    let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
+    let mut p = match idem.begin(&s.db, &caller, &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
     };
@@ -49,15 +48,7 @@ async fn create(
             .bind(now_ms())
             .execute(&mut **tx)
             .await;
-        if let Err(e) = r {
-            if crate::db::is_unique_violation(&e) {
-                return Err(ApiError::conflict(
-                    Kind::AlreadyExists,
-                    "a project has this name",
-                ));
-            }
-            return Err(e.into());
-        }
+        r.map_err(|e| crate::api::unique(e, "a project has this name"))?;
         emit(
             tx,
             Some(&id),
@@ -171,8 +162,7 @@ async fn change(
         .bind(&id)
         .fetch_one(&mut *tx)
         .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(axum::Json(project_json(&r)))
 }
 
@@ -235,8 +225,7 @@ async fn set_member(
         &caller.actor(),
     )
     .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(axum::Json(json!({"principal": who, "role": role})))
 }
 
@@ -273,7 +262,6 @@ async fn remove_member(
         &caller.actor(),
     )
     .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

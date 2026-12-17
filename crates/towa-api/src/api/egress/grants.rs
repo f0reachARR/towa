@@ -1,12 +1,13 @@
 //! Grants: allow rules for a machine, for a while or for its life.
 
-use axum::extract::{OriginalUri, Path, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use crate::api::Idem;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::Row;
 
 use crate::api::access::{Table, owned};
-use crate::api::{AppState, Begun, Reply, idempotent};
+use crate::api::{AppState, Begun, Reply};
 use crate::auth::{Caller, Scope};
 use crate::db::{flag, now_ms};
 use crate::egress::{Grant, Network, World, bump, validate};
@@ -61,9 +62,7 @@ fn grant_allow(v: Option<&Value>) -> ApiResult<Value> {
 pub(super) async fn create_grant(
     State(s): State<AppState>,
     caller: Caller,
-    headers: HeaderMap,
-    method: Method,
-    OriginalUri(uri): OriginalUri,
+    idem: Idem,
     Path(id): Path<String>,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
@@ -79,7 +78,7 @@ pub(super) async fn create_grant(
             ApiError::invalid("expires_ms", "a time to come, in UNIX milliseconds")
         })?),
     };
-    let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
+    let mut p = match idem.begin(&s.db, &caller, &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
     };
@@ -174,7 +173,6 @@ pub(super) async fn revoke_grant(
         )
         .await?;
     }
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

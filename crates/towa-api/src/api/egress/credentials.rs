@@ -1,14 +1,15 @@
 //! Credentials: a ref to a value kanata reads, or a value towa-broker holds (ADR 5, ADR 6).
 
+use crate::api::Idem;
 use std::collections::BTreeMap;
 
-use axum::extract::{OriginalUri, Path, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::Row;
 
 use super::hold_version;
-use crate::api::{AppState, Begun, Reply, field, idempotent, opt_field};
+use crate::api::{AppState, Begun, Reply, field, opt_field};
 use crate::auth::{Caller, Scope};
 use crate::broker::Broker;
 use crate::db::{Tx, now_ms};
@@ -102,13 +103,11 @@ fn split_slot(slot: &str) -> ApiResult<(String, String)> {
 pub(super) async fn create_credential(
     State(s): State<AppState>,
     caller: Caller,
-    headers: HeaderMap,
-    method: Method,
-    OriginalUri(uri): OriginalUri,
+    idem: Idem,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
     if body.get("value").is_some() || body.get("fields").is_some() {
-        return create_held_credential(s, caller, headers, method, uri, body).await;
+        return create_held_credential(s, caller, idem, body).await;
     }
     caller.require_operator()?;
     let owner_ref = field(&body, "owner")?.to_owned();
@@ -124,7 +123,7 @@ pub(super) async fn create_credential(
     let reference = field(&body, "ref")?.to_owned();
     let slot = field(&body, "slot")?.to_owned();
     let (ruleset, slot_name) = split_slot(&slot)?;
-    let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
+    let mut p = match idem.begin(&s.db, &caller, &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
     };
@@ -256,9 +255,7 @@ fn held_value(body: &Value, slot: &Value) -> ApiResult<BTreeMap<String, String>>
 async fn create_held_credential(
     s: AppState,
     caller: Caller,
-    headers: HeaderMap,
-    method: Method,
-    uri: axum::http::Uri,
+    idem: Idem,
     body: Value,
 ) -> ApiResult<Reply> {
     let Some(broker) = s.broker.clone() else {
@@ -291,7 +288,7 @@ async fn create_held_credential(
             *v = json!(broker.vault.fingerprint(v.to_string().as_bytes()));
         }
     }
-    let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &keyed).await? {
+    let mut p = match idem.begin(&s.db, &caller, &keyed).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
     };
@@ -601,8 +598,7 @@ pub(super) async fn revoke_credential(
         )
         .await?;
     }
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

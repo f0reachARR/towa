@@ -76,8 +76,7 @@ async fn create_principal(
         &caller.actor(),
     )
     .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(Reply(
         StatusCode::CREATED,
         json!({"principal": {"id": id, "name": name, "kind": kind, "operator": operator}, "token": token}),
@@ -202,8 +201,7 @@ async fn create_token(
         &caller.actor(),
     )
     .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(Reply(StatusCode::CREATED, json!(t)))
 }
 
@@ -224,7 +222,7 @@ async fn list_tokens(State(s): State<AppState>, caller: Caller) -> ApiResult<Jso
                 "id": r.get::<String, _>("id"),
                 "holder": r.get::<String, _>("holder"),
                 "scopes": serde_json::from_str::<Value>(&r.get::<String, _>("scopes")).unwrap_or(Value::Null),
-                "projects": r.get::<Option<String>, _>("projects").and_then(|p| serde_json::from_str::<Value>(&p).ok()),
+                "projects": crate::api::json_col(r, "projects"),
                 "expires_ms": r.get::<Option<i64>, _>("expires_ms"),
                 "revoked": r.get::<i64, _>("revoked") != 0,
                 "description": r.get::<String, _>("description"),
@@ -252,7 +250,6 @@ async fn revoke_token(
         &caller.actor(),
     )
     .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -1,16 +1,17 @@
 //! Commits and tags (stage 1g, ADR 4): an image from a stopped machine's disk, and names in a
 //! project that can be moved from one image to another.
 
+use crate::api::Idem;
 use axum::Router;
-use axum::extract::{OriginalUri, Path, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::routing::{get, post, put};
 use serde_json::{Value, json};
 use sqlx::Row;
 
 use super::access::{Table, hold_operated, owned};
 use super::images::{claim_image, image_json, new_operation, operation_json};
-use super::{AppState, Begun, Reply, check_name, field, idempotent, opt_field, project};
+use super::{AppState, Begun, Reply, check_name, field, opt_field, project};
 use crate::auth::{Caller, Scope};
 use crate::db::{Tx, now_ms};
 use crate::error::{ApiError, ApiResult, Kind};
@@ -62,9 +63,7 @@ pub(crate) fn check_guest_written(
 async fn commit(
     State(s): State<AppState>,
     caller: Caller,
-    headers: HeaderMap,
-    method: Method,
-    OriginalUri(uri): OriginalUri,
+    idem: Idem,
     Path(id): Path<String>,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
@@ -81,7 +80,7 @@ async fn commit(
         check_name("tag", t)?;
     }
     let user = super::images::user_field(&body)?;
-    let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
+    let mut p = match idem.begin(&s.db, &caller, &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
     };
@@ -125,15 +124,7 @@ async fn commit(
         .bind(user.as_deref())
         .execute(&mut **tx)
         .await;
-        if let Err(e) = r {
-            if crate::db::is_unique_violation(&e) {
-                return Err(ApiError::conflict(
-                    Kind::AlreadyExists,
-                    "an image in this project has this name",
-                ));
-            }
-            return Err(e.into());
-        }
+        r.map_err(|e| crate::api::unique(e, "an image in this project has this name"))?;
         emit(
             tx,
             Some(&project),
@@ -284,16 +275,14 @@ fn tag_json(r: &sqlx::any::AnyRow) -> Value {
 async fn set_tag(
     State(s): State<AppState>,
     caller: Caller,
-    headers: HeaderMap,
-    method: Method,
-    OriginalUri(uri): OriginalUri,
+    idem: Idem,
     Path((p, tag)): Path<(String, String)>,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
     let project = project(&s.db, &caller, &p, Scope::ImagesWrite).await?;
     check_name("tag", &tag)?;
     let image_ref = field(&body, "image")?.to_owned();
-    let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
+    let mut p = match idem.begin(&s.db, &caller, &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
     };
@@ -393,7 +382,6 @@ async fn delete_tag(
         &caller.actor(),
     )
     .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(Reply(StatusCode::OK, json!({"tag": tag, "image": image})))
 }

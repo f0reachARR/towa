@@ -1,13 +1,14 @@
 //! Webhooks of a project (stage 2e, docs/design/webhooks.md): a project admin's.
 
+use crate::api::Idem;
 use axum::Router;
-use axum::extract::{OriginalUri, Path, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use serde_json::{Value, json};
 use sqlx::Row;
 
-use super::{AppState, Begun, Reply, idempotent, opt_field};
+use super::{AppState, Begun, Reply, opt_field};
 use crate::auth::{Caller, Scope};
 use crate::db::{flag, now_ms};
 use crate::error::{ApiError, ApiResult};
@@ -124,9 +125,7 @@ async fn under_cap(tx: &mut crate::db::Tx<'_>, project: &str) -> ApiResult<()> {
 async fn create(
     State(s): State<AppState>,
     caller: Caller,
-    headers: HeaderMap,
-    method: Method,
-    OriginalUri(uri): OriginalUri,
+    idem: Idem,
     Path(project): Path<String>,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
@@ -136,7 +135,7 @@ async fn create(
     let url = url(&s, &body)?.ok_or_else(|| ApiError::invalid("url", "url is required"))?;
     let kinds = kinds(&body)?.unwrap_or_default();
     let description = description(&body)?.unwrap_or_default();
-    let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
+    let mut p = match idem.begin(&s.db, &caller, &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
     };
@@ -283,8 +282,7 @@ async fn change(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| ApiError::not_found("webhook"))?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(axum::Json(webhook_json(&r)))
 }
 
@@ -311,7 +309,6 @@ async fn remove(
         )
         .await?;
     }
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

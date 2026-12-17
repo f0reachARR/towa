@@ -1,14 +1,15 @@
 //! Images, templates and operations.
 
+use crate::api::Idem;
 use axum::Router;
-use axum::extract::{OriginalUri, Path, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use serde_json::{Value, json};
 use sqlx::Row;
 
 use super::access::{Table, owned};
-use super::{AppState, Begun, Reply, check_name, field, idempotent, opt_field, project};
+use super::{AppState, Begun, Reply, check_name, field, opt_field, project};
 use crate::auth::{Caller, Scope};
 use crate::db::{Tx, now_ms};
 use crate::egress::Network;
@@ -53,7 +54,7 @@ pub(crate) fn image_json(r: &sqlx::any::AnyRow) -> Value {
         // else the image config's or the parent's. Empty: root.
         "user": r.get::<String, _>("user_name"),
         "user_override": r.get::<Option<String>, _>("user_override"),
-        "error": r.get::<Option<String>, _>("error").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+        "error": crate::api::json_col(r, "error"),
         "node": r.get::<String, _>("node"),
         "created_ms": r.get::<i64, _>("created_ms"),
         // Where it came from (ADR 4): the image and machine a commit was made from, and who.
@@ -92,7 +93,7 @@ pub(crate) fn operation_json(r: &sqlx::any::AnyRow) -> Value {
         "subject": r.get::<String, _>("subject"),
         "args": serde_json::from_str::<Value>(&r.get::<String, _>("args")).unwrap_or(Value::Null),
         "state": r.get::<String, _>("state"),
-        "error": r.get::<Option<String>, _>("error").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+        "error": crate::api::json_col(r, "error"),
         "created_ms": r.get::<i64, _>("created_ms"),
         "finished_ms": r.get::<Option<i64>, _>("finished_ms"),
     })
@@ -182,9 +183,7 @@ pub(crate) async fn new_operation(
 async fn import(
     State(s): State<AppState>,
     caller: Caller,
-    headers: HeaderMap,
-    method: Method,
-    OriginalUri(uri): OriginalUri,
+    idem: Idem,
     Path(p): Path<String>,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
@@ -201,7 +200,7 @@ async fn import(
         check_name("name", n)?;
     }
     let user = user_field(&body)?;
-    let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
+    let mut p = match idem.begin(&s.db, &caller, &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
     };
@@ -241,12 +240,7 @@ async fn import(
         .bind(user.as_deref())
         .execute(&mut **tx)
         .await;
-        if let Err(e) = r {
-            if crate::db::is_unique_violation(&e) {
-                return Err(ApiError::conflict(Kind::AlreadyExists, "an image in this project has this name"));
-            }
-            return Err(e.into());
-        }
+        r.map_err(|e| crate::api::unique(e, "an image in this project has this name"))?;
         emit(tx, Some(&project), EventKind::ImageImporting, &id, json!({"reference": reference, "operation": op}), &caller.actor()).await?;
         let image = sqlx::query("SELECT * FROM images WHERE id = $1").bind(&id).fetch_one(&mut **tx).await?;
         let operation = sqlx::query("SELECT * FROM operations WHERE id = $1").bind(&op).fetch_one(&mut **tx).await?;
@@ -283,18 +277,15 @@ async fn show_image(
 async fn delete_image(
     State(s): State<AppState>,
     caller: Caller,
-    headers: HeaderMap,
-    method: Method,
-    OriginalUri(uri): OriginalUri,
+    idem: Idem,
     Path(id): Path<String>,
 ) -> ApiResult<Reply> {
     let r = owned(&s, &caller, Table::Images, &id, Scope::ImagesWrite).await?;
     let project: String = r.get("project");
-    let mut p =
-        match idempotent(&s.db, &caller, &headers, &method, uri.path(), &Value::Null).await? {
-            Begun::Replay(r) => return Ok(r),
-            Begun::Fresh(p) => p,
-        };
+    let mut p = match idem.begin(&s.db, &caller, &Value::Null).await? {
+        Begun::Replay(r) => return Ok(r),
+        Begun::Fresh(p) => p,
+    };
     let tx = &mut p.tx;
     let result: ApiResult<Reply> = async move {
         // The row first: a machine or template made at the same time takes
@@ -423,9 +414,7 @@ pub(crate) fn network(v: Option<&str>) -> ApiResult<Network> {
 async fn create_template(
     State(s): State<AppState>,
     caller: Caller,
-    headers: HeaderMap,
-    method: Method,
-    OriginalUri(uri): OriginalUri,
+    idem: Idem,
     Path(p): Path<String>,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
@@ -445,7 +434,7 @@ async fn create_template(
     let class = field(&body, "runtime_class")?.to_owned();
     let net = network(super::opt_field(&body, "network")?)?;
     let (vcpus, memory, disk) = resources(body.get("resources"), "resources")?;
-    let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
+    let mut p = match idem.begin(&s.db, &caller, &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
     };
@@ -507,12 +496,7 @@ async fn create_template(
         .bind(follow.then_some(image_ref.as_str()))
         .execute(&mut **tx)
         .await;
-        if let Err(e) = r {
-            if crate::db::is_unique_violation(&e) {
-                return Err(ApiError::conflict(Kind::AlreadyExists, "a template in this project has this name"));
-            }
-            return Err(e.into());
-        }
+        r.map_err(|e| crate::api::unique(e, "a template in this project has this name"))?;
         emit(tx, Some(&project), EventKind::TemplateCreated, &id, json!({"name": name}), &caller.actor()).await?;
         let t = sqlx::query("SELECT * FROM templates WHERE id = $1").bind(&id).fetch_one(&mut **tx).await?;
         Ok(Reply(StatusCode::CREATED, template_json(&t)))
@@ -568,8 +552,7 @@ async fn delete_template(
         &caller.actor(),
     )
     .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
