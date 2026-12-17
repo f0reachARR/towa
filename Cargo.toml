@@ -19,3 +19,7 @@ cognitive_complexity = "warn"
 
 [profile.release]
 strip = true
+# Smaller and faster binaries (the guest agent sits in every machine's initramfs) for a slower
+# release build.
+lto = true
+codegen-units = 1
