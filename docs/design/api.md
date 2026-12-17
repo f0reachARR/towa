@@ -167,12 +167,12 @@ Principal とトークンの作成は、冪等キーの対象にしない。
 ### commit とタグ（段階 1g）
 
 - `POST /v1/machines/{id}/commit`（`{"name"?, "tag"?, "user"?}`。`user` は「Image の既定のユーザー」の節）は、stopped のマシン（望む状態が `stopped` で、ノードがその世代で stopped と報告している）のディスクから Image を作る。ほかは `409`。トークンには `images:write` と、マシンの中身を読むことになるので `machines:exec` の両方が要る。
-- commit が終わるまで（Image が `ready` か `failed` になるまで）、そのマシンの望む状態と `restore_policy` は変えられない（`409`）。commit を受けた UPDATE が `machines.committing` を数え、望む状態を変える UPDATE が同じ行の `committing = 0` を条件にするので、PostgreSQL の READ COMMITTED でもどちらかが先に決まる。ノードの側でも、commit の操作が終わるまで、そのマシンを起動も削除もしない。
+- commit が終わるまで（Image が `ready` か `failed` になるまで）、そのマシンの望む状態と `restore_policy` は変えられない（`409`）。ただし削除は除く（次の項）。commit を受けた UPDATE が `machines.committing` を数え、望む状態を変える UPDATE が同じ行の `committing = 0` を条件にするので、PostgreSQL の READ COMMITTED でもどちらかが先に決まる。ノードの側でも、commit の操作が終わるまで、そのマシンを起動も削除もしない。
 - **commit の途中の削除**（2026-12-17 に追加）：削除（`DELETE`、`PATCH` の `desired_state: deleted`、親と一緒の削除）だけは、commit の途中でも受け付ける。望む状態を変える UPDATE の条件は `committing = 0 OR 望む状態が deleted` である。消えたいマシンが commit のせいで残り続け、トークンを失ったまま資源を持ち続けないためである。
   - ノードは、削除の宣言を受けても、commit の操作が終わるまでマシンのディスクに触らない（`Committing` の条件で待つ。towa-node が再起動しても、終わっていない commit の操作から同じように待つ）。スナップショットを取っている途中でディスクを消すことはない。
   - commit がノードで終われば Image は `ready` になり、タグも付け替える。Image は thin のスナップショットで、元のマシンのボリュームを消しても壊れない（[ADR 4](../adr/0004-images.md) の結果）ので、使える Image として残す。失敗すれば `failed` である。
   - 削除の宣言が commit の操作より先にノードに届くと（制御ループは、マシンの宣言を操作より先に送る）、ノードは commit を `MACHINE_NOT_STOPPED`（消した後なら `MACHINE_NOT_FOUND`）で断り、Image は `failed` になる。どちらの道でも Image は `importing` のまま残らず、`committing` も戻る。
-  - [ADR 3](../adr/0003-state-and-operations.md) の競合の規則は「削除は実行中の操作を取り消す」としているが、commit は取り消さずに終わらせる。ノードのプロトコルの v1 に操作の取り消しがなく、commit は CoW のスナップショットで短い時間で終わるためである。ADR 3 の決定を覆すかどうかは利用者が決める。
+  - これは、[ADR 3](../adr/0003-state-and-operations.md) の競合の規則「削除は実行中の操作を取り消す」から意図して外れる決定である（2026-12-17 に決定）。commit は取り消さず、ノードが終わらせてから削除する。ノードのプロトコルの v1 に操作の取り消しがなく、commit は CoW のスナップショットで短い時間で終わるためである。
 - Image は、親の Image（`parent`）、元のマシン（`source_machine`）、作った Principal（`created_by`）、ゲストがブロックを書いたか（`guest_written`）を持つ。`guest_written` の Image は、capability `disk.guest_blocks` を申告しない runtime class の Template とマシンには使えない（`400`、`UNSUPPORTED`。[ADR 4](../adr/0004-images.md)）。
 - タグは Project の中の名前で、`PUT /v1/projects/{p}/image-tags/{tag}`（`{"image"}`、`ready` の Image だけ）で付け替え、`DELETE` で外す。commit の `tag` は、Image が `ready` になったときに付け替える。
 - Template は `image` の代わりに `image_tag` を持てる。マシンを作るたびに、その時点でタグが指す Image を写し取る。タグがなくなっていれば `409`（`IMAGE_NOT_FOUND`）。
