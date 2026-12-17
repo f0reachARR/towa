@@ -573,7 +573,8 @@ async fn the_migration_keeps_one_row_per_node_id() {
 }
 
 /// Machines whose parent went but which the API's deletion did not get to (it is best effort,
-/// after its commit): the control loop deletes them, a grandchild too.
+/// after its commit): the control loop deletes them, a grandchild too, and one an image is
+/// being committed from.
 #[tokio::test]
 async fn no_machine_outlives_its_parent() {
     for (name, db, _d) in common::dbs().await {
@@ -606,6 +607,13 @@ async fn no_machine_outlives_its_parent() {
                 .await
                 .unwrap();
         }
+        // An image being committed from the child does not keep it (the node orders its
+        // deletion after the commit).
+        sqlx::query("UPDATE machines SET committing = 1 WHERE id = $1")
+            .bind(child)
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
         // The loop may have got there first.
         let _ = towa_api::control::delete_orphans(&api.db).await.unwrap();
         for id in [parent, child, grandchild] {

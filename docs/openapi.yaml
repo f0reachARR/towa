@@ -740,7 +740,7 @@ paths:
         '409':
           description: '`UNSUPPORTED`（クラスが suspend できないのに suspended や idle_suspend_secs を求めた）、
 
-            `FAILED_PRECONDITION`（削除中のマシンを deleted 以外にする、commit 中）、
+            `FAILED_PRECONDITION`（削除中のマシンを deleted 以外にする、commit 中に deleted 以外へ変える）、
 
             `GENERATION_MISMATCH`（同時に別の変更があった。やり直す）。
 
@@ -759,6 +759,8 @@ paths:
         実体はノードが消し、消し終えると忘れられる。プロジェクトの admin は、共有の一覧に入っていなくても消せる。
 
         マシンが作ったマシンとその子孫の削除も求める。マシン自身のトークンと、それに結んだ Credential は失効する。
+
+        commit の途中でも受け付ける。ノードは commit を終えてからマシンを消す。
 
         '
       x-towa-scope: machines:write

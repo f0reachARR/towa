@@ -120,6 +120,59 @@ async fn a_machine_neither_starts_nor_goes_while_its_disk_is_committed() {
         .await;
 }
 
+/// A deletion declared while the disk is committed waits for the commit, across a restart too:
+/// the disk stays until the image is made, then the machine goes and the image stays ready. A
+/// commit asked for after the deletion is refused.
+#[tokio::test]
+async fn a_machine_deleted_while_its_disk_is_committed_goes_after_the_commit() {
+    let mut h = Harness::new().await;
+    h.import("img").await;
+    stopped(&mut h, "m1", 1).await;
+    let gate = h.images.hold().await;
+    h.start_op("c1", commit_op("img2", "m1", 1)).await.unwrap();
+    h.put(spec("m1", 2, DesiredState::Deleted)).await.unwrap();
+    h.wait_machine("m1", "waiting for the commit", |m| {
+        m.conditions
+            .iter()
+            .any(|c| c.reason == condition::Reason::Committing.as_str())
+    })
+    .await;
+    h.restart().await;
+    h.wait_machine("m1", "still waiting", |m| {
+        m.conditions
+            .iter()
+            .any(|c| c.reason == condition::Reason::Committing.as_str())
+    })
+    .await;
+    assert_eq!(h.runtime.observed("m1"), Observed::Stopped);
+    drop(gate);
+    h.wait_machine("m1", "deleted", |m| m.phase() == Phase::Deleted)
+        .await;
+    let s = h
+        .wait_for("committed", |s| {
+            op(s, "c1").is_some_and(|o| o.state() == OperationState::Succeeded)
+        })
+        .await;
+    let img = s.images.iter().find(|i| i.id == "img2").expect("the image");
+    assert_eq!(img.state(), ImageState::Ready);
+    assert_eq!(h.runtime.observed("m1"), Observed::Absent);
+
+    // Declared deleted first: a commit is refused.
+    stopped(&mut h, "m2", 1).await;
+    h.put(spec("m2", 2, DesiredState::Deleted)).await.unwrap();
+    let e = h
+        .start_op("c2", commit_op("img3", "m2", 1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            e.kind(),
+            ErrorKind::MachineNotStopped | ErrorKind::MachineNotFound
+        ),
+        "{e:?}"
+    );
+}
+
 #[tokio::test]
 async fn an_image_a_guest_wrote_runs_only_where_guests_write_their_blocks() {
     let dir = tempfile::tempdir().unwrap();

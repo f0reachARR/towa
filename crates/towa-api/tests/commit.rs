@@ -8,6 +8,9 @@ mod common;
 use common::stack::*;
 use reqwest::Method;
 use serde_json::json;
+use towa_node::runtime::Observed;
+use towa_node_proto::v1::GetStateRequest;
+use towa_node_proto::v1::node_client::NodeClient;
 
 async fn stopped_machine(api: &TestApi, s: &Setup, key: &str) -> String {
     let m = api
@@ -259,6 +262,102 @@ async fn a_stopped_machine_is_committed_and_tagged() {
         for k in ["image.committing", "image.tagged", "image.untagged"] {
             assert!(kinds.iter().any(|x| x == k), "{name}: no {k}");
         }
+    }
+}
+
+/// A machine an image is being committed from can be deleted: the node finishes the commit,
+/// then deletes the machine, and the image is ready. A deletion the node has before the commit
+/// fails the image (the node refuses the commit), and the image does not stay importing.
+#[tokio::test]
+async fn a_committing_machine_is_deleted_after_its_commit() {
+    for (name, db, _d) in common::dbs().await {
+        let mut node = TestNode::start().await;
+        let api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        let id = stopped_machine(&api, &s, "m-1").await;
+        let path = format!("/v1/machines/{id}");
+        let gate = node.images.hold().await;
+        let c = api
+            .post(&format!("{path}/commit"), "c-1", json!({"tag": "t"}))
+            .await;
+        let image = c["image"]["id"].as_str().unwrap().to_owned();
+        let op = c["operation"]["id"].as_str().unwrap().to_owned();
+        // The node has the commit (held there) before it has the deletion.
+        let mut client = NodeClient::connect(node.endpoint()).await.unwrap();
+        let mut started = false;
+        for _ in 0..200 {
+            let st = client
+                .get_state(GetStateRequest::default())
+                .await
+                .unwrap()
+                .into_inner();
+            if st.operations.iter().any(|o| o.id == op) {
+                started = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(started, "{name}: the node never had the commit");
+        let (st, v) = api
+            .call(&api.token, Method::DELETE, &path, None, None)
+            .await;
+        assert_eq!(st, 202, "{name}: {v}");
+        assert_eq!(v["desired_state"], "deleted", "{name}: {v}");
+        // The node waits for the commit: the disk stays.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let m = api.get(&path).await;
+        assert_eq!(m["forgotten"], false, "{name}: {m}");
+        assert_eq!(
+            node.runtime.observed(&id),
+            Observed::Stopped,
+            "{name}: deleted during the commit"
+        );
+        drop(gate);
+        let img = api
+            .wait("ready", &format!("/v1/images/{image}"), |v| {
+                v["state"] == "ready"
+            })
+            .await;
+        assert_eq!(img["source_machine"], id.as_str(), "{name}");
+        api.wait("forgotten", &path, |m| m["forgotten"] == true)
+            .await;
+        let t = api
+            .get(&format!("/v1/projects/{}/image-tags/t", s.project))
+            .await;
+        assert_eq!(t["image"], image.as_str(), "{name}: {t}");
+
+        // The node away: the commit and the deletion both wait for it. The deletion reaches
+        // it first, and the commit is refused: the image fails.
+        let id2 = stopped_machine(&api, &s, "m-2").await;
+        let path2 = format!("/v1/machines/{id2}");
+        node.down().await;
+        let c = api.post(&format!("{path2}/commit"), "c-2", json!({})).await;
+        let image2 = c["image"]["id"].as_str().unwrap().to_owned();
+        let (st, v) = api
+            .call(&api.token, Method::DELETE, &path2, None, None)
+            .await;
+        assert_eq!(st, 202, "{name}: {v}");
+        node.up().await;
+        let img = api
+            .wait("failed", &format!("/v1/images/{image2}"), |v| {
+                v["state"] == "failed"
+            })
+            .await;
+        // Refused as not stopped, or as gone once the node has deleted it.
+        assert!(
+            ["MACHINE_NOT_STOPPED", "MACHINE_NOT_FOUND"]
+                .contains(&img["error"]["kind"].as_str().unwrap()),
+            "{name}: {img}"
+        );
+        api.wait("forgotten", &path2, |m| m["forgotten"] == true)
+            .await;
+        let committing: i64 = sqlx::query("SELECT committing FROM machines WHERE id = $1")
+            .bind(&id2)
+            .fetch_one(&api.db.pool)
+            .await
+            .map(|r| sqlx::Row::get(&r, 0))
+            .unwrap();
+        assert_eq!(committing, 0, "{name}");
     }
 }
 

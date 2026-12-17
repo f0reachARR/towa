@@ -167,7 +167,12 @@ Principal とトークンの作成は、冪等キーの対象にしない。
 ### commit とタグ（段階 1g）
 
 - `POST /v1/machines/{id}/commit`（`{"name"?, "tag"?, "user"?}`。`user` は「Image の既定のユーザー」の節）は、stopped のマシン（望む状態が `stopped` で、ノードがその世代で stopped と報告している）のディスクから Image を作る。ほかは `409`。トークンには `images:write` と、マシンの中身を読むことになるので `machines:exec` の両方が要る。
-- commit が終わるまで（Image が `ready` か `failed` になるまで）、そのマシンの望む状態と `restore_policy` は変えられない（`409`）。commit を受けた UPDATE が `machines.committing` を数え、望む状態を変える UPDATE が同じ行の `committing = 0` を条件にするので、PostgreSQL の READ COMMITTED でもどちらかが先に決まる。ノードの側でも、commit の操作が終わるまで、そのマシンを起動も削除もしない。
+- commit が終わるまで（Image が `ready` か `failed` になるまで）、そのマシンの望む状態と `restore_policy` は変えられない（`409`）。ただし削除は除く（次の項）。commit を受けた UPDATE が `machines.committing` を数え、望む状態を変える UPDATE が同じ行の `committing = 0` を条件にするので、PostgreSQL の READ COMMITTED でもどちらかが先に決まる。ノードの側でも、commit の操作が終わるまで、そのマシンを起動も削除もしない。
+- **commit の途中の削除**（2026-12-17 に追加）：削除（`DELETE`、`PATCH` の `desired_state: deleted`、親と一緒の削除）だけは、commit の途中でも受け付ける。望む状態を変える UPDATE の条件は `committing = 0 OR 望む状態が deleted` である。消えたいマシンが commit のせいで残り続け、トークンを失ったまま資源を持ち続けないためである。
+  - ノードは、削除の宣言を受けても、commit の操作が終わるまでマシンのディスクに触らない（`Committing` の条件で待つ。towa-node が再起動しても、終わっていない commit の操作から同じように待つ）。スナップショットを取っている途中でディスクを消すことはない。
+  - commit がノードで終われば Image は `ready` になり、タグも付け替える。Image は thin のスナップショットで、元のマシンのボリュームを消しても壊れない（[ADR 4](../adr/0004-images.md) の結果）ので、使える Image として残す。失敗すれば `failed` である。
+  - 削除の宣言が commit の操作より先にノードに届くと（制御ループは、マシンの宣言を操作より先に送る）、ノードは commit を `MACHINE_NOT_STOPPED`（消した後なら `MACHINE_NOT_FOUND`）で断り、Image は `failed` になる。どちらの道でも Image は `importing` のまま残らず、`committing` も戻る。
+  - これは、[ADR 3](../adr/0003-state-and-operations.md) の競合の規則「削除は実行中の操作を取り消す」から意図して外れる決定である（2026-12-17 に決定）。commit は取り消さず、ノードが終わらせてから削除する。ノードのプロトコルの v1 に操作の取り消しがなく、commit は CoW のスナップショットで短い時間で終わるためである。
 - Image は、親の Image（`parent`）、元のマシン（`source_machine`）、作った Principal（`created_by`）、ゲストがブロックを書いたか（`guest_written`）を持つ。`guest_written` の Image は、capability `disk.guest_blocks` を申告しない runtime class の Template とマシンには使えない（`400`、`UNSUPPORTED`。[ADR 4](../adr/0004-images.md)）。
 - タグは Project の中の名前で、`PUT /v1/projects/{p}/image-tags/{tag}`（`{"image"}`、`ready` の Image だけ）で付け替え、`DELETE` で外す。commit の `tag` は、Image が `ready` になったときに付け替える。
 - Template は `image` の代わりに `image_tag` を持てる。マシンを作るたびに、その時点でタグが指す Image を写し取る。タグがなくなっていれば `409`（`IMAGE_NOT_FOUND`）。
@@ -185,7 +190,7 @@ Principal とトークンの作成は、冪等キーの対象にしない。
 - **子の検査**：子の Project と egress の Principal は親と同じになる。Template のランタイムクラスと Template が方針の中にあり、生きている子の数が `max_children` 未満で、大きさが方針の上限以下であることを確かめる。egress は、profile が親と同じ（省くと親のものを入れる）、追加の ruleset が親の持つものの中から、Credential が親に結びついているものの中から（親のトークンは除く）でなければならない。親が `network = none` なら、子も `none` に限る。子に方針を書くときは、親の方針の中に収まり（`depth` は親より小さい）なければならない。
 - **同時の要求**：子を作るトランザクションは、egress の版を上げたあと、最初に親の行を更新して押さえ、方針と egress を読み直す。親の削除と、同時に作る子は、この行で順番を待つので、親より長く残る子はできず、`max_children` も超えない。
 - **冪等キー**：マシンのトークンのキーは、egress の Principal（権限の元が同じ）のキーとも、ほかのマシンのキーとも分けて覚える（マシンごと）。同じキーで、別の呼び出し元の答えを受け取ることはない。
-- **寿命**：子は `parent` に親を記録する。親の削除を求めると（`DELETE` でも、`PATCH` の `desired_state: deleted` でも）、子とその子孫の削除も求める（親を消した呼び出し元の権限で。一つずつ求めるので、commit の途中のような消せない子は残り、ログに出す）。この削除は親の削除を書いた後の別の書き込みなので、途中で止まることがある。それを拾うため、制御ループが一定の間隔（`resync`）で、先祖のどれかが削除を求められた（または忘れられた）のに自分は求められていないマシンを探し、API の削除と同じ条件（読んだ世代、commit の途中でないこと）で削除を求める（子孫のマシンのトークンは、親の削除と同じトランザクションですでに取り消してある）。イベントは `machine.desired` で、`data.with_ancestor` に削除された先祖の ID が載り、呼び出し元は空である。commit の途中の子は、次の回にまた試す。親の停止と suspend は子に影響しない。
+- **寿命**：子は `parent` に親を記録する。親の削除を求めると（`DELETE` でも、`PATCH` の `desired_state: deleted` でも）、子とその子孫の削除も求める（親を消した呼び出し元の権限で。一つずつ求めるので、その間に別の変更があった子は残り、ログに出す。commit の途中の子も消す）。この削除は親の削除を書いた後の別の書き込みなので、途中で止まることがある。それを拾うため、制御ループが一定の間隔（`resync`）で、先祖のどれかが削除を求められた（または忘れられた）のに自分は求められていないマシンを探し、API の削除と同じ条件（読んだ世代。commit の途中でもよい）で削除を求める（子孫のマシンのトークンは、親の削除と同じトランザクションですでに取り消してある）。イベントは `machine.desired` で、`data.with_ancestor` に削除された先祖の ID が載り、呼び出し元は空である。世代が変わっていた子は、次の回にまた試す。親の停止と suspend は子に影響しない。
 - **試験**：`crates/towa-api/tests/spawn.rs` と、sagit の `scripts/e2e/2c.sh`（`TOWA_E2E=2c`）。e2e では、gVisor の親の中から curl で towa-mcp を呼び（kanata がトークンを入れる）、別の Template から Firecracker の子を作って exec し、親を suspend しているあいだも子の exec が続き、親を消すと子も消えることを確かめる。
 
 #### 段階 2c で作っていないもの

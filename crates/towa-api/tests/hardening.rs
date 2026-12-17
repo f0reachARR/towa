@@ -216,7 +216,7 @@ async fn a_machines_list_tells_no_outsider_apart() {
 }
 
 /// S25, S34, S35: deleting a machine stops the tokens of its whole line at once, even of a
-/// child that cannot be deleted yet; revoking its token's Credential gives a new egress version;
+/// child an image is being committed from; revoking its token's Credential gives a new egress version;
 /// and a deleted machine changes no more.
 #[tokio::test]
 async fn a_deleted_machine_takes_its_line_and_changes_no_more() {
@@ -249,7 +249,8 @@ async fn a_deleted_machine_takes_its_line_and_changes_no_more() {
             .call(&ctoken, Method::GET, "/v1/whoami", None, None)
             .await;
         assert_eq!(st, 200, "{name}");
-        // The child cannot be deleted now (an image is being committed from it).
+        // An image is being committed from the child: it is deleted with its parent anyway
+        // (the node finishes the commit first).
         sqlx::query("UPDATE machines SET committing = 1 WHERE id = $1")
             .bind(id(&child))
             .execute(&api.db.pool)
@@ -267,7 +268,7 @@ async fn a_deleted_machine_takes_its_line_and_changes_no_more() {
         assert_eq!(st, 202, "{name}: {v}");
         assert!(egress_version(&api).await > before, "{name}");
         let c = api.get(&format!("/v1/machines/{}", id(&child))).await;
-        assert_ne!(c["desired_state"], "deleted", "{name}: {c}");
+        assert_eq!(c["desired_state"], "deleted", "{name}: {c}");
         for t in [&ptoken, &ctoken] {
             let (st, _) = api.call(t, Method::GET, "/v1/whoami", None, None).await;
             assert_eq!(st, 401, "{name}");
