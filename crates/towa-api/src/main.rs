@@ -41,6 +41,9 @@ struct Config {
     /// The gRPC API for brokers outside towa (docs/design/broker-api.md); without it, no
     /// listener. It needs `[broker]`: the bindings come from its first key.
     source_api: Option<towa_api::source_api::Settings>,
+    /// The longest a grant may last, in seconds (docs/design/egress.md): a grant without an
+    /// expiry, or with a later one, is refused. Unset: no bound.
+    max_grant_secs: Option<u64>,
 }
 
 fn default_resync() -> u64 {
@@ -196,7 +199,8 @@ fn app_state(cfg: &Config, db: Db) -> AppState {
     let mut state = AppState::new(db)
         .with_egress(cfg.egress.clone())
         .with_webhooks(cfg.webhooks.clone())
-        .with_logins(cfg.logins.clone());
+        .with_logins(cfg.logins.clone())
+        .with_max_grant_secs(cfg.max_grant_secs);
     match &cfg.data_signing_key_file {
         Some(p) => state = state.with_signing_key(signing_key(p)),
         None => tracing::warn!("no data_signing_key_file: machines cannot be connected to"),

@@ -900,3 +900,177 @@ async fn idempotency_keys_are_each_tokens_own() {
         assert_eq!((st, &again["id"]), (201, &v["id"]), "{name}");
     }
 }
+
+/// S47 (decided): a member chooses only the profiles and rulesets the project allows (its
+/// default profile, its allowed lists), what the machine has already, or anything with
+/// egress:grant; a project admin sets the lists. The operator's bound on grants refuses a
+/// grant without an expiry, or a later one.
+#[tokio::test]
+async fn members_choose_egress_from_the_projects_lists() {
+    for (name, db, _d) in common::dbs().await {
+        let node = TestNode::with_egress().await;
+        let mut api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        let p = s.project.clone();
+        for (path, body) in [
+            (
+                "/v1/egress/rulesets/web",
+                json!({"allow": [{"hosts": ["web.test"]}]}),
+            ),
+            (
+                "/v1/egress/rulesets/extra",
+                json!({"allow": [{"hosts": ["extra.test"]}]}),
+            ),
+            ("/v1/egress/profiles/basic", json!({"rulesets": ["web"]})),
+            (
+                "/v1/egress/profiles/wide",
+                json!({"rulesets": ["web", "extra"]}),
+            ),
+        ] {
+            let (st, v) = call(&api, &api.token, Method::PUT, path, Some(body)).await;
+            assert_eq!(st, 200, "{name}: {path}: {v}");
+        }
+        api.patch(
+            &format!("/v1/projects/{p}"),
+            json!({"default_profile": "basic"}),
+        )
+        .await;
+        api.post(
+            &format!("/v1/projects/{p}/templates"),
+            "t-net",
+            json!({"name": "net", "image": "base", "runtime_class": CLASS, "network": "egress",
+                   "resources": {"vcpus": 1, "memory_bytes": 256 * MIB, "disk_bytes": 1024 * MIB}}),
+        )
+        .await;
+        let bob = person(&api, Some(&p), "bob", "member").await;
+        let carol = person(&api, Some(&p), "carol", "admin").await;
+        let machines = format!("/v1/projects/{p}/machines");
+        let make = |t: String, egress: Value| {
+            let (api, machines) = (&api, machines.clone());
+            async move {
+                let mut body = json!({"template": "net", "desired_state": "stopped",
+                                      "shared_with": ["project"]});
+                if !egress.is_null() {
+                    body["egress"] = egress;
+                }
+                call(api, &t, Method::POST, &machines, Some(body)).await
+            }
+        };
+        // The default profile; another profile or an added ruleset needs egress:grant.
+        let (st, m) = make(bob.token.clone(), Value::Null).await;
+        assert_eq!(
+            (st, &m["egress"]["profile"]),
+            (201, &json!("basic")),
+            "{name}: {m}"
+        );
+        for egress in [json!({"profile": "wide"}), json!({"rulesets": ["extra"]})] {
+            let (st, v) = make(bob.token.clone(), egress.clone()).await;
+            assert_eq!(st, 403, "{name}: {egress}: {v}");
+        }
+        let egress = format!("/v1/machines/{}/egress", id(&m));
+        let wide = json!({"profile": "wide"});
+        let (st, v) = call(&api, &bob.token, Method::PUT, &egress, Some(wide.clone())).await;
+        assert_eq!(st, 403, "{name}: {v}");
+        // An admin (egress:grant) chooses it; the member may then keep it.
+        let (st, v) = call(&api, &carol.token, Method::PUT, &egress, Some(wide.clone())).await;
+        assert_eq!(st, 200, "{name}: {v}");
+        let (st, v) = call(&api, &bob.token, Method::PUT, &egress, Some(wide)).await;
+        assert_eq!(st, 200, "{name}: {v}");
+        // The lists: a project admin's, each name one there is; what is left out stays.
+        let project = format!("/v1/projects/{p}");
+        let lists = json!({"allowed_profiles": ["wide"], "allowed_rulesets": ["extra"]});
+        let (st, v) = call(
+            &api,
+            &bob.token,
+            Method::PATCH,
+            &project,
+            Some(lists.clone()),
+        )
+        .await;
+        assert_eq!(st, 404, "{name}: {v}");
+        let (st, v) = call(&api, &carol.token, Method::PATCH, &project, Some(lists)).await;
+        assert_eq!(st, 200, "{name}: {v}");
+        assert_eq!(
+            (
+                &v["default_profile"],
+                &v["allowed_profiles"],
+                &v["allowed_rulesets"]
+            ),
+            (&json!("basic"), &json!(["wide"]), &json!(["extra"])),
+            "{name}: {v}"
+        );
+        let (st, v) = call(
+            &api,
+            &carol.token,
+            Method::PATCH,
+            &project,
+            Some(json!({"allowed_profiles": ["nope"]})),
+        )
+        .await;
+        assert_eq!(
+            (st, v["error"]["field"].as_str()),
+            (400, Some("allowed_profiles")),
+            "{name}: {v}"
+        );
+        let (st, v) = make(
+            bob.token.clone(),
+            json!({"profile": "wide", "rulesets": ["extra"]}),
+        )
+        .await;
+        assert_eq!(st, 201, "{name}: {v}");
+        // A ruleset a list names is not deleted.
+        let (st, v) = call(
+            &api,
+            &api.token,
+            Method::DELETE,
+            "/v1/egress/rulesets/extra",
+            None,
+        )
+        .await;
+        assert_eq!(st, 409, "{name}: {v}");
+
+        // The operator's bound on grants.
+        let grants = format!("/v1/machines/{}/egress/grants", id(&m));
+        let allow = json!([{"hosts": ["x.test"]}]);
+        let (st, v) = call(
+            &api,
+            &carol.token,
+            Method::POST,
+            &grants,
+            Some(json!({"allow": allow})),
+        )
+        .await;
+        assert_eq!(
+            st, 201,
+            "{name}: without a bound, a grant for the machine's life: {v}"
+        );
+        api.down().await;
+        api.max_grant_secs = Some(3600);
+        api.up().await;
+        let now = towa_api::db::now_ms();
+        for expires in [Value::Null, json!(now + 7_200_000)] {
+            let (st, v) = call(
+                &api,
+                &carol.token,
+                Method::POST,
+                &grants,
+                Some(json!({"allow": allow, "expires_ms": expires})),
+            )
+            .await;
+            assert_eq!(
+                (st, v["error"]["field"].as_str()),
+                (400, Some("expires_ms")),
+                "{name}: {v}"
+            );
+        }
+        let (st, v) = call(
+            &api,
+            &carol.token,
+            Method::POST,
+            &grants,
+            Some(json!({"allow": allow, "expires_ms": now + 1_800_000})),
+        )
+        .await;
+        assert_eq!(st, 201, "{name}: {v}");
+    }
+}

@@ -161,12 +161,19 @@ towa は、承認の依頼を資源として持たない。
 | EgressRuleset | `/v1/egress/rulesets/{name}` | kanata の ruleset の JSON | 運用者 |
 | EgressProfile | `/v1/egress/profiles/{name}` | kanata の profile の JSON（slot の割り当ては持たない） | 運用者 |
 | Credential | `/v1/credentials` | 持ち主の Principal、secret source と `ref`、使える `<ruleset>.<slot>`、Project で共有するか | `ref` で登録するのは運用者、値を送って登録するのは持ち主（`credentials:write`、段階 2a）。取り消しは持ち主（`credentials:write`）か運用者。読むのは運用者、持ち主、共有した Project を読める人（`machines:read`）で、持ち主のトークンは `credentials:read`（`credentials:write` はこれを含む）を持ち、共有した Project に届くものに限る。一覧は、見えるものだけを DB で選ぶ。説明は 500 バイトまで、取り消していない Credential は持ち主ごとに 100 まで（マシンのトークンのものは数えない。超えると `409`） |
-| Machine の egress の欄 | `/v1/machines/{id}/egress` | profile、追加の ruleset、slot ごとの Credential | `machines:write` |
-| 期限つきの許可 | `/v1/machines/{id}/egress/grants`、`/v1/grants/{id}` | allow だけの ruleset（宛先とポート）と期限（省くとマシンの削除まで） | `egress:grant`（Project の admin） |
+| Machine の egress の欄 | `/v1/machines/{id}/egress` | profile、追加の ruleset、slot ごとの Credential | `machines:write`。Project が許す範囲の外の profile と ruleset を選ぶには `egress:grant` も要る（下の「Project が許す profile と ruleset」） |
+| 期限つきの許可 | `/v1/machines/{id}/egress/grants`、`/v1/grants/{id}` | allow だけの ruleset（宛先とポート）と期限（省くとマシンの削除まで。運用者が上限を決めたときは、期限が要り、上限より先にはできない） | `egress:grant`（Project の admin） |
 
 - 運用者の資源は、名前ごとに全体を書く（PUT）。CLI の `towa egress put` は、手元の JSON か TOML のファイルを送る。
 - Credential の登録を運用者に限ったのは、段階 1 では `ref` が kanata の読める値を直接指すためである。持ち主が自分で書けると、他人の `ref` を指す Credential を作り、その値を許された宛先へ自分のマシンから送れてしまう。broker（段階 2）では、towa-broker が値そのものを持つようにし、利用者が自分の値（API で送る値や、OAuth で得たトークン）を自分の Credential として登録できるようにする（2026-12-10 に決めた）。利用者が送れるのは自分の値だけで、他人の値を指す `ref` がなくなるためである。段階 2a で作った（[towa-broker](#towa-broker段階-2a)）。
 - Project は既定の profile を一つ持てる（`PATCH /v1/projects/{id}` の `default_profile`）。マシンの作成で profile を省くと、その名前をマシンの欄に書く（後から既定が変わっても追従しない）。
+- **Project が許す profile と ruleset**（2026-12-17 に決めた。レビューの S47）：Project は、メンバーが選んでよい profile と ruleset の一覧を持つ（`PATCH /v1/projects/{id}` の `allowed_profiles` と `allowed_rulesets`）。
+  - マシンの作成と egress の欄の変更で、`egress:grant` を持たない呼び出し元が選べるのは、Project の既定の profile、`allowed_profiles` の profile、`allowed_rulesets` の ruleset だけである。それ以外を選ぶと `403` で断る。`egress:grant` を持つ Project の admin は、運用者の用意したものを何でも選べる。
+  - 変更の前からマシンの欄にある profile と ruleset は、一覧になくても残せる。admin が選んだ profile のマシンで、メンバーが Credential の割り当てだけを変えられるようにするためである。
+  - マシンのトークンが作る子は、この判定をしない。子の欄は、親の profile と親の ruleset の一部に限られる（[ADR 6](../adr/0006-machine-authority-and-broker.md)）。
+  - 一覧を変えられるのは、`default_profile` と同じく、Project の `projects:admin`（Project の admin と運用者）である。admin は `egress:grant` で何でも選べるので、一覧を変えられても、admin ができることは広がらない。
+  - 一覧は、名前ごとに全体を置き換える。`null` か空の一覧で空にする。本文に書かなかった欄は変わらない。名前は、ある profile と ruleset に限る。一覧が名前を挙げている profile と ruleset は消せない（`409`）。
+  - これまで、メンバーは `machines:write` だけでどの profile も ruleset も選べた。一覧は空から始まるので、移行のあとは、既定の profile 以外を選ぶのに `egress:grant` か一覧への追加が要る。
 - Template と Machine の `network` は `none`（既定）か `egress` である。`egress` は、ノードが kanata を持ち、runtime class が `egress.managed` を申告しているときだけ選べる。
 - Credential の結びつけの検査は ADR 5 のとおりである（egress の Principal 自身のものか Project の共有のもの、Credential の slot と結びつける slot が同じこと、ruleset がマシンに入っていること、slot ごとに一つ）。
 - 組み立ての時点でも、Credential が使えるかを確かめ直す。取り消された Credential、無効になった持ち主の Credential、持ち主が Project を抜けた個人の Credential は、マシンの欄に残っていても配らない。
@@ -213,3 +220,4 @@ towa は、承認の依頼を資源として持たない。
 - **ruleset を誰が書けるか**：当面は運用者だけ（`operator`）。Project 固有のシークレットなどを後で入れるときに、見直すことがある。
 - **コードで持つか、画面で持つか**：towa の API が唯一の正である。運用者は手元のファイルを CLI で API に送ってよいが、towa はリポジトリと同期しない。画面からの編集は作らない。
 - **期限つきの許可の上限**：上限を設けず、期限を省くとマシンの削除まで続く。
+  2026-12-17 に改めた（レビューの S47）。運用者は towa-api の設定の `max_grant_secs` で上限を決められる。決めたときは、期限のない許可と、今から上限より先の期限の許可を `400`（`INVALID_SPEC`、欄 `expires_ms`）で断る。期限を上限まで縮めはしない。承認者が決めた期限と違う許可ができてしまうためである。上限を決める前に作った期限のない許可は、そのままマシンの削除まで続く。決めなければ、これまでどおり上限はない。

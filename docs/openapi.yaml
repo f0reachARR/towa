@@ -998,6 +998,8 @@ paths:
       x-towa-scope: egress:grant
       description: 'project の admin の操作。`expires_ms` までか、なければ machine が消えるまで効く。期限はノードが外す。
 
+        運用者が towa-api の設定で `max_grant_secs` を決めたときは、`expires_ms` が要り、今から上限より先にはできない（縮めずに INVALID_SPEC）。
+
         egress の版を上げ、kanata の検証を通してから書く（宛先が増えるかどうかは確かめない）。
 
         machine の shared_with は問わない。
@@ -1022,7 +1024,7 @@ paths:
           $ref: '#/components/responses/Error'
           description: 'INVALID_SPEC（`allow` が空でない {hosts, ports} の並びでない、hosts と ports 以外の欄、hosts が空、
 
-            `expires_ms` が未来の UNIX ミリ秒でない、Idempotency-Key がない）、または EGRESS_INVALID（kanata の検証が拒んだ）。
+            `expires_ms` が未来の UNIX ミリ秒でない、上限があるのに `expires_ms` がないか上限より先、Idempotency-Key がない）、または EGRESS_INVALID（kanata の検証が拒んだ）。
 
             '
         '401':
@@ -1526,12 +1528,14 @@ paths:
       operationId: updateProject
       tags:
       - projects
-      summary: プロジェクトの default_profile を変える
-      description: '変えられるのは `default_profile` だけで、ほかのキーは INVALID_SPEC。
+      summary: プロジェクトの egress の選択肢（default_profile、allowed_profiles、allowed_rulesets）を変える
+      description: '変えられるのは `default_profile`、`allowed_profiles`、`allowed_rulesets` だけで、ほかのキーは INVALID_SPEC。
 
-        `default_profile` を省くと null（なし）を書く：`{}` は既定のプロファイルを外す。
+        本文にある欄だけを変え、省いた欄はそのまま（`{}` は何も変えない）。`default_profile` の null は既定を外す。
 
-        変えても、すでにあるマシンには及ばない。
+        一覧は全体を置き換え、null か空の一覧で空にする。名前は存在する EgressProfile と EgressRuleset に限る（ほかは INVALID_SPEC）。
+
+        egress:grant のないメンバーは、既定の profile と一覧にあるものだけを機械に選べる。変えても、すでにあるマシンには及ばない。
 
         '
       x-towa-scope: projects:admin
@@ -2854,6 +2858,8 @@ components:
       - id
       - name
       - default_profile
+      - allowed_profiles
+      - allowed_rulesets
       - created_ms
       properties:
         id:
@@ -2865,6 +2871,16 @@ components:
           - string
           - 'null'
           description: 作成時にプロファイルを指定しなかった機械の egress に書く EgressProfile の名前。後で変えても既存の機械には及ばない。
+        allowed_profiles:
+          type: array
+          items:
+            type: string
+          description: egress:grant のないメンバーが機械に選べる EgressProfile（default_profile のほかに）。名前順。
+        allowed_rulesets:
+          type: array
+          items:
+            type: string
+          description: egress:grant のないメンバーが機械に足せる EgressRuleset。名前順。
         created_ms:
           type: integer
           format: int64
@@ -2876,7 +2892,23 @@ components:
           type:
           - string
           - 'null'
-          description: EgressProfile の名前か null。省くと null を書く。存在しないプロファイルは INVALID_SPEC。
+          description: EgressProfile の名前か null（既定を外す）。省くと変えない。存在しないプロファイルは INVALID_SPEC。
+        allowed_profiles:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+          maxItems: 100
+          description: EgressProfile の名前の一覧（全体を置き換える。null は空）。省くと変えない。
+        allowed_rulesets:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+          maxItems: 100
+          description: EgressRuleset の名前の一覧（全体を置き換える。null は空）。省くと変えない。
     ProjectMember:
       type: object
       required:

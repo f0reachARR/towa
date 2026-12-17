@@ -492,6 +492,18 @@ CREATE INDEX operations_project ON operations (project, created_ms);
 CREATE INDEX machines_idle ON machines (desired, phase) WHERE idle_suspend_ms IS NOT NULL;
 CREATE INDEX machines_network ON machines (network, forgotten);
 "#,
+    // The egress profiles and rulesets a project's members may choose without egress:grant
+    // (docs/design/egress.md): `kind` is the resource's (`profiles`, `rulesets`). The project's
+    // default profile is allowed besides. None at first: projects made before allow only it.
+    r#"
+CREATE TABLE project_egress_allowed (
+    project TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (project, kind, name)
+);
+CREATE INDEX project_egress_allowed_name ON project_egress_allowed (kind, name);
+"#,
 ];
 
 /// The PostgreSQL advisory lock that migrations hold (any number of its own: "towa" in ASCII).

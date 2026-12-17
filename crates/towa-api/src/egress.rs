@@ -17,6 +17,7 @@ use towa_node_proto::v1::{EgressRulesetRef, MachineEgress};
 use crate::db::{Db, Tx, now_ms};
 use crate::error::{ApiError, ApiResult};
 
+pub(crate) mod allowed;
 mod check;
 pub(crate) mod fields;
 

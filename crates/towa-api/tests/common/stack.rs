@@ -289,6 +289,8 @@ pub struct TestApi {
     pub streams: Arc<std::sync::atomic::AtomicUsize>,
     pub http: reqwest::Client,
     pub token: String,
+    /// `AppState::max_grant_secs` from the next `up`.
+    pub max_grant_secs: Option<u64>,
 }
 
 impl TestApi {
@@ -306,6 +308,7 @@ impl TestApi {
             streams: Default::default(),
             http: reqwest::Client::new(),
             token: token.token,
+            max_grant_secs: None,
         };
         a.up().await;
         a
@@ -323,7 +326,8 @@ impl TestApi {
             })
             .with_broker(test_broker())
             .with_webhooks(test_webhooks())
-            .with_logins(test_logins());
+            .with_logins(test_logins())
+            .with_max_grant_secs(self.max_grant_secs);
         self.streams = state.streams.clone();
         let broker = state.broker.clone();
         let rt = tokio::runtime::Builder::new_multi_thread()

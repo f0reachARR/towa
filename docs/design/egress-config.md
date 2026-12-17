@@ -261,3 +261,5 @@ blocked: not-allowed（当てはまる allow がない）
 - **ruleset を誰が書けるか**：運用者だけにするか、Project の持ち主にも Project 専用の ruleset を書かせるか。書かせる場合は、inject rule を持たない ruleset（allow と deny だけ）に限る。ruleset を書ける者は、シークレットを任意の宛先に送れるためである（kanata の `docs/deployment.md` の「Who may change what」）。
 - **コードで持つか、画面で持つか**：towa の API が唯一の正なので、どちらからも変えられる。両方を許すとリポジトリと実際の設定がずれるので、最初はどちらか一方に決める。
 - **期限つきの許可の上限**：「マシンが消えるまで」を許すか、最長の期限を Project ごとに決めるか。
+
+この三つは 2026-12-10 に決めた（[egress](egress.md#決めたこと)）。許可の上限は、2026-12-17 に、運用者が全体で一つ決める形に改めた。上の「Project の持ち主は選べる profile を決める」は、`allowed_profiles` と `allowed_rulesets` として入れた（[egress](egress.md#api-の資源)）。

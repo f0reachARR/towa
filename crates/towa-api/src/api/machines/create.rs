@@ -225,6 +225,10 @@ async fn prepare(
     }
     let (version, fields) = if egress {
         let (version, fields) = egress_fields(tx, project, req.egress.as_ref()).await?;
+        // A child is bound by its parent's field instead (check_within): never wider.
+        if parent.is_none() {
+            crate::egress::allowed::check_choice(tx, caller, project, &fields, None).await?;
+        }
         (Some(version), Some(fields))
     } else {
         (None, None)

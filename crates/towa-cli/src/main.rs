@@ -223,6 +223,10 @@ async fn project(c: &Client, cmd: ProjectCmd) -> Value {
             &format!("/v1/projects/{project}"),
             json!({"default_profile": if profile.is_empty() { Value::Null } else { json!(profile) }}),
         ).await,
+        ProjectCmd::Allowed { project, profiles, rulesets } => c.patch(
+            &format!("/v1/projects/{project}"),
+            json!({"allowed_profiles": profiles, "allowed_rulesets": rulesets}),
+        ).await,
     }
 }
 

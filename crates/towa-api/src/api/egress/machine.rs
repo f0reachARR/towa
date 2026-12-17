@@ -75,6 +75,9 @@ pub(super) async fn put_machine_egress(
         return Err(ApiError::precondition("the machine is deleted"));
     };
     let before = std::mem::replace(&mut m.fields, fields.clone());
+    // Outside what the project allows needs egress:grant; what the machine has may stay.
+    crate::egress::allowed::check_choice(&mut tx, &caller, &project, &fields, Some(&before))
+        .await?;
     // A personal Credential is bound by its owner only (ADR 5): another member who may change
     // the machine may not add the egress principal's Credentials for them. Bindings already
     // there may stay.

@@ -179,6 +179,15 @@ pub enum ProjectCmd {
         project: String,
         profile: String,
     },
+    /// The egress profiles and rulesets members may choose without egress:grant, besides the
+    /// default profile (each list replaced whole; none given: emptied).
+    Allowed {
+        project: String,
+        #[arg(long = "profile")]
+        profiles: Vec<String>,
+        #[arg(long = "ruleset")]
+        rulesets: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]

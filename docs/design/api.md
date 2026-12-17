@@ -99,15 +99,15 @@ egress の Principal（[ADR 5](../adr/0005-principal-egress.md)）は、作成�
 | スコープ | 行えること | 要る役割 |
 | --- | --- | --- |
 | `machines:read` | Machine、Image、Template、Operation、Event を読む | viewer |
-| `machines:write` | Machine の作成、望む状態の変更、削除。Lease。共有の一覧の変更（段階 2f） | member |
+| `machines:write` | Machine の作成、望む状態の変更、削除。Lease。共有の一覧の変更（段階 2f）。egress の欄では、Project が許す範囲の外を選ぶのに `egress:grant` も要る | member |
 | `machines:exec` | データプレーンのトークンの発行（exec、PTY セッション、ファイル、ポートの転送） | member |
 | `machines:port` | データプレーンのトークンの発行（ポートの転送だけ）。`machines:exec` はこれを含む | member |
 | `images:write` | Image の取り込みと削除、Template の作成と削除 | member |
-| `projects:admin` | Project のメンバーの変更 | admin |
+| `projects:admin` | Project のメンバーの変更。Project の egress の選択肢（既定の profile、メンバーが選べる profile と ruleset の一覧。[egress](egress.md#api-の資源)）の変更 | admin |
 | `tokens:write` | 自分のトークンから狭めたトークンを作る、取り消す | （役割は問わない） |
 | `credentials:read` | 自分の Credential を読む、一覧する。`credentials:write` はこれを含む | （役割は問わない） |
 | `credentials:write` | 自分の Credential を取り消す（段階 1e）。自分の値を送って、自分の Credential を登録する（段階 2a）。マシンの外でのログインを始める（段階 2g。Project で共有するには、その Project の `projects:admin` も要る） | （役割は問わない） |
-| `egress:grant` | マシンへの期限つきの許可の作成と取り消し（段階 1e） | admin |
+| `egress:grant` | マシンへの期限つきの許可の作成と取り消し（段階 1e）。Project が許す範囲の外の profile と ruleset をマシンに選ぶ | admin |
 | `operator` | Node、Principal、Project の作成。egress の資源（secret source、ruleset、profile）の変更と、Credential の登録（段階 1e）。OAuth App の変更（段階 2g） | 運用者 |
 
 `machines:port` は、ポートを転送できてもコマンドを動かせないトークンのためにある（上位層のプレビューの入口などが持つ。[ポートの転送](machine-ops.md#ポートの転送)）。

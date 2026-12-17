@@ -10,6 +10,10 @@ database_url = "sqlite:///var/lib/towa-api/towa.db?mode=rwc"
 # `towa-api keygen /etc/towa-api/data.key`; put the printed public key in
 # each towa-node's data_public_keys.
 data_signing_key_file = "/etc/towa-api/data.key"
+# The longest an egress grant may last, in seconds (docs/design/egress.md): with it, a grant
+# needs an expiry no later than this from now. Unset: no bound, and a grant without an expiry
+# lasts until its machine is deleted.
+# max_grant_secs = 86400
 
 # Egress (stage 1e): what kanata's validation needs to know of the nodes' kanata. Keep it the
 # same as the kanata settings on every node, or towa-api accepts what the nodes refuse.
