@@ -2,9 +2,9 @@
 
 use std::pin::Pin;
 
-use tokio::sync::{broadcast, mpsc};
-use tokio_stream::Stream;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status};
 use towa_node_proto::v1::node_server::{self, NodeServer};
 use towa_node_proto::v1::{
@@ -94,42 +94,23 @@ impl node_server::Node for NodeService {
 
     type WatchStream = EventStream;
 
+    /// The events after the revision, then the live ones, read by the response itself (no task
+    /// per watcher). A watcher that falls behind the live stream ends with REVISION_EXPIRED.
     async fn watch(&self, req: Request<WatchRequest>) -> Result<Response<EventStream>, Status> {
         let sub = self.node.subscribe(req.into_inner().from_revision)?;
-        let (tx, rx) = mpsc::channel(64);
-        tokio::spawn(async move {
-            let mut last = 0;
-            for ev in sub.backlog {
-                last = ev.revision;
-                if tx.send(Ok(ev)).await.is_err() {
-                    return;
-                }
-            }
-            let mut live = sub.live;
-            loop {
-                match live.recv().await {
-                    Ok(ev) if ev.revision <= last => continue,
-                    Ok(ev) => {
-                        last = ev.revision;
-                        if tx.send(Ok(ev)).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // The watcher fell behind: it must start again from GetState.
-                        let status = ErrorDetail::new(
-                            ErrorKind::RevisionExpired,
-                            "the watcher fell behind; start again from GetState",
-                        )
-                        .into();
-                        let _ = tx.send(Err(status)).await;
-                        return;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return,
-                }
-            }
+        let last = sub.backlog.last().map_or(0, |e| e.revision);
+        let backlog = tokio_stream::iter(sub.backlog).map(|ev| Ok(Event::clone(&ev)));
+        let live = BroadcastStream::new(sub.live).filter_map(move |r| match r {
+            Ok(ev) if ev.revision <= last => None,
+            Ok(ev) => Some(Ok(Event::clone(&ev))),
+            Err(BroadcastStreamRecvError::Lagged(_)) => Some(Err(ErrorDetail::new(
+                ErrorKind::RevisionExpired,
+                "the watcher fell behind; start again from GetState",
+            )
+            .into())),
         });
-        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        // tonic ends the response at its first error: nothing goes after it.
+        Ok(Response::new(Box::pin(backlog.chain(live))))
     }
 
     async fn start_operation(
