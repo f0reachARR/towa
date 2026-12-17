@@ -57,13 +57,7 @@ pub(super) async fn denials_loop(
 }
 
 fn node_has_egress(hello: Option<String>) -> bool {
-    hello
-        .and_then(|h| serde_json::from_str::<Value>(&h).ok())
-        .is_some_and(|h| {
-            h["capabilities"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|c| c == towa_node_proto::capability::EGRESS))
-        })
+    crate::hello::Hello::parse(hello.as_deref()).has_cap(towa_node_proto::capability::EGRESS)
 }
 
 async fn denials_session(

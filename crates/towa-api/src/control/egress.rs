@@ -28,14 +28,8 @@ pub(super) async fn sync(
         .bind(node)
         .fetch_one(&db.pool)
         .await?;
-    let hello: Value = row
-        .get::<Option<String>, _>(0)
-        .and_then(|h| serde_json::from_str(&h).ok())
-        .unwrap_or(Value::Null);
-    let has_egress = hello["capabilities"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|c| c == towa_node_proto::capability::EGRESS));
-    if !has_egress {
+    let hello = crate::hello::Hello::parse(row.get::<Option<String>, _>(0).as_deref());
+    if !hello.has_cap(towa_node_proto::capability::EGRESS) {
         return Ok(());
     }
     let status = view

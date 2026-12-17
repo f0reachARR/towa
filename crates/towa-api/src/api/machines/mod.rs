@@ -236,7 +236,7 @@ async fn apply(
             return Err(not_changed(&mut tx, id).await?);
         }
         if want == Desired::Deleted {
-            end_own_token(&mut tx, id).await?;
+            end_own_token(&mut tx, id, true).await?;
         }
         emit(
             &mut tx,
@@ -353,11 +353,17 @@ async fn not_changed(tx: &mut Tx<'_>, id: &str) -> ApiResult<ApiError> {
     ))
 }
 
-/// Its own token goes with it, and with the token what it could reach (ADR 6); so do the
-/// tokens of every machine below it, made with its authority, at once: their own deletion
-/// follows after this commits and may fail (an image being committed from one).
-async fn end_own_token(tx: &mut Tx<'_>, id: &str) -> ApiResult<()> {
-    crate::auth::end_machine_principal(tx, id, true).await?;
+/// Its own token goes with it, and with the token what it could reach (ADR 6). With `lineage`
+/// (the API's deletion), so do the tokens of every machine below it, made with its authority,
+/// at once: their own deletion follows after this commits and may fail (an image being
+/// committed from one). Without (the sweep of machines whose ancestor went,
+/// crate::control::lineage), only its own: the ancestor's deletion ended the line's already.
+pub(crate) async fn end_own_token(
+    tx: &mut Tx<'_>,
+    id: &str,
+    lineage: bool,
+) -> Result<(), sqlx::Error> {
+    crate::auth::end_machine_principal(tx, id, lineage).await?;
     sqlx::query("DELETE FROM credential_values WHERE credential IN (SELECT id FROM credentials WHERE machine = $1)")
         .bind(id)
         .execute(&mut **tx)

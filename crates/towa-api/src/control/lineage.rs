@@ -4,7 +4,7 @@
 use serde_json::json;
 use sqlx::Row;
 
-use crate::db::{Db, Tx, now_ms};
+use crate::db::{Db, now_ms};
 use crate::events::{Actor, EventKind, emit};
 use crate::states;
 
@@ -14,18 +14,10 @@ use crate::states;
 /// what the token reached ended. The number declared.
 pub async fn delete_orphans(db: &Db) -> anyhow::Result<usize> {
     // Up from the children still wanted, so that the sweep reads the live machines only.
-    let rows = sqlx::query(
-        "WITH RECURSIVE up(id, anc) AS ( \
-             SELECT id, parent FROM machines WHERE parent IS NOT NULL AND forgotten = 0 AND desired <> $1 \
-             UNION ALL \
-             SELECT up.id, m.parent FROM up JOIN machines m ON m.id = up.anc WHERE m.parent IS NOT NULL \
-         ) \
-         SELECT up.id, MIN(up.anc) FROM up JOIN machines a ON a.id = up.anc \
-         WHERE a.desired = $1 OR a.forgotten = 1 GROUP BY up.id",
-    )
-    .bind(states::Desired::Deleted.as_str())
-    .fetch_all(&db.pool)
-    .await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(crate::tree::orphans("$1")))
+        .bind(states::Desired::Deleted.as_str())
+        .fetch_all(&db.pool)
+        .await?;
     let mut done = 0;
     for r in rows {
         let (id, ancestor): (String, String) = (r.get(0), r.get(1));
@@ -67,7 +59,7 @@ async fn delete_one(db: &Db, id: &str, ancestor: &str) -> anyhow::Result<bool> {
         // Changed meanwhile, or an image is being committed from it: the next sweep.
         return Ok(false);
     }
-    end_own_token(&mut tx, id).await?;
+    crate::api::machines::end_own_token(&mut tx, id, false).await?;
     emit(
         &mut tx,
         Some(&project),
@@ -81,21 +73,4 @@ async fn delete_one(db: &Db, id: &str, ancestor: &str) -> anyhow::Result<bool> {
     tx.commit().await?;
     tracing::info!(machine = id, ancestor, "deleted with its ancestor");
     Ok(true)
-}
-
-/// Its own token goes with it, and with the token what it could reach (ADR 6), as the API's
-/// deletion does.
-async fn end_own_token(tx: &mut Tx<'_>, id: &str) -> anyhow::Result<()> {
-    crate::auth::end_machine_principal(tx, id, false).await?;
-    sqlx::query(
-        "DELETE FROM credential_values WHERE credential IN (SELECT id FROM credentials WHERE machine = $1)",
-    )
-    .bind(id)
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query("UPDATE credentials SET revoked = 1 WHERE machine = $1")
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
 }

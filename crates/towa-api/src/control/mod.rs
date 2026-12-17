@@ -512,13 +512,7 @@ async fn node_reports(db: &Db, node: String, cap: &str) -> anyhow::Result<bool> 
         .fetch_optional(&db.pool)
         .await?
         .and_then(|r| r.get(0));
-    Ok(hello
-        .and_then(|h| serde_json::from_str::<Value>(&h).ok())
-        .is_some_and(|h| {
-            h["capabilities"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|c| c == cap))
-        }))
+    Ok(crate::hello::Hello::parse(hello.as_deref()).has_cap(cap))
 }
 
 fn error_json(e: &ErrorDetail) -> Value {

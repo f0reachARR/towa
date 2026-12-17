@@ -22,6 +22,22 @@ pub fn below(p: &str) -> String {
     )
 }
 
+/// Every machine still wanted (not deleted, not forgotten) one of whose ancestors is deleted
+/// (the placeholder `deleted` names `Desired::Deleted`) or forgotten, with that ancestor (the
+/// least ID among them), as a query of two columns. Up from the children still wanted, so that
+/// it reads the live machines only.
+pub fn orphans(deleted: &str) -> String {
+    format!(
+        "WITH RECURSIVE up(id, anc) AS ( \
+             SELECT id, parent FROM machines WHERE parent IS NOT NULL AND forgotten = 0 AND desired <> {deleted} \
+             UNION ALL \
+             SELECT up.id, m.parent FROM up JOIN machines m ON m.id = up.anc WHERE m.parent IS NOT NULL \
+         ) \
+         SELECT up.id, MIN(up.anc) FROM up JOIN machines a ON a.id = up.anc \
+         WHERE a.desired = {deleted} OR a.forgotten = 1 GROUP BY up.id"
+    )
+}
+
 /// Whether `id` was made by `ancestor`, or by a machine it made, and so on (at most
 /// `MAX_DEPTH` lines up).
 pub async fn descends<'c, E>(conn: E, ancestor: &str, id: &str) -> Result<bool, sqlx::Error>
