@@ -207,35 +207,31 @@ async fn create_token(
     Ok(Reply(StatusCode::CREATED, json!(t)))
 }
 
-/// The caller's token and those made from it.
+/// The caller's token and those made from it, in one query.
 async fn list_tokens(State(s): State<AppState>, caller: Caller) -> ApiResult<Json> {
-    let mut out = vec![];
-    let mut frontier = vec![caller.token.clone()];
-    while let Some(t) = frontier.pop() {
-        let r = sqlx::query(
-            "SELECT id, holder, scopes, projects, expires_ms, revoked, description, created_ms FROM tokens WHERE id = $1",
-        )
-        .bind(&t)
-        .fetch_one(&s.db.pool)
-        .await?;
-        out.push(json!({
-            "id": r.get::<String, _>("id"),
-            "holder": r.get::<String, _>("holder"),
-            "scopes": serde_json::from_str::<Value>(&r.get::<String, _>("scopes")).unwrap_or(Value::Null),
-            "projects": r.get::<Option<String>, _>("projects").and_then(|p| serde_json::from_str::<Value>(&p).ok()),
-            "expires_ms": r.get::<Option<i64>, _>("expires_ms"),
-            "revoked": r.get::<i64, _>("revoked") != 0,
-            "description": r.get::<String, _>("description"),
-            "created_ms": r.get::<i64, _>("created_ms"),
-        }));
-        for c in sqlx::query("SELECT id FROM tokens WHERE parent = $1")
-            .bind(&t)
-            .fetch_all(&s.db.pool)
-            .await?
-        {
-            frontier.push(c.get(0));
-        }
-    }
+    let rows = sqlx::query(
+        "WITH RECURSIVE d(id) AS (SELECT CAST($1 AS TEXT) UNION SELECT t.id FROM tokens t JOIN d ON t.parent = d.id) \
+         SELECT id, holder, scopes, projects, expires_ms, revoked, description, created_ms FROM tokens \
+         WHERE id IN (SELECT id FROM d) ORDER BY created_ms, id",
+    )
+    .bind(&caller.token)
+    .fetch_all(&s.db.pool)
+    .await?;
+    let out: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<String, _>("id"),
+                "holder": r.get::<String, _>("holder"),
+                "scopes": serde_json::from_str::<Value>(&r.get::<String, _>("scopes")).unwrap_or(Value::Null),
+                "projects": r.get::<Option<String>, _>("projects").and_then(|p| serde_json::from_str::<Value>(&p).ok()),
+                "expires_ms": r.get::<Option<i64>, _>("expires_ms"),
+                "revoked": r.get::<i64, _>("revoked") != 0,
+                "description": r.get::<String, _>("description"),
+                "created_ms": r.get::<i64, _>("created_ms"),
+            })
+        })
+        .collect();
     Ok(axum::Json(json!({"tokens": out})))
 }
 

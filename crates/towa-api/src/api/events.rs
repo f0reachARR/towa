@@ -64,13 +64,10 @@ async fn filter(db: &Db, caller: &Caller, only: Option<&str>) -> ApiResult<Filte
         Some(m) => {
             global = false;
             all = false;
-            let rows = sqlx::query(
-                "WITH RECURSIVE d(id) AS (SELECT id FROM machines WHERE parent = $1 \
-                 UNION SELECT m.id FROM machines m JOIN d ON m.parent = d.id) SELECT id FROM d",
-            )
-            .bind(m)
-            .fetch_all(&db.pool)
-            .await?;
+            let rows = sqlx::query(sqlx::AssertSqlSafe(crate::tree::below("$1")))
+                .bind(m)
+                .fetch_all(&db.pool)
+                .await?;
             let mut set: BTreeSet<String> = rows.iter().map(|r| r.get(0)).collect();
             set.insert(m.clone());
             Some(set)
@@ -85,6 +82,20 @@ async fn filter(db: &Db, caller: &Caller, only: Option<&str>) -> ApiResult<Filte
 }
 
 impl Filter {
+    /// What `allows` says from the event's columns, before its data is read: false if it
+    /// would say false.
+    fn may_allow(&self, project: Option<&str>, kind: &str, subject: &str) -> bool {
+        let reachable = match project {
+            Some(p) => self.all || self.projects.contains(p),
+            None => self.global,
+        };
+        reachable
+            && self
+                .lineage
+                .as_ref()
+                .is_none_or(|l| kind == EventKind::MachineCreated.as_str() || l.contains(subject))
+    }
+
     fn allows(&mut self, e: &Event) -> bool {
         let reachable = match &e.project {
             Some(p) => self.all || self.projects.contains(p),
@@ -107,8 +118,62 @@ impl Filter {
     }
 }
 
-/// Beyond this many machines in a line, its events are picked here from the whole log.
-const MAX_LINEAGE_BINDS: usize = 1000;
+/// Beyond this many machines in a line, or projects, the events are picked here from the
+/// whole log rather than by the database.
+const MAX_BINDS: usize = 1000;
+
+/// The query for the next events the filter may allow after the cursor (`$1`), and the values
+/// of its other placeholders: the database picks the caller's projects (and the events of no
+/// project, for an operator), a machine's token's line (and every creation, by which it grows),
+/// and with `member` the changes of that principal's membership, whatever their project (the
+/// filter is made again at one).
+fn select(f: &Filter, member: Option<&str>) -> (String, Vec<String>) {
+    let mut binds: Vec<String> = vec![];
+    let mut mark = |v: &str| {
+        binds.push(v.to_owned());
+        format!("${}", binds.len() + 1)
+    };
+    let mut any: Vec<String> = vec![];
+    match f.lineage.as_ref().filter(|l| l.len() <= MAX_BINDS) {
+        Some(lineage) => {
+            let created = mark(EventKind::MachineCreated.as_str());
+            let marks: Vec<String> = lineage.iter().map(|m| mark(m)).collect();
+            any.push(format!(
+                "kind = {created} OR subject IN ({})",
+                marks.join(", ")
+            ));
+        }
+        None if f.all || f.lineage.is_some() || f.projects.len() > MAX_BINDS => {
+            any.push("1 = 1".into());
+        }
+        None => {
+            if !f.projects.is_empty() {
+                let marks: Vec<String> = f.projects.iter().map(|p| mark(p)).collect();
+                any.push(format!("project IN ({})", marks.join(", ")));
+            }
+            if f.global {
+                any.push("project IS NULL".into());
+            }
+        }
+    }
+    if let Some(who) = member {
+        let (who, set, removed) = (
+            mark(who),
+            mark(EventKind::ProjectMemberSet.as_str()),
+            mark(EventKind::ProjectMemberRemoved.as_str()),
+        );
+        any.push(format!("subject = {who} AND kind IN ({set}, {removed})"));
+    }
+    if any.is_empty() {
+        any.push("1 = 0".into());
+    }
+    // Only the fixed fragments above, with placeholders for every value.
+    let sql = format!(
+        "SELECT * FROM events WHERE seq > $1 AND (({})) ORDER BY seq LIMIT 500",
+        any.join(") OR (")
+    );
+    (sql, binds)
+}
 
 /// Up to `limit` readable events after `after`. With `member`, stops
 /// before a change of that principal's membership after `refreshed` (the
@@ -125,43 +190,36 @@ async fn page(
     let mut cursor = after;
     // Unreadable events are skipped; read on until enough or the end.
     loop {
-        // A machine's token reads a few machines' events: the database picks them (and every
-        // creation, by which its line grows) rather than this reading the whole log.
-        let rows = match f.lineage.as_ref().filter(|l| l.len() <= MAX_LINEAGE_BINDS) {
-            Some(lineage) => {
-                let marks: Vec<String> =
-                    (0..lineage.len()).map(|i| format!("${}", i + 3)).collect();
-                let sql = format!(
-                    "SELECT * FROM events WHERE seq > $1 AND (kind = $2 OR subject IN ({})) ORDER BY seq LIMIT 500",
-                    marks.join(", ")
-                );
-                let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
-                    .bind(cursor)
-                    .bind(EventKind::MachineCreated.as_str());
-                for m in lineage {
-                    q = q.bind(m);
-                }
-                q.fetch_all(&db.pool).await?
-            }
-            None => {
-                sqlx::query("SELECT * FROM events WHERE seq > $1 ORDER BY seq LIMIT 500")
-                    .bind(cursor)
-                    .fetch_all(&db.pool)
-                    .await?
-            }
-        };
+        let (sql, binds) = select(f, member.map(|m| m.0));
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(cursor);
+        for b in &binds {
+            q = q.bind(b);
+        }
+        let rows = q.fetch_all(&db.pool).await?;
         let end = rows.len() < 500;
         for r in &rows {
-            let e = from_row(r);
+            let (seq, kind, subject): (i64, String, String) =
+                (r.get("seq"), r.get("kind"), r.get("subject"));
             if let Some((who, refreshed)) = member
-                && e.seq > refreshed
-                && e.subject == who
-                && (e.kind == EventKind::ProjectMemberSet.as_str()
-                    || e.kind == EventKind::ProjectMemberRemoved.as_str())
+                && seq > refreshed
+                && subject == who
+                && (kind == EventKind::ProjectMemberSet.as_str()
+                    || kind == EventKind::ProjectMemberRemoved.as_str())
             {
-                return Ok((out, cursor, true));
+                // Every event before the change was judged by the filter as it was, those the
+                // database left out too.
+                return Ok((out, cursor.max(seq - 1), true));
             }
-            cursor = e.seq;
+            cursor = seq;
+            // The data is read only for what may pass.
+            if !f.may_allow(
+                r.get::<Option<String>, _>("project").as_deref(),
+                &kind,
+                &subject,
+            ) {
+                continue;
+            }
+            let e = from_row(r);
             if f.allows(&e) {
                 out.push(e);
                 if out.len() >= limit {
@@ -294,16 +352,12 @@ async fn stream(
                 refreshed = cursor + 1;
                 continue;
             }
+            // The filter is made again only at a change of membership, which the database
+            // picks whatever its project (`select`).
             if checked.elapsed() > Duration::from_secs(10) {
                 checked = tokio::time::Instant::now();
                 if !still_valid(&db, &caller).await {
                     return;
-                }
-                // Membership may have changed (a project joined shows within
-                // this period).
-                match filter(&db, &caller.fresh(), only.as_deref()).await {
-                    Ok(nf) => f = nf,
-                    Err(_) => return,
                 }
             }
             // Another towa-api process writes without waking this one: read

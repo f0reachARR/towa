@@ -75,16 +75,26 @@ async fn create(
 
 async fn list(State(s): State<AppState>, caller: Caller) -> ApiResult<axum::Json<Value>> {
     caller.require_scope(Scope::MachinesRead)?;
-    let mut out = vec![];
-    for id in caller.visible_projects(&s.db).await? {
-        if let Some(r) = sqlx::query("SELECT id, name FROM projects WHERE id = $1")
-            .bind(&id)
-            .fetch_optional(&s.db.pool)
+    // What `Caller::visible_projects` gives, with the names, in one query.
+    let rows = if caller.has_every_role() {
+        sqlx::query("SELECT id, name FROM projects ORDER BY created_ms")
+            .fetch_all(&s.db.pool)
             .await?
-        {
-            out.push(json!({"id": r.get::<String, _>("id"), "name": r.get::<String, _>("name")}));
-        }
-    }
+    } else {
+        sqlx::query(
+            "SELECT p.id, p.name FROM projects p JOIN members m ON m.project = p.id \
+             WHERE m.principal = $1 ORDER BY p.created_ms",
+        )
+        .bind(&caller.authority)
+        .fetch_all(&s.db.pool)
+        .await?
+    };
+    let out: Vec<Value> = rows
+        .iter()
+        .map(|r| (r.get::<String, _>("id"), r.get::<String, _>("name")))
+        .filter(|(id, _)| caller.reaches(Some(id)))
+        .map(|(id, name)| json!({"id": id, "name": name}))
+        .collect();
     Ok(axum::Json(json!({"projects": out})))
 }
 

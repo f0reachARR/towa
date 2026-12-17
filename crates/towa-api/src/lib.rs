@@ -15,5 +15,6 @@ pub mod sharing;
 pub mod source_api;
 pub mod states;
 pub mod tls;
+pub mod tree;
 pub mod vault;
 pub mod webhooks;

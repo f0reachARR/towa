@@ -14,7 +14,6 @@ use serde_json::Value;
 use sqlx::Row;
 use sqlx::any::AnyRow;
 
-use crate::api::machines::MAX_DEPTH;
 use crate::auth::{Caller, PrincipalKind};
 use crate::db::Tx;
 use crate::error::{ApiError, ApiResult};
@@ -87,22 +86,13 @@ pub fn operates(caller: &Caller, egress_principal: &str, list: &[String]) -> boo
 /// The root of a machine's tree: its ancestor without a parent (itself if it has none).
 /// The depth of a tree is bounded (`MAX_DEPTH`); a longer walk is refused.
 pub async fn root_of(tx: &mut Tx<'_>, id: &str) -> ApiResult<String> {
-    let mut cur = id.to_owned();
-    for _ in 0..=MAX_DEPTH {
-        let parent: Option<String> = sqlx::query("SELECT parent FROM machines WHERE id = $1")
-            .bind(&cur)
-            .fetch_optional(&mut **tx)
-            .await?
-            .ok_or_else(|| ApiError::not_found("machine"))?
-            .get(0);
-        match parent {
-            Some(p) => cur = p,
-            None => return Ok(cur),
-        }
+    match crate::tree::root(&mut **tx, id).await? {
+        None => Err(ApiError::not_found("machine")),
+        Some(Some(root)) => Ok(root),
+        Some(None) => Err(ApiError::internal(
+            "a line of machines deeper than any spawn policy allows",
+        )),
     }
-    Err(ApiError::internal(
-        "a line of machines deeper than any spawn policy allows",
-    ))
 }
 
 /// Locks the root's row and reads its list. In every transaction that reads a tree's list to

@@ -127,22 +127,28 @@ async fn list(
     Path(p): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
     let project = project(&s.db, &caller, &p, Scope::MachinesRead).await?;
-    let rows = sqlx::query(
-        "SELECT * FROM machines WHERE project = $1 AND forgotten = 0 ORDER BY created_ms",
-    )
-    .bind(&project)
-    .fetch_all(&s.db.pool)
-    .await?;
-    let mut out = Vec::new();
-    for r in &rows {
-        // A machine's token sees the machines it made and theirs.
-        if let Some(me) = &caller.machine
-            && !descends(&s.db, me, &r.get::<String, _>("id")).await?
-        {
-            continue;
+    let rows = match &caller.machine {
+        None => {
+            sqlx::query(
+                "SELECT * FROM machines WHERE project = $1 AND forgotten = 0 ORDER BY created_ms",
+            )
+            .bind(&project)
+            .fetch_all(&s.db.pool)
+            .await?
         }
-        out.push(machine_json(r));
-    }
+        // A machine's token sees the machines it made and theirs.
+        Some(me) => {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT * FROM machines WHERE project = $1 AND forgotten = 0 AND id IN ({}) ORDER BY created_ms",
+                crate::tree::below("$2")
+            )))
+            .bind(&project)
+            .bind(me)
+            .fetch_all(&s.db.pool)
+            .await?
+        }
+    };
+    let out: Vec<Value> = rows.iter().map(machine_json).collect();
     Ok(axum::Json(json!({"machines": out})))
 }
 
