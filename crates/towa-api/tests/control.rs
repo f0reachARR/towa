@@ -754,6 +754,7 @@ async fn a_refused_declaration_is_kept_apart_and_cleared() {
             .wait("refused", &path, |m| !m["declaration_error"].is_null())
             .await;
         assert_eq!(v["declaration_error"]["kind"], "UNSUPPORTED", "{name}: {v}");
+        assert_eq!(v["declaration_rejected"], true, "{name}: {v}");
         assert!(v["observed"]["error"].is_null(), "{name}: {v}");
         assert_eq!(v["observed"]["phase"], "running", "{name}");
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
@@ -778,6 +779,11 @@ async fn a_refused_declaration_is_kept_apart_and_cleared() {
             observed(m, "stopped", 3) && m["declaration_error"].is_null()
         })
         .await;
+        let v = api.get(&path).await;
+        assert_eq!(
+            v["declaration_rejected"], false,
+            "{name}: a new declaration: {v}"
+        );
 
         // An error left behind for a declaration the node has.
         api.down().await;

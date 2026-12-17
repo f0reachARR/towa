@@ -173,10 +173,20 @@ async fn serve_vsock(router: Router, port: u32) -> Result<(), tonic::transport::
 async fn serve_unix(router: Router, path: String) -> Result<(), tonic::transport::Error> {
     let _ = std::fs::remove_file(&path);
     let listener = tokio::net::UnixListener::bind(&path).expect("bind the unix socket");
+    private(&path);
     tracing::info!(path, "listening on a unix socket");
     router
         .serve_with_incoming(UnixListenerStream::new(listener))
         .await
+}
+
+/// The socket at `path` for its owner only, whatever the umask: anyone who reaches the guest
+/// protocol or the control socket acts as root in the machine.
+fn private(path: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        tracing::error!(error = %e, path, "making the socket private");
+    }
 }
 
 /// What the control socket asks of the server loop, with where to answer.
@@ -221,7 +231,10 @@ async fn bind(path: &str) -> tokio::net::UnixListener {
     // Not given up on: as PID 1, the agent ending would end the machine.
     loop {
         match tokio::net::UnixListener::bind(path) {
-            Ok(l) => break l,
+            Ok(l) => {
+                private(path);
+                break l;
+            }
             Err(e) => {
                 tracing::error!(error = %e, path, "binding the unix socket; trying again");
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -282,7 +295,10 @@ async fn until_restore(rx: &mut mpsc::Receiver<Control>) -> Option<oneshot::Send
 async fn control(tx: mpsc::Sender<Control>) {
     let _ = std::fs::remove_file(CONTROL_SOCKET);
     let listener = match tokio::net::UnixListener::bind(CONTROL_SOCKET) {
-        Ok(l) => l,
+        Ok(l) => {
+            private(CONTROL_SOCKET);
+            l
+        }
         Err(e) => {
             tracing::warn!(error = %e, "no control socket: checkpoints will fail");
             return;

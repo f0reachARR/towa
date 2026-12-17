@@ -2026,7 +2026,6 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
- "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
@@ -3189,13 +3188,26 @@ name = "towa-cli"
 version = "0.0.0"
 dependencies = [
  "clap",
- "getrandom 0.4.4",
  "libc",
- "reqwest",
  "serde_json",
  "tokio",
  "tokio-stream",
  "toml",
+ "tonic",
+ "towa-client",
+ "towa-node-proto",
+]
+
+[[package]]
+name = "towa-client"
+version = "0.0.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
  "tonic",
  "towa-node-proto",
 ]
@@ -3235,8 +3247,6 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.23.1",
- "getrandom 0.4.4",
- "hex",
  "http",
  "reqwest",
  "rmcp",
@@ -3244,9 +3254,9 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tokio-stream",
  "toml",
  "tonic",
+ "towa-client",
  "towa-node-proto",
  "tracing",
  "tracing-subscriber",

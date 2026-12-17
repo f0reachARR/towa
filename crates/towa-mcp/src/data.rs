@@ -2,65 +2,90 @@
 //! client's token (docs/design/machine-ops.md). Unlike the CLI, nothing here is interactive:
 //! an exec is run until it exits or a time passes, and its output is kept up to a size.
 
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
+use towa_client::data::{self as client, Access, Header, Listed, WriteError, status_text};
 use towa_node_proto::v1::data_client::DataClient;
 use towa_node_proto::v1::{
-    CloseStdin, ErrorDetail, ExecAttach, ExecInfo, ExecRequest, ExecStart, ExecState,
-    ListExecsRequest, OutputStream, ReadFileRequest, WriteFileHeader, WriteFileRequest, exec_exit,
-    exec_request, exec_response, write_file_request,
+    CloseStdin, ExecRequest, ExecState, OutputStream, exec_exit, exec_request, exec_response,
 };
-
-/// What `POST /v1/machines/{id}/connect` answered.
-pub struct Access {
-    pub endpoint: String,
-    pub token: String,
-}
-
-fn status(s: tonic::Status) -> String {
-    match ErrorDetail::from_status(&s) {
-        Some(d) => format!("{:?}: {}", d.kind(), d.message),
-        None => s.message().to_owned(),
-    }
-}
 
 /// How long reaching the node, and a call's first answer, may take: a node that does not
 /// answer does not hold a tool past its wait.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-async fn client(a: &Access) -> Result<DataClient<Channel>, String> {
-    let ch = tonic::transport::Endpoint::from_shared(a.endpoint.clone())
-        .map_err(|e| format!("the node's data plane at {}: {e}", a.endpoint))?
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(Duration::from_secs(super::MAX_WAIT_SECS) + CONNECT_TIMEOUT)
-        .connect()
-        .await
-        .map_err(|e| format!("the node's data plane at {}: {e}", a.endpoint))?;
-    Ok(DataClient::new(ch))
-}
+/// The most nodes whose connections are kept; past it, all are let go and made again.
+const MAX_CHANNELS: usize = 64;
 
-async fn bounded<T>(
-    what: &str,
-    f: impl std::future::Future<Output = Result<T, tonic::Status>>,
-) -> Result<T, String> {
-    match tokio::time::timeout(CONNECT_TIMEOUT, f).await {
-        Ok(r) => r.map_err(status),
-        Err(_) => Err(format!("the node did not answer {what} in time")),
+/// How often a kept connection is pinged, and how long its answer may take.
+const KEEPALIVE: Duration = Duration::from_secs(30);
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One HTTP/2 connection per node, shared by the tool calls (a Channel reconnects by itself).
+/// Only the connections: the data plane tokens are asked for at every call (mcp.md).
+#[derive(Clone, Default)]
+pub struct Channels(Arc<Mutex<HashMap<String, Channel>>>);
+
+impl Channels {
+    async fn client(&self, a: &Access) -> Result<DataClient<Channel>, String> {
+        let kept = self.0.lock().unwrap().get(&a.endpoint).cloned();
+        if let Some(ch) = kept {
+            return Ok(DataClient::new(ch));
+        }
+        let ch = tonic::transport::Endpoint::from_shared(a.endpoint.clone())
+            .map_err(|e| format!("the node's data plane at {}: {e}", a.endpoint))?
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(Duration::from_secs(super::MAX_WAIT_SECS) + CONNECT_TIMEOUT)
+            // A kept connection whose node went away without closing it (a node restarted,
+            // a NAT entry gone) is found out in seconds, not when TCP gives up.
+            .http2_keep_alive_interval(KEEPALIVE)
+            .keep_alive_timeout(KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true)
+            .tcp_keepalive(Some(KEEPALIVE))
+            .connect()
+            .await
+            .map_err(|e| format!("the node's data plane at {}: {e}", a.endpoint))?;
+        let mut kept = self.0.lock().unwrap();
+        if kept.len() >= MAX_CHANNELS {
+            kept.clear();
+        }
+        kept.insert(a.endpoint.clone(), ch.clone());
+        Ok(DataClient::new(ch))
     }
-}
 
-fn authorized<T>(a: &Access, msg: T) -> Result<tonic::Request<T>, String> {
-    let mut req = tonic::Request::new(msg);
-    req.metadata_mut().insert(
-        "authorization",
-        format!("Bearer {}", a.token)
-            .parse()
-            .map_err(|_| "a data plane token that is not ASCII".to_owned())?,
-    );
-    Ok(req)
+    /// Lets the node's connection go, to be made again at the next call: it did not answer,
+    /// or the transport failed.
+    fn forget(&self, a: &Access) {
+        self.0.lock().unwrap().remove(&a.endpoint);
+    }
+
+    /// The text of a call's failure; a failure of the connection lets it go.
+    fn failed(&self, a: &Access, s: &tonic::Status) -> String {
+        if s.code() == tonic::Code::Unavailable {
+            self.forget(a);
+        }
+        status_text(s)
+    }
+
+    /// `f`'s answer if it comes in time; a node that does not answer has its connection let go.
+    async fn bounded<T>(
+        &self,
+        a: &Access,
+        what: &str,
+        f: impl std::future::Future<Output = Result<T, tonic::Status>>,
+    ) -> Result<T, String> {
+        match tokio::time::timeout(CONNECT_TIMEOUT, f).await {
+            Ok(r) => r.map_err(|s| self.failed(a, &s)),
+            Err(_) => {
+                self.forget(a);
+                Err(format!("the node did not answer {what} in time"))
+            }
+        }
+    }
 }
 
 /// One output stream as kept: its last `limit` bytes.
@@ -74,7 +99,7 @@ pub struct Stream {
     /// last ones, or gone from the machine's buffer before they were read.
     pub omitted: u64,
     #[serde(skip)]
-    buf: Vec<u8>,
+    buf: VecDeque<u8>,
     #[serde(skip)]
     from: u64,
 }
@@ -88,18 +113,23 @@ impl Stream {
         }
     }
 
+    /// The bytes at `offset` (from the guest: arithmetic on it saturates). The oldest go from
+    /// the front of the ring, not by moving the rest.
     fn push(&mut self, offset: u64, data: &[u8], limit: usize) {
-        self.buf.extend_from_slice(data);
-        self.offset = self.offset.max(offset + data.len() as u64);
-        if self.buf.len() > limit {
-            let cut = self.buf.len() - limit;
-            self.buf.drain(..cut);
-        }
-        self.omitted = self.offset - self.from - self.buf.len() as u64;
+        let end = offset.saturating_add(data.len() as u64);
+        let data = &data[data.len().saturating_sub(limit)..];
+        let excess = (self.buf.len() + data.len()).saturating_sub(limit);
+        self.buf.drain(..excess);
+        self.buf.extend(data);
+        self.offset = self.offset.max(end);
+        self.omitted = self
+            .offset
+            .saturating_sub(self.from)
+            .saturating_sub(self.buf.len() as u64);
     }
 
     fn finish(&mut self) {
-        self.text = String::from_utf8_lossy(&self.buf).into_owned();
+        self.text = String::from_utf8_lossy(self.buf.make_contiguous()).into_owned();
     }
 }
 
@@ -122,7 +152,7 @@ pub struct ExecReport {
 
 pub struct Run {
     pub argv: Vec<String>,
-    pub env: std::collections::HashMap<String, String>,
+    pub env: HashMap<String, String>,
     pub cwd: String,
     pub user: String,
     pub stdin: Option<Vec<u8>>,
@@ -132,19 +162,17 @@ pub struct Run {
 /// passes; an exec left running goes on in the machine. The wait starts once the exec is
 /// known, so that a short one never loses its ID.
 pub async fn exec(
+    ch: &Channels,
     a: &Access,
-    machine: &str,
     start: Result<Run, (String, u64, u64)>,
     wait: Duration,
     limit: usize,
 ) -> Result<ExecReport, String> {
-    let mut c = client(a).await?;
-    let (tx, rx) = tokio::sync::mpsc::channel(8);
-    let (mut exec_id, mut out, mut err, first, input) = opening(machine, start);
-    tx.send(ExecRequest { msg: Some(first) }).await.ok();
-    let mut responses = bounded("the exec", c.exec(authorized(a, ReceiverStream::new(rx))?))
-        .await?
-        .into_inner();
+    let mut c = ch.client(a).await?;
+    let (mut exec_id, mut out, mut err, first, input) = opening(&a.machine, start);
+    let (tx, mut responses) = ch
+        .bounded(a, "the exec", client::open_exec(&mut c, &a.token, first, 8))
+        .await?;
     // Standard input after the call is open, so that more than the channel holds still goes.
     let feeder = tokio::spawn(feed(tx, input));
     let (mut exit_code, mut signal, mut error) = (None, None, None);
@@ -164,7 +192,7 @@ pub async fn exec(
         let m = match m {
             Ok(m) => m,
             Err(e) => {
-                error = Some(status(e));
+                error = Some(ch.failed(a, &e));
                 break;
             }
         };
@@ -215,70 +243,23 @@ pub async fn exec(
     })
 }
 
-/// One exec as list_execs tells it.
-#[derive(Serialize)]
-pub struct Listed {
-    pub exec_id: String,
-    /// At most 4 KiB of it.
-    pub argv: Vec<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub argv_truncated: bool,
-    pub tty: bool,
-    pub user: String,
-    pub cwd: String,
-    /// running or exited.
-    pub state: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub signal: Option<i32>,
-    /// When it started, in milliseconds since the epoch by the machine's clock.
-    pub started_ms: i64,
-    /// Where each stream ends now: exec_output from here reads only what comes next.
-    pub stdout_end: u64,
-    pub stderr_end: u64,
-}
-
-impl From<ExecInfo> for Listed {
-    fn from(i: ExecInfo) -> Listed {
-        let state = i.state().name();
-        let (exit_code, signal) = match i.exit.and_then(|e| e.status) {
-            Some(exec_exit::Status::Code(c)) => (Some(c), None),
-            Some(exec_exit::Status::Signal(s)) => (None, Some(s)),
-            None => (None, None),
-        };
-        Listed {
-            exec_id: i.exec_id,
-            argv: i.argv,
-            argv_truncated: i.argv_truncated,
-            tty: i.tty,
-            user: i.user,
-            cwd: i.cwd,
-            state,
-            exit_code,
-            signal,
-            started_ms: i.started_ms,
-            stdout_end: i.stdout_end,
-            stderr_end: i.stderr_end,
-        }
-    }
-}
-
 /// The machine's execs, the newest first; with `running`, only those still running.
-pub async fn list_execs(a: &Access, machine: &str, running: bool) -> Result<Vec<Listed>, String> {
-    let mut c = client(a).await?;
-    let req = authorized(
-        a,
-        ListExecsRequest {
-            machine_id: machine.to_owned(),
-        },
-    )?;
-    let execs = match tokio::time::timeout(CONNECT_TIMEOUT, c.list_execs(req)).await {
-        Err(_) => return Err("the node did not answer the listing in time".into()),
-        Ok(Err(s)) if s.code() == tonic::Code::Unimplemented => {
+pub async fn list_execs(ch: &Channels, a: &Access, running: bool) -> Result<Vec<Listed>, String> {
+    let mut c = ch.client(a).await?;
+    let listing = client::list_execs(&mut c, &a.token, &a.machine);
+    let execs = match ch
+        .bounded(a, "the listing", async {
+            match listing.await {
+                Err(s) if s.code() == tonic::Code::Unimplemented => Ok(None),
+                r => r.map(Some),
+            }
+        })
+        .await?
+    {
+        Some(execs) => execs,
+        None => {
             return Err("the machine's node cannot list execs (it predates ListExecs)".into());
         }
-        Ok(r) => r.map_err(status)?.into_inner().execs,
     };
     Ok(execs
         .into_iter()
@@ -304,27 +285,23 @@ fn opening(
             String::new(),
             Stream::at(0),
             Stream::at(0),
-            exec_request::Msg::Start(ExecStart {
-                machine_id: machine.to_owned(),
-                argv: run.argv,
-                env: run.env,
-                cwd: run.cwd,
-                user: run.user,
-                tty: None,
-            }),
+            client::start(
+                machine,
+                client::Start {
+                    argv: run.argv,
+                    env: run.env,
+                    cwd: run.cwd,
+                    user: run.user,
+                    tty: None,
+                },
+            ),
             Some(run.stdin),
         ),
         Err((id, so, se)) => (
             id.clone(),
             Stream::at(so),
             Stream::at(se),
-            exec_request::Msg::Attach(ExecAttach {
-                machine_id: machine.to_owned(),
-                exec_id: id,
-                stdout_offset: so,
-                stderr_offset: se,
-                tty: None,
-            }),
+            client::attach(machine, &id, so, se, None),
             None,
         ),
     }
@@ -333,7 +310,7 @@ fn opening(
 /// Sends a start's standard input, then holds the stream open.
 async fn feed(tx: tokio::sync::mpsc::Sender<ExecRequest>, input: Option<Option<Vec<u8>>>) {
     if let Some(input) = input {
-        for chunk in input.unwrap_or_default().chunks(64 * 1024) {
+        for chunk in input.unwrap_or_default().chunks(client::FILE_CHUNK) {
             let m = exec_request::Msg::Stdin(chunk.to_vec());
             if tx.send(ExecRequest { msg: Some(m) }).await.is_err() {
                 return;
@@ -348,26 +325,18 @@ async fn feed(tx: tokio::sync::mpsc::Sender<ExecRequest>, input: Option<Option<V
 
 /// Up to `limit` bytes of a file from `offset`; whether there was more.
 pub async fn read_file(
+    ch: &Channels,
     a: &Access,
-    machine: &str,
     path: &str,
     offset: u64,
     limit: usize,
 ) -> Result<(Vec<u8>, bool), String> {
-    let mut c = client(a).await?;
-    let s = c.read_file(authorized(
-        a,
-        ReadFileRequest {
-            machine_id: machine.to_owned(),
-            path: path.to_owned(),
-            offset,
-            // One more byte tells whether there is more.
-            length: limit as u64 + 1,
-        },
-    )?);
-    let mut s = bounded("the read", s).await?.into_inner();
+    let mut c = ch.client(a).await?;
+    // One more byte tells whether there is more.
+    let s = client::read_file(&mut c, &a.token, &a.machine, path, offset, limit as u64 + 1);
+    let mut s = ch.bounded(a, "the read", s).await?;
     let mut data = Vec::new();
-    while let Some(chunk) = s.message().await.map_err(status)? {
+    while let Some(chunk) = s.message().await.map_err(|s| ch.failed(a, &s))? {
         data.extend_from_slice(&chunk.data);
         if data.len() > limit {
             break;
@@ -379,33 +348,19 @@ pub async fn read_file(
 }
 
 pub async fn write_file(
+    ch: &Channels,
     a: &Access,
-    machine: &str,
-    path: &str,
-    mode: u32,
-    user: &str,
+    h: Header,
     data: Vec<u8>,
 ) -> Result<u64, String> {
-    let mut c = client(a).await?;
-    let mut msgs = vec![WriteFileRequest {
-        msg: Some(write_file_request::Msg::Header(WriteFileHeader {
-            machine_id: machine.to_owned(),
-            path: path.to_owned(),
-            mode,
-            user: user.to_owned(),
-            size: data.len() as u64,
-        })),
-    }];
-    for chunk in data.chunks(64 * 1024) {
-        msgs.push(WriteFileRequest {
-            msg: Some(write_file_request::Msg::Data(chunk.to_vec())),
-        });
+    let mut c = ch.client(a).await?;
+    let size = data.len() as u64;
+    let content = client::chunks(data);
+    match client::write_file(&mut c, &a.token, &a.machine, h, size, content).await {
+        Ok(n) => Ok(n),
+        Err(WriteError::Status(s)) => Err(ch.failed(a, &s)),
+        Err(WriteError::Read(e)) => Err(e.to_string()),
     }
-    let r = c
-        .write_file(authorized(a, tokio_stream::iter(msgs))?)
-        .await
-        .map_err(status)?;
-    Ok(r.into_inner().size)
 }
 
 #[cfg(test)]
@@ -422,5 +377,20 @@ mod tests {
         s.push(18, b"defgh", 4);
         s.finish();
         assert_eq!((s.text.as_str(), s.offset, s.omitted), ("efgh", 23, 9));
+        // More than the limit in one chunk: its end.
+        s.push(23, b"0123456789", 4);
+        s.finish();
+        assert_eq!((s.text.as_str(), s.offset, s.omitted), ("6789", 33, 19));
+    }
+
+    /// Offsets come from the guest: absurd ones do not overflow.
+    #[test]
+    fn a_guests_offsets_do_not_overflow() {
+        let mut s = Stream::at(10);
+        s.push(u64::MAX - 1, b"abc", 100);
+        assert_eq!(s.offset, u64::MAX);
+        let mut s = Stream::at(100);
+        s.push(0, b"abc", 100);
+        assert_eq!((s.offset, s.omitted), (100, 0));
     }
 }

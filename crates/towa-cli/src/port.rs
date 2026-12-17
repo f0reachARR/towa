@@ -81,7 +81,7 @@ fn lasting(e: &ErrorDetail) -> Option<String> {
     match e.kind() {
         ErrorKind::Unsupported => Some(format!(
             "{}; the machine's guest agent cannot forward ports (stop and start the machine for a newer one)",
-            e.message
+            crate::term::text(&e.message)
         )),
         _ => None,
     }
@@ -92,8 +92,12 @@ fn describe(s: &tonic::Status, port: u16) -> String {
         Some(d) if d.kind() == ErrorKind::ConnectionRefused => {
             format!("nothing listens on port {port} in the machine")
         }
-        Some(d) => format!("port {port}: {:?}: {}", d.kind(), d.message),
-        None => format!("port {port}: {}", s.message()),
+        Some(d) => format!(
+            "port {port}: {:?}: {}",
+            d.kind(),
+            crate::term::text(&d.message)
+        ),
+        None => format!("port {port}: {}", crate::term::text(s.message())),
     }
 }
 
@@ -106,10 +110,7 @@ impl Forward {
                 return Ok(t.0.clone());
             }
         }
-        let (api, machine) = (self.api.clone(), self.machine.clone());
-        let a = tokio::task::spawn_blocking(move || api.try_access(&machine, &[Op::Port]))
-            .await
-            .map_err(|e| e.to_string())??;
+        let a = self.api.try_access(&self.machine, &[Op::Port]).await?;
         *self.token.lock().unwrap() = (a.token.clone(), Instant::now());
         Ok(a.token)
     }
@@ -263,7 +264,7 @@ async fn accept(f: Arc<Forward>, listener: TcpListener, port: u16) {
 /// forwards until Ctrl-C.
 pub async fn forward(api: Client, first: Access, maps: Vec<Mapping>) -> ! {
     let endpoint = Endpoint::from_shared(first.endpoint.clone())
-        .unwrap_or_else(|e| crate::fail(format!("{}: {e}", first.endpoint)));
+        .unwrap_or_else(|e| crate::fail(format!("{}: {e}", crate::term::word(&first.endpoint))));
     let f = Arc::new(Forward {
         api,
         machine: first.machine.clone(),
