@@ -1,5 +1,7 @@
 //! Images: imports, commits and deletions as operations on the node.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 use sqlx::Row;
 use sqlx::any::AnyRow;
@@ -26,7 +28,7 @@ pub(super) async fn sync(
     db: &Db,
     node: &str,
     client: &mut NodeClient<Channel>,
-    view: &View,
+    view: &mut View,
 ) -> anyhow::Result<()> {
     let rows = sqlx::query("SELECT * FROM images WHERE node = $1 AND state IN ($2, $3)")
         .bind(node)
@@ -34,7 +36,36 @@ pub(super) async fn sync(
         .bind(states::ImageState::Deleting.as_str())
         .fetch_all(&db.pool)
         .await?;
-    for row in &rows {
+    run(db, client, view, &rows).await?;
+    // Finished operations no image waits on any more are forgotten here (the node keeps them
+    // for a while): the view does not grow with every import and deletion of a long session.
+    let waited: HashSet<String> = rows
+        .iter()
+        .flat_map(|r| {
+            [
+                Some(r.get::<String, _>("import_op")),
+                r.get::<Option<String>, _>("delete_op"),
+            ]
+        })
+        .flatten()
+        .collect();
+    view.operations.retain(|id, op| {
+        waited.contains(id)
+            || !matches!(
+                op.state(),
+                OperationState::Succeeded | OperationState::Failed
+            )
+    });
+    Ok(())
+}
+
+async fn run(
+    db: &Db,
+    client: &mut NodeClient<Channel>,
+    view: &View,
+    rows: &[AnyRow],
+) -> anyhow::Result<()> {
+    for row in rows {
         let img = Pending {
             row,
             id: row.get("id"),
