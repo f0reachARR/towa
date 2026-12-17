@@ -66,12 +66,16 @@ impl Node {
         // The generation given up on, with why. Not retried until it changes.
         let mut given_up: Option<(u64, ErrorDetail)> = None;
         loop {
-            let record = match self.state().store.machine(id) {
+            let read = self.state().store.machine(id);
+            let record = match read {
                 Ok(Some(r)) if !r.deleted => r,
                 Ok(_) => return,
                 Err(e) => {
+                    // The machine is still declared: its reconciler stays, and tries again.
                     internal(e);
-                    return;
+                    let _ = tokio::time::timeout(backoff, notify.notified()).await;
+                    backoff = (backoff * 2).min(self.inner.config.max_backoff);
+                    continue;
                 }
             };
             let generation = record.generation();
@@ -93,11 +97,17 @@ impl Node {
                 Ok(Step::Done) => {
                     backoff = Duration::from_millis(200);
                     if record.spec.desired() == DesiredState::Deleted {
-                        if self.finish_deletion(&record) {
-                            return;
+                        match self.finish_deletion(&record) {
+                            Finished::Done => return,
+                            // A newer declaration came while deleting.
+                            Finished::Newer => continue,
+                            Finished::Failed => {
+                                let w = backoff;
+                                backoff = (backoff * 2).min(self.inner.config.max_backoff);
+                                let _ = tokio::time::timeout(w, notify.notified()).await;
+                                continue;
+                            }
                         }
-                        // A newer declaration came while deleting.
-                        continue;
                     }
                     self.update_status(id, |s| {
                         s.observed_generation = s.observed_generation.max(generation);
@@ -563,16 +573,16 @@ impl Node {
     }
 
     /// Turns the machine into a tombstone, unless a newer declaration came
-    /// in the meantime. Returns whether it did.
-    fn finish_deletion(&self, record: &MachineRecord) -> bool {
+    /// in the meantime.
+    fn finish_deletion(&self, record: &MachineRecord) -> Finished {
         let mut st = self.state();
         let id = record.id().to_owned();
         match st.store.machine(&id) {
             Ok(Some(cur)) if cur.generation() == record.generation() => {}
-            Ok(_) => return false,
+            Ok(_) => return Finished::Newer,
             Err(e) => {
                 internal(e);
-                return false;
+                return Finished::Failed;
             }
         }
         let tomb = MachineRecord {
@@ -580,7 +590,7 @@ impl Node {
             deleted: true,
         };
         let Some(mut status) = st.statuses.get(&id).cloned() else {
-            return false;
+            return Finished::Done;
         };
         status.phase = Phase::Deleted as i32;
         status.observed_generation = record.generation();
@@ -593,15 +603,24 @@ impl Node {
             Ok(r) => r,
             Err(e) => {
                 internal(e);
-                return false;
+                return Finished::Failed;
             }
         };
         st.statuses.insert(id, status.clone());
         Self::emit(&mut st, revision, event::Object::Machine(status));
         drop(st);
         self.inner.machines_changed.notify_waiters();
-        true
+        Finished::Done
     }
+}
+
+/// What came of turning a deleted machine into a tombstone.
+enum Finished {
+    Done,
+    /// A newer declaration came while deleting: reconcile it.
+    Newer,
+    /// The store failed: try again after a pause.
+    Failed,
 }
 
 enum Step {
