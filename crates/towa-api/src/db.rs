@@ -410,6 +410,9 @@ ALTER TABLE machines ADD COLUMN hostname TEXT;
 "#,
 ];
 
+/// The PostgreSQL advisory lock that migrations hold (any number of its own: "towa" in ASCII).
+const MIGRATE_LOCK: i64 = 0x746f_7761;
+
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -487,10 +490,19 @@ impl Db {
     }
 
     async fn migrate(&self, version: usize) -> anyhow::Result<()> {
-        sqlx::raw_sql("CREATE TABLE IF NOT EXISTS schema_version (version BIGINT NOT NULL)")
-            .execute(&self.pool)
-            .await?;
         let mut tx = self.pool.begin().await?;
+        if self.backend == Backend::Postgres {
+            // Of several towa-api starting at once on one database, one migrates and the others
+            // wait for its commit and find nothing left to do. Taken first: even CREATE TABLE IF
+            // NOT EXISTS fails when two run it at once. Released at the transaction's end.
+            sqlx::query("SELECT 1 FROM pg_advisory_xact_lock($1)")
+                .bind(MIGRATE_LOCK)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::raw_sql("CREATE TABLE IF NOT EXISTS schema_version (version BIGINT NOT NULL)")
+            .execute(&mut *tx)
+            .await?;
         let current: i64 = sqlx::query("SELECT COUNT(*) FROM schema_version")
             .fetch_one(&mut *tx)
             .await?

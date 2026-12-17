@@ -244,3 +244,38 @@ async fn unique_violations_are_told_apart() {
         assert!(db.is_unique_violation(), "{name}: {e}");
     }
 }
+
+/// Several towa-api starting at once on one new PostgreSQL database: one migrates, the others
+/// wait for it and find the schema done (none fails on the tables made under it).
+#[tokio::test]
+async fn migrations_run_once_when_towa_api_starts_twice_at_once() {
+    install_default_drivers();
+    let admin = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(PG)
+        .await
+        .unwrap();
+    let db = format!("tm{}", std::process::id() as u64 * 1000 + rand_suffix());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let url = format!("postgres://towa:towa@127.0.0.1:55432/{db}");
+    let starts: Vec<_> = (0..6)
+        .map(|_| {
+            let url = url.clone();
+            tokio::spawn(async move { towa_api::db::Db::connect(&url).await.map(|_| ()) })
+        })
+        .collect();
+    for s in starts {
+        s.await.unwrap().unwrap();
+    }
+    let db = towa_api::db::Db::connect(&url).await.unwrap();
+    let (rows, distinct): (i64, i64) =
+        sqlx::query("SELECT COUNT(*), COUNT(DISTINCT version) FROM schema_version")
+            .fetch_one(&db.pool)
+            .await
+            .map(|r| (r.get(0), r.get(1)))
+            .unwrap();
+    assert_eq!(rows, distinct);
+}
