@@ -221,7 +221,8 @@ async fn apply(
     if cur_desired != Some(want) || policy != cur_policy {
         let changed = sqlx::query(
             "UPDATE machines SET desired = $1, restore_policy = $2, generation = generation + 1, updated_ms = $3, \
-             active_ms = CASE WHEN $1 = $6 THEN $3 ELSE active_ms END WHERE id = $4 AND generation = $5 AND committing = 0",
+             active_ms = CASE WHEN $1 = $6 THEN $3 ELSE active_ms END \
+             WHERE id = $4 AND generation = $5 AND (committing = 0 OR $1 = $7)",
         )
         .bind(want.as_str())
         .bind(policy.as_str())
@@ -229,11 +230,13 @@ async fn apply(
         .bind(id)
         .bind(generation)
         .bind(Desired::Running.as_str())
+        // A deletion is taken while an image is committed: the node finishes the commit first.
+        .bind(Desired::Deleted.as_str())
         .execute(&mut *tx)
         .await?
         .rows_affected();
         if changed == 0 {
-            return Err(not_changed(&mut tx, id).await?);
+            return Err(not_changed(&mut tx, id, want).await?);
         }
         if want == Desired::Deleted {
             end_own_token(&mut tx, id).await?;
@@ -333,14 +336,14 @@ fn if_match(headers: &HeaderMap) -> ApiResult<Option<i64>> {
 }
 
 /// Why a change found the machine otherwise than it was read: an image being committed from
-/// it, or another change.
-async fn not_changed(tx: &mut Tx<'_>, id: &str) -> ApiResult<ApiError> {
+/// it (which holds every change but a deletion), or another change.
+async fn not_changed(tx: &mut Tx<'_>, id: &str, want: Desired) -> ApiResult<ApiError> {
     let committing: i64 = sqlx::query("SELECT committing FROM machines WHERE id = $1")
         .bind(id)
         .fetch_one(&mut **tx)
         .await?
         .get(0);
-    if committing > 0 {
+    if committing > 0 && want != Desired::Deleted {
         return Ok(ApiError::precondition(
             "an image is being committed from the machine: it stays as it is until that is done",
         ));
@@ -354,7 +357,7 @@ async fn not_changed(tx: &mut Tx<'_>, id: &str) -> ApiResult<ApiError> {
 
 /// Its own token goes with it, and with the token what it could reach (ADR 6); so do the
 /// tokens of every machine below it, made with its authority, at once: their own deletion
-/// follows after this commits and may fail (an image being committed from one).
+/// follows after this commits and may fail (a change meanwhile; the sweep takes it then).
 async fn end_own_token(tx: &mut Tx<'_>, id: &str) -> ApiResult<()> {
     crate::auth::end_machine_principal(tx, id, true).await?;
     sqlx::query("DELETE FROM credential_values WHERE credential IN (SELECT id FROM credentials WHERE machine = $1)")
@@ -418,8 +421,9 @@ async fn delete(
     Ok(Reply(StatusCode::ACCEPTED, m))
 }
 
-/// The machines a machine made go with it (ADR 6), and theirs. Best effort: one that cannot
-/// go now (an image being committed from it) is logged and stays for its owner to delete.
+/// The machines a machine made go with it (ADR 6), and theirs, also one an image is being
+/// committed from. Best effort: one that cannot go now (changed meanwhile) is logged, and the
+/// control loop's sweep deletes it later.
 async fn delete_children(s: &AppState, caller: &Caller, id: &str) {
     let mut queue = vec![id.to_owned()];
     while let Some(parent) = queue.pop() {

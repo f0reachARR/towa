@@ -58,7 +58,8 @@ pub(crate) fn check_guest_written(
 }
 
 /// `POST /v1/machines/{id}/commit`: `{"name"?, "tag"?, "user"?}`. The machine must be stopped,
-/// declared and observed; it then neither starts nor goes until the image is ready or failed.
+/// declared and observed; it then does not start until the image is ready or failed. It may be
+/// deleted meanwhile: the node finishes the commit first, then deletes it.
 /// `user` is the image's default user, in place of the parent's.
 async fn commit(
     State(s): State<AppState>,
@@ -154,7 +155,8 @@ async fn commit(
 /// The machine held for the commit: stopped, declared and observed.
 async fn hold_machine(tx: &mut Tx<'_>, id: &str) -> ApiResult<()> {
     // The machine's row, in one statement with what it must be: a change of its declared
-    // state at the same time waits for this or sees `committing` (see machines::apply).
+    // state at the same time waits for this or sees `committing` (see machines::apply; a
+    // deletion goes ahead anyway, and the node orders it after the commit).
     let taken = sqlx::query(
         "UPDATE machines SET committing = committing + 1, updated_ms = $1 \
          WHERE id = $2 AND forgotten = 0 AND desired = $3 AND phase = $4 \

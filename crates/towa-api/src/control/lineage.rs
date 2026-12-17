@@ -9,9 +9,10 @@ use crate::events::{Actor, EventKind, emit};
 use crate::states;
 
 /// Declares deleted every machine not deleted yet one of whose ancestors is deleted (or
-/// forgotten), each in its own transaction, as the API deletes one: its generation as read,
-/// not while an image is committed from it (tried again at the next sweep), its own token and
-/// what the token reached ended. The number declared.
+/// forgotten), each in its own transaction, as the API deletes one: its generation as read
+/// (tried again at the next sweep if it changed), also while an image is committed from it
+/// (the node finishes the commit first), its own token and what the token reached ended. The
+/// number declared.
 pub async fn delete_orphans(db: &Db) -> anyhow::Result<usize> {
     // Up from the children still wanted, so that the sweep reads the live machines only.
     let rows = sqlx::query(
@@ -54,7 +55,7 @@ async fn delete_one(db: &Db, id: &str, ancestor: &str) -> anyhow::Result<bool> {
     crate::egress::bump_for_deletion(&mut tx, id).await?;
     let n = sqlx::query(
         "UPDATE machines SET desired = $1, generation = generation + 1, updated_ms = $2 \
-         WHERE id = $3 AND generation = $4 AND committing = 0 AND forgotten = 0",
+         WHERE id = $3 AND generation = $4 AND forgotten = 0",
     )
     .bind(states::Desired::Deleted.as_str())
     .bind(now_ms())
@@ -64,7 +65,7 @@ async fn delete_one(db: &Db, id: &str, ancestor: &str) -> anyhow::Result<bool> {
     .await?
     .rows_affected();
     if n == 0 {
-        // Changed meanwhile, or an image is being committed from it: the next sweep.
+        // Changed meanwhile: the next sweep.
         return Ok(false);
     }
     end_own_token(&mut tx, id).await?;
