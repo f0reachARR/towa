@@ -83,20 +83,7 @@ impl Spawn {
 
 /// Whether `id` was made by `ancestor`, or by a machine it made, and so on.
 pub(crate) async fn descends(db: &Db, ancestor: &str, id: &str) -> ApiResult<bool> {
-    let mut cur = id.to_owned();
-    for _ in 0..=MAX_DEPTH {
-        let parent: Option<String> = sqlx::query("SELECT parent FROM machines WHERE id = $1")
-            .bind(&cur)
-            .fetch_optional(&db.pool)
-            .await?
-            .and_then(|r| r.get(0));
-        match parent {
-            Some(p) if p == ancestor => return Ok(true),
-            Some(p) => cur = p,
-            None => return Ok(false),
-        }
-    }
-    Ok(false)
+    Ok(crate::tree::descends(&db.pool, ancestor, id).await?)
 }
 
 fn denied_spawn(msg: impl Into<String>) -> ApiError {

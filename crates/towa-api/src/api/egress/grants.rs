@@ -1,16 +1,17 @@
 //! Grants: allow rules for a machine, for a while or for its life.
 
-use axum::extract::{OriginalUri, Path, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use crate::api::Idem;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::Row;
 
-use crate::api::images::{Table, owned};
-use crate::api::{AppState, Begun, Reply, idempotent};
+use crate::api::access::{Table, owned};
+use crate::api::{AppState, Begun, Reply};
 use crate::auth::{Caller, Scope};
 use crate::db::{flag, now_ms};
 use crate::egress::{Grant, Network, World, bump, validate};
-use crate::error::{ApiError, ApiResult, Kind};
+use crate::error::{ApiError, ApiResult};
 use crate::events::{EventKind, emit};
 use crate::ids::new_id;
 
@@ -61,9 +62,7 @@ fn grant_allow(v: Option<&Value>) -> ApiResult<Value> {
 pub(super) async fn create_grant(
     State(s): State<AppState>,
     caller: Caller,
-    headers: HeaderMap,
-    method: Method,
-    OriginalUri(uri): OriginalUri,
+    idem: Idem,
     Path(id): Path<String>,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
@@ -79,7 +78,7 @@ pub(super) async fn create_grant(
             ApiError::invalid("expires_ms", "a time to come, in UNIX milliseconds")
         })?),
     };
-    let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
+    let mut p = match idem.begin(&s.db, &caller, &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
     };
@@ -140,6 +139,8 @@ pub(super) async fn revoke_grant(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    // The scope first: a token without it learns nothing of which IDs exist.
+    caller.require_scope(Scope::EgressGrant)?;
     let g = sqlx::query("SELECT machine, project, revoked FROM grants WHERE id = $1")
         .bind(&id)
         .fetch_optional(&s.db.pool)
@@ -149,15 +150,11 @@ pub(super) async fn revoke_grant(
     caller
         .require(&s.db, &project, Scope::EgressGrant)
         .await
-        .map_err(|e| {
-            if e.kind == Kind::NotFound {
-                ApiError::not_found("grant")
-            } else {
-                e
-            }
-        })?;
+        .map_err(|e| e.or_not_found("grant"))?;
     let mut tx = s.db.begin().await?;
-    let version = bump(&mut tx).await?;
+    // The egress version's row first, the order every writer takes; the version goes up only
+    // if the grant was in effect.
+    super::hold_version(&mut tx).await?;
     let n = sqlx::query("UPDATE grants SET revoked = $1 WHERE id = $2 AND revoked = 0")
         .bind(flag(true))
         .bind(&id)
@@ -165,6 +162,7 @@ pub(super) async fn revoke_grant(
         .await?
         .rows_affected();
     if n > 0 {
+        let version = bump(&mut tx).await?;
         emit(
             &mut tx,
             Some(&project),
@@ -175,7 +173,6 @@ pub(super) async fn revoke_grant(
         )
         .await?;
     }
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

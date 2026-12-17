@@ -1664,3 +1664,33 @@ async fn refreshes_failing_past_the_expiry_end_no_login_and_it_recovers() {
         second.abort();
     }
 }
+
+/// Logins started at once by one person are counted one after the other: never more pending
+/// than the cap, on PostgreSQL too (review S20).
+#[tokio::test]
+async fn pending_logins_started_at_once_stay_under_the_cap() {
+    for (name, db, _d) in common::dbs().await {
+        let w = World::start(db, None).await;
+        w.gh.set(|g| g.hang_polls = true);
+        let keys: Vec<String> = (0..12).map(|i| format!("race-{i}")).collect();
+        let calls = keys
+            .iter()
+            .map(|k| w.start_login(&w.alice, k, json!({"app": "github"})));
+        let codes: Vec<u16> = futures_util::future::join_all(calls)
+            .await
+            .into_iter()
+            .map(|(st, _)| st)
+            .collect();
+        let made = codes.iter().filter(|st| **st == 201).count();
+        assert_eq!(made, 5, "{name}: {codes:?}");
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM logins WHERE authority = $1 AND state = 'pending'",
+        )
+        .bind(&w.alice.id)
+        .fetch_one(&w.api.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(pending, 5, "{name}");
+        w.gh.set(|g| g.hang_polls = false);
+    }
+}

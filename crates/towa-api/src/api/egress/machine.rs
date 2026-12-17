@@ -8,7 +8,7 @@ use sqlx::Row;
 
 use super::grants::grant_json;
 use crate::api::AppState;
-use crate::api::images::{Table, owned};
+use crate::api::access::{Table, owned};
 use crate::auth::{Caller, Scope};
 use crate::db::now_ms;
 use crate::egress::fields::{check_fields, check_machine_tokens, fields_from};
@@ -42,7 +42,7 @@ pub(super) async fn show_machine_egress(
             .await?;
     Ok(axum::Json(json!({
         "network": r.get::<String, _>("network"),
-        "egress": r.get::<Option<String>, _>("egress").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+        "egress": crate::api::json_col(&r, "egress"),
         "grants": grants.iter().map(grant_json).collect::<Vec<_>>(),
         // What the nodes are sent for it (Credentials that may no longer be used left out).
         "effective": effective,
@@ -109,7 +109,6 @@ pub(super) async fn put_machine_egress(
         &caller.actor(),
     )
     .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(axum::Json(json!({"egress": fields, "version": version})))
 }

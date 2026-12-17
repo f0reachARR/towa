@@ -125,8 +125,7 @@ pub(super) async fn put_resource(
         &caller.actor(),
     )
     .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(axum::Json(
         json!({"name": name, "body": body, "updated_ms": now, "version": version}),
     ))
@@ -222,7 +221,6 @@ pub(super) async fn delete_resource(
         &caller.actor(),
     )
     .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -37,7 +37,7 @@ towa-api が行えば、`device_code` はマシンに入らない。
 5. 完了すると、Credential を作る（ログインし直しのときは、値を差し替える）。
    その前に、ログインを始めた人がまだその Credential を持てるかを確かめ直す（下の「完了の時点の確かめ」）。
 
-- **資源**：`GET /v1/logins/{id}` で、`state`（`pending`、`completed`、`denied`、`expired`、`failed`）と、完了したときの `credential` を読める。読めるのは、ログインを始めた本人（権限の元）と運用者だけである。
+- **資源**：`GET /v1/logins/{id}` で、`state`（`pending`、`completed`、`denied`、`expired`、`failed`）と、完了したときの `credential` を読める。読めるのは、ログインを始めた本人（権限の元）と運用者だけである。本人のトークンでも、`credentials:write` を持ち、ログインが共有する Project に絞り込みで届くものに限る。
 - **誰の Credential になるか**：既定では、ログインを始めた人の個人の Credential になる。`project` を渡すと Project の共有の Credential になり、それにはその Project の admin が要る。共有アカウントでのログインは、Project の admin が行う。
 - **ログインし直し**：`credential` に既存の Credential を渡すと、完了したときに、その値とトークンを差し替える。マシンへの結びつけはそのまま残る。差し替えられるのは、その Credential を取り消せる人（持ち主か、運用者）だけで、取り消した Credential には使えない。
   Project の共有の Credential では、そのうえその Project の admin（`projects:admin`）が要る。

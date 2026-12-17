@@ -1,18 +1,21 @@
 //! Images, templates and operations.
 
+use crate::api::Idem;
 use axum::Router;
-use axum::extract::{OriginalUri, Path, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use serde_json::{Value, json};
 use sqlx::Row;
 
-use super::{AppState, Begun, Reply, check_name, field, idempotent, opt_field, project};
+use super::access::{Table, owned};
+use super::{AppState, Begun, Reply, check_name, field, opt_field, project};
 use crate::auth::{Caller, Scope};
 use crate::db::{Tx, now_ms};
 use crate::egress::Network;
 use crate::error::{ApiError, ApiResult, Kind};
 use crate::events::{EventKind, emit};
+use crate::hello::Hello;
 use crate::ids::new_id;
 use crate::states::{ImageState, OperationKind, OperationState};
 use towa_node_proto::capability;
@@ -51,7 +54,7 @@ pub(crate) fn image_json(r: &sqlx::any::AnyRow) -> Value {
         // else the image config's or the parent's. Empty: root.
         "user": r.get::<String, _>("user_name"),
         "user_override": r.get::<Option<String>, _>("user_override"),
-        "error": r.get::<Option<String>, _>("error").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+        "error": crate::api::json_col(r, "error"),
         "node": r.get::<String, _>("node"),
         "created_ms": r.get::<i64, _>("created_ms"),
         // Where it came from (ADR 4): the image and machine a commit was made from, and who.
@@ -90,7 +93,7 @@ pub(crate) fn operation_json(r: &sqlx::any::AnyRow) -> Value {
         "subject": r.get::<String, _>("subject"),
         "args": serde_json::from_str::<Value>(&r.get::<String, _>("args")).unwrap_or(Value::Null),
         "state": r.get::<String, _>("state"),
-        "error": r.get::<Option<String>, _>("error").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+        "error": crate::api::json_col(r, "error"),
         "created_ms": r.get::<i64, _>("created_ms"),
         "finished_ms": r.get::<Option<i64>, _>("finished_ms"),
     })
@@ -130,11 +133,8 @@ pub(crate) fn user_field(body: &Value) -> ApiResult<Option<String>> {
 
 /// Refuses a user for an image on a node that would ignore it (its images would run as the
 /// config's or the parent's user instead).
-pub(crate) fn user_supported(hello: &Value, user: Option<&str>) -> ApiResult<()> {
-    let has = hello["capabilities"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|c| c == capability::IMAGE_USER));
-    if user.is_none() || has {
+pub(crate) fn user_supported(hello: &Hello, user: Option<&str>) -> ApiResult<()> {
+    if user.is_none() || hello.has_cap(capability::IMAGE_USER) {
         return Ok(());
     }
     Err(ApiError::conflict(
@@ -145,14 +145,14 @@ pub(crate) fn user_supported(hello: &Value, user: Option<&str>) -> ApiResult<()>
 }
 
 /// The node new things go to. Stage 1c has one node; placement is stage 4.
-pub(crate) async fn pick_node(tx: &mut Tx<'_>) -> ApiResult<(String, Value)> {
+pub(crate) async fn pick_node(tx: &mut Tx<'_>) -> ApiResult<(String, Hello)> {
     let r = sqlx::query(
         "SELECT id, hello FROM nodes WHERE hello IS NOT NULL ORDER BY created_ms LIMIT 1",
     )
     .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(|| ApiError::precondition("no node has reported yet"))?;
-    let hello = serde_json::from_str(&r.get::<String, _>("hello")).unwrap_or(Value::Null);
+    let hello = Hello::parse(r.get::<Option<String>, _>("hello").as_deref());
     Ok((r.get("id"), hello))
 }
 
@@ -183,9 +183,7 @@ pub(crate) async fn new_operation(
 async fn import(
     State(s): State<AppState>,
     caller: Caller,
-    headers: HeaderMap,
-    method: Method,
-    OriginalUri(uri): OriginalUri,
+    idem: Idem,
     Path(p): Path<String>,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
@@ -202,7 +200,7 @@ async fn import(
         check_name("name", n)?;
     }
     let user = user_field(&body)?;
-    let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
+    let mut p = match idem.begin(&s.db, &caller, &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
     };
@@ -242,12 +240,7 @@ async fn import(
         .bind(user.as_deref())
         .execute(&mut **tx)
         .await;
-        if let Err(e) = r {
-            if crate::db::is_unique_violation(&e) {
-                return Err(ApiError::conflict(Kind::AlreadyExists, "an image in this project has this name"));
-            }
-            return Err(e.into());
-        }
+        r.map_err(|e| crate::api::unique(e, "an image in this project has this name"))?;
         emit(tx, Some(&project), EventKind::ImageImporting, &id, json!({"reference": reference, "operation": op}), &caller.actor()).await?;
         let image = sqlx::query("SELECT * FROM images WHERE id = $1").bind(&id).fetch_one(&mut **tx).await?;
         let operation = sqlx::query("SELECT * FROM operations WHERE id = $1").bind(&op).fetch_one(&mut **tx).await?;
@@ -272,126 +265,6 @@ async fn list_images(
     ))
 }
 
-/// A row of a project-owned table by ID, if the caller may use it with
-/// `scope`; NOT_FOUND otherwise.
-/// The tables of resources that belong to a project.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Table {
-    Images,
-    Templates,
-    Machines,
-    Operations,
-}
-
-impl Table {
-    fn select(self) -> &'static str {
-        match self {
-            Table::Images => "SELECT * FROM images WHERE id = $1",
-            Table::Templates => "SELECT * FROM templates WHERE id = $1",
-            Table::Machines => "SELECT * FROM machines WHERE id = $1",
-            Table::Operations => "SELECT * FROM operations WHERE id = $1",
-        }
-    }
-
-    fn noun(self) -> &'static str {
-        match self {
-            Table::Images => "image",
-            Table::Templates => "template",
-            Table::Machines => "machine",
-            Table::Operations => "operation",
-        }
-    }
-}
-
-/// A row of a project's resource, NOT_FOUND unless the caller may use its project with
-/// `scope`. A machine, to operate (any scope but reading and grants), also NOT_FOUND unless
-/// its list lets the caller in (docs/design/sharing.md).
-pub(crate) async fn owned(
-    s: &AppState,
-    caller: &Caller,
-    table: Table,
-    id: &str,
-    scope: Scope,
-) -> ApiResult<sqlx::any::AnyRow> {
-    let r = reach(s, caller, table, id, scope).await?;
-    let unlisted = matches!(table, Table::Machines)
-        && !matches!(scope, Scope::MachinesRead | Scope::EgressGrant)
-        && !crate::sharing::operates_row(caller, &r);
-    if unlisted {
-        return Err(not_listed(s, caller, &r).await);
-    }
-    Ok(r)
-}
-
-/// The refusal of a caller a machine's list leaves out: 403 to one who may read the machine
-/// (they know it is there), 404 to anyone else (docs/design/sharing.md).
-async fn not_listed(s: &AppState, caller: &Caller, r: &sqlx::any::AnyRow) -> ApiError {
-    let project: String = r.get("project");
-    if caller
-        .require(&s.db, &project, Scope::MachinesRead)
-        .await
-        .is_ok()
-    {
-        ApiError::denied("the machine is not shared with the caller (shared_with)")
-    } else {
-        ApiError::not_found(Table::Machines.noun())
-    }
-}
-
-/// A machine to delete: as to operate, or by an admin of its project whether its list lets
-/// them in or not (to clean up: deleting it reaches no Credential).
-pub(crate) async fn deletable(
-    s: &AppState,
-    caller: &Caller,
-    id: &str,
-) -> ApiResult<sqlx::any::AnyRow> {
-    let r = reach(s, caller, Table::Machines, id, Scope::MachinesWrite).await?;
-    let admin = || caller.require(&s.db, r.get::<&str, _>("project"), Scope::ProjectsAdmin);
-    if !crate::sharing::operates_row(caller, &r) && admin().await.is_err() {
-        return Err(not_listed(s, caller, &r).await);
-    }
-    Ok(r)
-}
-
-/// `owned` without the machine's list.
-async fn reach(
-    s: &AppState,
-    caller: &Caller,
-    table: Table,
-    id: &str,
-    scope: Scope,
-) -> ApiResult<sqlx::any::AnyRow> {
-    let what = table.noun();
-    let r = sqlx::query(table.select())
-        .bind(id)
-        .fetch_optional(&s.db.pool)
-        .await?
-        .ok_or_else(|| ApiError::not_found(what))?;
-    let project: String = r.get("project");
-    caller.require(&s.db, &project, scope).await.map_err(|e| {
-        if e.kind == Kind::NotFound {
-            ApiError::not_found(what)
-        } else {
-            e
-        }
-    })?;
-    // A machine's token: the machines it made and theirs, and itself to read (ADR 6). Any
-    // other machine is answered as one that is not there.
-    if let Some(me) = &caller.machine {
-        let reaches = match table {
-            Table::Machines => {
-                (id == me && scope == Scope::MachinesRead)
-                    || super::machines::descends(&s.db, me, id).await?
-            }
-            _ => scope == Scope::MachinesRead,
-        };
-        if !reaches {
-            return Err(ApiError::not_found(what));
-        }
-    }
-    Ok(r)
-}
-
 async fn show_image(
     State(s): State<AppState>,
     caller: Caller,
@@ -404,18 +277,15 @@ async fn show_image(
 async fn delete_image(
     State(s): State<AppState>,
     caller: Caller,
-    headers: HeaderMap,
-    method: Method,
-    OriginalUri(uri): OriginalUri,
+    idem: Idem,
     Path(id): Path<String>,
 ) -> ApiResult<Reply> {
     let r = owned(&s, &caller, Table::Images, &id, Scope::ImagesWrite).await?;
     let project: String = r.get("project");
-    let mut p =
-        match idempotent(&s.db, &caller, &headers, &method, uri.path(), &Value::Null).await? {
-            Begun::Replay(r) => return Ok(r),
-            Begun::Fresh(p) => p,
-        };
+    let mut p = match idem.begin(&s.db, &caller, &Value::Null).await? {
+        Begun::Replay(r) => return Ok(r),
+        Begun::Fresh(p) => p,
+    };
     let tx = &mut p.tx;
     let result: ApiResult<Reply> = async move {
         // The row first: a machine or template made at the same time takes
@@ -531,12 +401,6 @@ pub(crate) async fn claim_image(
     Ok(q.execute(&mut **tx).await?.rows_affected() == 1)
 }
 
-pub(crate) fn node_has_class(hello: &Value, class: &str) -> bool {
-    hello["runtime_classes"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|c| c["name"] == class))
-}
-
 /// A template's network; none when not given.
 pub(crate) fn network(v: Option<&str>) -> ApiResult<Network> {
     match v {
@@ -547,27 +411,10 @@ pub(crate) fn network(v: Option<&str>) -> ApiResult<Network> {
     }
 }
 
-/// Whether the node has kanata and the class takes machines with egress.
-pub(crate) fn node_has_egress(hello: &Value, class: &str) -> bool {
-    hello["capabilities"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|c| c == capability::EGRESS))
-        && hello["runtime_classes"].as_array().is_some_and(|a| {
-            a.iter().any(|c| {
-                c["name"] == class
-                    && c["capabilities"].as_array().is_some_and(|caps| {
-                        caps.iter().any(|x| x == capability::CLASS_EGRESS_MANAGED)
-                    })
-            })
-        })
-}
-
 async fn create_template(
     State(s): State<AppState>,
     caller: Caller,
-    headers: HeaderMap,
-    method: Method,
-    OriginalUri(uri): OriginalUri,
+    idem: Idem,
     Path(p): Path<String>,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
@@ -587,7 +434,7 @@ async fn create_template(
     let class = field(&body, "runtime_class")?.to_owned();
     let net = network(super::opt_field(&body, "network")?)?;
     let (vcpus, memory, disk) = resources(body.get("resources"), "resources")?;
-    let mut p = match idempotent(&s.db, &caller, &headers, &method, uri.path(), &body).await? {
+    let mut p = match idem.begin(&s.db, &caller, &body).await? {
         Begun::Replay(r) => return Ok(r),
         Begun::Fresh(p) => p,
     };
@@ -620,12 +467,12 @@ async fn create_template(
             .fetch_one(&mut **tx)
             .await?
             .get(0);
-        let hello: Value = hello.and_then(|h| serde_json::from_str(&h).ok()).unwrap_or(Value::Null);
-        if !node_has_class(&hello, &class) {
+        let hello = Hello::parse(hello.as_deref());
+        if !hello.has_class(&class) {
             return Err(ApiError::new(StatusCode::BAD_REQUEST, Kind::Unsupported, format!("no runtime class {class} on the image's node"))
                 .with("field", "runtime_class"));
         }
-        if net == Network::Egress && !node_has_egress(&hello, &class) {
+        if net == Network::Egress && !hello.has_egress(&class) {
             return Err(ApiError::new(StatusCode::BAD_REQUEST, Kind::Unsupported, format!("the image's node has no egress for {class}"))
                 .with("field", "network"));
         }
@@ -649,12 +496,7 @@ async fn create_template(
         .bind(follow.then_some(image_ref.as_str()))
         .execute(&mut **tx)
         .await;
-        if let Err(e) = r {
-            if crate::db::is_unique_violation(&e) {
-                return Err(ApiError::conflict(Kind::AlreadyExists, "a template in this project has this name"));
-            }
-            return Err(e.into());
-        }
+        r.map_err(|e| crate::api::unique(e, "a template in this project has this name"))?;
         emit(tx, Some(&project), EventKind::TemplateCreated, &id, json!({"name": name}), &caller.actor()).await?;
         let t = sqlx::query("SELECT * FROM templates WHERE id = $1").bind(&id).fetch_one(&mut **tx).await?;
         Ok(Reply(StatusCode::CREATED, template_json(&t)))
@@ -710,8 +552,7 @@ async fn delete_template(
         &caller.actor(),
     )
     .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

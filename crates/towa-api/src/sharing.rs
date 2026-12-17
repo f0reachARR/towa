@@ -14,7 +14,6 @@ use serde_json::Value;
 use sqlx::Row;
 use sqlx::any::AnyRow;
 
-use crate::api::machines::MAX_DEPTH;
 use crate::auth::{Caller, PrincipalKind};
 use crate::db::Tx;
 use crate::error::{ApiError, ApiResult};
@@ -87,22 +86,13 @@ pub fn operates(caller: &Caller, egress_principal: &str, list: &[String]) -> boo
 /// The root of a machine's tree: its ancestor without a parent (itself if it has none).
 /// The depth of a tree is bounded (`MAX_DEPTH`); a longer walk is refused.
 pub async fn root_of(tx: &mut Tx<'_>, id: &str) -> ApiResult<String> {
-    let mut cur = id.to_owned();
-    for _ in 0..=MAX_DEPTH {
-        let parent: Option<String> = sqlx::query("SELECT parent FROM machines WHERE id = $1")
-            .bind(&cur)
-            .fetch_optional(&mut **tx)
-            .await?
-            .ok_or_else(|| ApiError::not_found("machine"))?
-            .get(0);
-        match parent {
-            Some(p) => cur = p,
-            None => return Ok(cur),
-        }
+    match crate::tree::root(&mut **tx, id).await? {
+        None => Err(ApiError::not_found("machine")),
+        Some(Some(root)) => Ok(root),
+        Some(None) => Err(ApiError::internal(
+            "a line of machines deeper than any spawn policy allows",
+        )),
     }
-    Err(ApiError::internal(
-        "a line of machines deeper than any spawn policy allows",
-    ))
 }
 
 /// Locks the root's row and reads its list. In every transaction that reads a tree's list to
@@ -177,31 +167,26 @@ pub async fn resolve(
     Ok(out)
 }
 
-/// A principal a list may name, by ID or name.
+/// A principal a list may name, by ID or name: a member of the project, not disabled, no
+/// machine's. One answer for every other case, so that a member learns nothing of the
+/// principals outside the project.
 async fn principal(tx: &mut Tx<'_>, project: &str, entry: &str) -> ApiResult<String> {
-    let unfit = |why: &str| ApiError::invalid(FIELD, format!("{entry}: {why}"));
-    let r = sqlx::query("SELECT id, kind, disabled FROM principals WHERE id = $1 OR name = $1")
-        .bind(entry)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or_else(|| unfit("no such principal"))?;
-    let id: String = r.get(0);
-    if r.get::<String, _>(1) == PrincipalKind::Machine.as_str() {
-        return Err(unfit("a machine's principal operates no machine by a list"));
-    }
-    if r.get::<i64, _>(2) != 0 {
-        return Err(unfit("disabled"));
-    }
-    let member = sqlx::query("SELECT 1 FROM members WHERE project = $1 AND principal = $2")
-        .bind(project)
-        .bind(&id)
-        .fetch_optional(&mut **tx)
-        .await?
-        .is_some();
-    if !member {
-        return Err(unfit("not a member of the machine's project"));
-    }
-    Ok(id)
+    sqlx::query(
+        "SELECT p.id FROM principals p JOIN members m ON m.principal = p.id AND m.project = $2 \
+         WHERE (p.id = $1 OR p.name = $1) AND p.disabled = 0 AND p.kind <> $3",
+    )
+    .bind(entry)
+    .bind(project)
+    .bind(PrincipalKind::Machine.as_str())
+    .fetch_optional(&mut **tx)
+    .await?
+    .map(|r| r.get(0))
+    .ok_or_else(|| {
+        ApiError::invalid(
+            FIELD,
+            format!("{entry}: no member of the machine's project (enabled, no machine's) has this ID or name"),
+        )
+    })
 }
 
 #[cfg(test)]

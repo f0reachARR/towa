@@ -6,7 +6,7 @@ use sqlx::Row;
 
 use super::machine_json;
 use crate::api::AppState;
-use crate::api::images::{Table, owned};
+use crate::api::access::{Table, owned};
 use crate::auth::{Caller, Scope};
 use crate::db::{Tx, now_ms};
 use crate::egress::Fields;
@@ -15,7 +15,9 @@ use crate::events::{EventKind, emit};
 use crate::sharing::{FIELD, lock_root, resolve, to_text};
 
 /// The machines of a tree: the root `$1` and its descendants, as a subquery.
-const TREE: &str = "WITH RECURSIVE d(id) AS (SELECT CAST($1 AS TEXT) UNION SELECT m.id FROM machines m JOIN d ON m.parent = d.id) SELECT id FROM d";
+fn tree() -> String {
+    crate::tree::self_and_below("$1")
+}
 
 /// Replaces a root machine's list, for its whole tree. Its egress principal's (an operator's
 /// too); never through a machine's token (nor is the route one of a machine's token's). A
@@ -75,7 +77,8 @@ pub(super) async fn put_shared_with(
         }
     }
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "UPDATE machines SET shared_with = $2, updated_ms = $3 WHERE id IN ({TREE})"
+        "UPDATE machines SET shared_with = $2, updated_ms = $3 WHERE id IN ({})",
+        tree()
     )))
     .bind(&id)
     .bind(to_text(&list))
@@ -83,7 +86,7 @@ pub(super) async fn put_shared_with(
     .execute(&mut *tx)
     .await?;
     // Every machine of the tree: who may operate each changed.
-    let tree: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(TREE))
+    let tree: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(tree()))
         .bind(&id)
         .fetch_all(&mut *tx)
         .await?
@@ -105,8 +108,7 @@ pub(super) async fn put_shared_with(
         .bind(&id)
         .fetch_one(&mut *tx)
         .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(axum::Json(machine_json(&m)))
 }
 
@@ -114,7 +116,8 @@ pub(super) async fn put_shared_with(
 /// Credential of each.
 async fn personal_bindings(tx: &mut Tx<'_>, root: &str) -> ApiResult<Vec<Value>> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT id, egress FROM machines WHERE id IN ({TREE}) AND forgotten = 0 AND egress IS NOT NULL ORDER BY created_ms"
+        "SELECT id, egress FROM machines WHERE id IN ({}) AND forgotten = 0 AND egress IS NOT NULL ORDER BY created_ms",
+        tree()
     )))
     .bind(root)
     .fetch_all(&mut **tx)

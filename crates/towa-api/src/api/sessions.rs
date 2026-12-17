@@ -8,11 +8,11 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use towa_node_proto::data_token::{self, Op};
 
-use super::images::{Table, owned};
+use super::access::{Table, hold_operated, owned};
 use super::{AppState, Reply, opt_field};
 use crate::auth::{Caller, Scope};
 use crate::db::now_ms;
-use crate::error::{ApiError, ApiResult, Kind};
+use crate::error::{ApiError, ApiResult};
 use crate::events::{EventKind, emit};
 use crate::ids::new_id;
 
@@ -94,6 +94,8 @@ async fn connect(
     let token = data_token::sign(&key, &claims);
     let project: String = m.get("project");
     let mut tx = s.db.begin().await?;
+    // The list again, with the row locked: it may have changed since `owned`.
+    hold_operated(&mut tx, &caller, &id, false).await?;
     // A connect is use: the idle time starts again. In the same statement, a suspended machine
     // is refused: it is resumed by asking for it, not by connecting (ADR 3), and an idle
     // suspend that came first wins.
@@ -121,8 +123,7 @@ async fn connect(
         &caller.actor(),
     )
     .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(Reply(
         StatusCode::OK,
         json!({"machine": id, "endpoint": endpoint, "token": token, "expires_ms": claims.exp, "ops": claims.ops}),
@@ -172,6 +173,7 @@ async fn create_lease(
     let lease = new_id("lse");
     let now = now_ms();
     let mut tx = s.db.begin().await?;
+    hold_operated(&mut tx, &caller, &id, false).await?;
     sqlx::query(
         "INSERT INTO leases (id, machine, project, holder, note, expires_ms, created_ms) VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
@@ -206,8 +208,7 @@ async fn create_lease(
         .bind(&lease)
         .fetch_one(&mut *tx)
         .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(Reply(StatusCode::CREATED, lease_json(&r)))
 }
 
@@ -230,8 +231,10 @@ async fn list_leases(
     ))
 }
 
-/// A lease and its machine, if the caller may change the machine.
+/// A lease and its machine, if the caller may change the machine. The scope first: a token
+/// without it learns nothing of which IDs exist.
 async fn lease(s: &AppState, caller: &Caller, id: &str) -> ApiResult<sqlx::any::AnyRow> {
+    caller.require_scope(Scope::MachinesWrite)?;
     let r = sqlx::query("SELECT * FROM leases WHERE id = $1")
         .bind(id)
         .fetch_optional(&s.db.pool)
@@ -245,13 +248,7 @@ async fn lease(s: &AppState, caller: &Caller, id: &str) -> ApiResult<sqlx::any::
         Scope::MachinesWrite,
     )
     .await
-    .map_err(|e| {
-        if e.kind == Kind::NotFound {
-            ApiError::not_found("lease")
-        } else {
-            e
-        }
-    })?;
+    .map_err(|e| e.or_not_found("lease"))?;
     Ok(r)
 }
 
@@ -301,8 +298,7 @@ async fn renew_lease(
         .await?
         // Released meanwhile: gone.
         .ok_or_else(|| ApiError::not_found("lease"))?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(axum::Json(lease_json(&r)))
 }
 
@@ -333,7 +329,6 @@ async fn release_lease(
         &caller.actor(),
     )
     .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -1,8 +1,11 @@
 //! The HTTP API (docs/design/api.md). Handlers write only the database;
 //! the control loop alone talks to nodes.
 
+mod access;
 mod commits;
 pub(crate) use commits::put_tag;
+pub use egress::MAX_CREDENTIALS_PER_OWNER;
+pub use webhooks::MAX_WEBHOOKS_PER_PROJECT;
 mod egress;
 mod events;
 mod images;
@@ -17,7 +20,7 @@ mod source_clients;
 mod webhooks;
 
 use axum::Router;
-use axum::extract::FromRequestParts;
+use axum::extract::{FromRequestParts, OriginalUri};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -171,7 +174,7 @@ impl IntoResponse for Reply {
 const IDEMPOTENCY_TTL_MS: i64 = 24 * 3600 * 1000;
 
 /// The start of a request run once per `Idempotency-Key` of the caller's
-/// authority: either the first answer again, or a transaction to do the
+/// token: either the first answer again, or a transaction to do the
 /// work in. The key's record and what the work writes commit together
 /// (`Pending::finish`). The same key with another request (method, path,
 /// body) is refused.
@@ -188,6 +191,46 @@ pub struct Pending {
     hash: String,
 }
 
+/// What an idempotent request is known by besides its body: its `Idempotency-Key` header (checked
+/// when the work begins, after the request's own checks), method and path.
+pub struct Idem {
+    key: Option<String>,
+    method: Method,
+    path: String,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Idem {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let OriginalUri(uri) = OriginalUri::from_request_parts(parts, state).await?;
+        Ok(Idem {
+            key: parts
+                .headers
+                .get("idempotency-key")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+            method: parts.method.clone(),
+            path: uri.path().to_owned(),
+        })
+    }
+}
+
+impl Idem {
+    /// `idempotent` for this request.
+    pub async fn begin(&self, db: &Db, caller: &Caller, body: &Value) -> ApiResult<Begun> {
+        begin(
+            db,
+            caller,
+            self.key.as_deref(),
+            &self.method,
+            &self.path,
+            body,
+        )
+        .await
+    }
+}
+
 pub async fn idempotent(
     db: &Db,
     caller: &Caller,
@@ -196,9 +239,19 @@ pub async fn idempotent(
     path: &str,
     body: &Value,
 ) -> ApiResult<Begun> {
-    let key = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
+    let key = headers.get("idempotency-key").and_then(|v| v.to_str().ok());
+    begin(db, caller, key, method, path, body).await
+}
+
+async fn begin(
+    db: &Db,
+    caller: &Caller,
+    key: Option<&str>,
+    method: &Method,
+    path: &str,
+    body: &Value,
+) -> ApiResult<Begun> {
+    let key = key
         .filter(|k| !k.is_empty() && k.len() <= 200)
         .ok_or_else(|| {
             ApiError::invalid(
@@ -208,11 +261,13 @@ pub async fn idempotent(
         })?;
     let hash = sha256_hex(format!("{method} {path}\n{body}").as_bytes());
     let mut tx = db.begin().await?;
-    // A machine's token keeps its keys apart from its principal's and its other machines'
-    // (they share the authority): no one gets another's answer by sending the same key.
+    // Keys are the token's own (kept in the column `authority`): a delegation or a narrowed
+    // token of the same authority never gets another token's answer by sending the same key.
+    // A machine's token keeps its keys as before, apart from its principal's and its other
+    // machines'.
     let scope = match &caller.machine {
         Some(m) => format!("{}#{m}", caller.authority),
-        None => caller.authority.clone(),
+        None => caller.token.clone(),
     };
     if let Some(r) = stored(&mut tx, &scope, key).await? {
         return replay(r, &hash).map(Begun::Replay);
@@ -348,6 +403,30 @@ pub async fn project(db: &Db, caller: &Caller, project: &str, scope: Scope) -> A
     };
     caller.require(db, &id, scope).await?;
     Ok(id)
+}
+
+/// Commits a transaction that wrote events, and wakes the event streams.
+pub async fn done(db: &Db, tx: Tx<'_>) -> ApiResult<()> {
+    tx.commit().await?;
+    db.events.notify_waiters();
+    Ok(())
+}
+
+/// A failed INSERT: a unique constraint broken as `409 ALREADY_EXISTS` saying `what`; anything
+/// else as the database's error.
+pub fn unique(e: sqlx::Error, what: &str) -> ApiError {
+    if crate::db::is_unique_violation(&e) {
+        ApiError::conflict(Kind::AlreadyExists, what)
+    } else {
+        e.into()
+    }
+}
+
+/// A column of JSON text that may be null (or unreadable): its value, or null.
+pub fn json_col(r: &sqlx::any::AnyRow, column: &str) -> Value {
+    r.get::<Option<String>, _>(column)
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null)
 }
 
 /// Reads a JSON body field as a string.

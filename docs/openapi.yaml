@@ -85,7 +85,7 @@ paths:
           description: NOT_FOUND（値の Credential で、共有先の project がない、またはその admin でない）。
         '409':
           $ref: '#/components/responses/Error'
-          description: IDEMPOTENCY_MISMATCH（同じ鍵で別の要求）。
+          description: IDEMPOTENCY_MISMATCH（同じ鍵で別の要求）、または FAILED_PRECONDITION（owner の取り消していない Credential が 100 ある。マシンのトークンのものは数えない）。
         '500':
           $ref: '#/components/responses/Error'
     get:
@@ -94,9 +94,11 @@ paths:
       - credentials
       summary: 見える Credential を一覧する
       x-towa-scope: none
-      description: 'scope は求めない。取り消されたものも含め作成順に返し、呼び手が見てよいものだけを残す：
+      description: 'scope は求めない。取り消されたものも含め作成順に、呼び手が見てよいものだけを DB で選んで返す：
 
-        運用者はすべて、ほかは自分が owner のものと、共有先の project で machines:read を持つもの。
+        運用者はすべて、ほかは自分が owner のもの（トークンが credentials:write を持ち、共有先の project があれば
+
+        それに届くもの）と、共有先の project で machines:read を持つもの。
 
         '
       responses:
@@ -124,7 +126,7 @@ paths:
       - credentials
       summary: Credential を一つ見る
       x-towa-scope: none
-      description: scope は求めない。見てよくない Credential（運用者でも owner でもなく、共有先の project で machines:read もない）は NOT_FOUND。
+      description: scope は求めない。見てよくない Credential（運用者でもなく、credentials:write を持ち共有先の project に届く owner のトークンでもなく、共有先の project で machines:read もない）は NOT_FOUND。
       responses:
         '200':
           description: Credential（ログインがあればその状態を `login` に）。
@@ -161,7 +163,7 @@ paths:
           description: PERMISSION_DENIED（owner だがトークンに credentials:write がない）。
         '404':
           $ref: '#/components/responses/Error'
-          description: NOT_FOUND（ない、または運用者でも owner でもない）。
+          description: NOT_FOUND（ない、運用者でも owner でもない、または owner のトークンが共有先の project に届かない）。
         '500':
           $ref: '#/components/responses/Error'
   /v1/egress/{kind}:
@@ -584,7 +586,7 @@ paths:
       description: "OAuth App にデバイスコードを求め、利用者が入力するコードと入力先を返す。完了は towa-api の常駐処理が\n行い、Credential を作る（`credential`\
         \ を指定したときはその値を入れ替える）。\n- `project` を付けると、そのプロジェクトと共有する Credential になる（そのプロジェクトの管理者だけ。\n  メンバーには\
         \ 403、見えない者には 404）。\n- `credential` を付けると、同じ OAuth App のログインで作った Credential のログインのやり直し\n  （その持ち主か運用者だけ。共有のものはプロジェクトの管理者でもあること）。`project`\
-        \ とは同時に使えない。\n- 一つの authority が同時に待てるログインは 5 まで（超えると 409）。\n- towa-broker が設定されていなければ 400 UNSUPPORTED（スコープより先に確かめる）。\n\
+        \ とは同時に使えない。\n- 一つの authority が同時に待てるログインは 5 まで（超えると 409。同時に始めても一つずつ数える）。\n- towa-broker が設定されていなければ 400 UNSUPPORTED（スコープより先に確かめる）。\n\
         機械のトークンからは呼べない。\n"
       x-towa-scope: credentials:write
       parameters:
@@ -643,8 +645,10 @@ paths:
       tags:
       - logins
       summary: ログインを読む
-      description: 始めた authority と運用者だけ。ほかには 404。機械のトークンからは呼べない。
-      x-towa-scope: none
+      description: 始めた authority の、credentials:write を持ち、ログインが共有する project に届くトークンと、運用者だけ。
+
+        credentials:write のないトークンは、ログインを引く前に 403。ほかには 404。機械のトークンからは呼べない。
+      x-towa-scope: credentials:write（始めた本人）／ operator
       responses:
         '200':
           description: ログイン。
@@ -699,7 +703,9 @@ paths:
 
         `desired_state: deleted` にすると、そのマシンが作ったマシン（とその子孫）の削除も求める（できないものは残す）。
 
-        マシンの共有の一覧に入っていない呼び出し元は、マシンを読めれば `403`、読めなければ `404`。
+        マシンの共有の一覧に入っていない呼び出し元は、マシンを読めれば `403`、読めなければ `404`。一覧は、マシンの行を押さえてから読み直す。
+
+        `deleted` のマシンと消し終えたマシンは何も変えず `409`（FAILED_PRECONDITION）。
 
         '
       x-towa-scope: machines:write
@@ -1373,9 +1379,9 @@ paths:
       tags:
       - principals
       summary: 主体を作り、その最初のトークンを返す（運用者）
-      description: '冪等ではない（答えにトークンの秘密があり、保存しないため）。`operator: true` は、
+      description: '冪等ではない（答えにトークンの秘密があり、保存しないため）。主体は、運用者であってもなくても、
 
-        プロジェクトに絞られず期限もないトークンからだけ作れる。
+        プロジェクトに絞られず期限もない運用者のトークンからだけ作れる（ほかは 403）。名前 `project` は使えない（400）。
 
         '
       x-towa-scope: operator
@@ -2041,7 +2047,7 @@ paths:
         '404':
           $ref: '#/components/responses/Error'
         '409':
-          description: IDEMPOTENCY_MISMATCH。
+          description: IDEMPOTENCY_MISMATCH、または FAILED_PRECONDITION（プロジェクトに Webhook が 20 ある）。
           content:
             application/json:
               schema:
@@ -2435,7 +2441,7 @@ components:
       name: Idempotency-Key
       in: header
       required: true
-      description: 作成の要求を一度だけ行うための鍵（1 から 200 文字）。同じ鍵で別の要求を送ると IDEMPOTENCY_MISMATCH。
+      description: 作成の要求を一度だけ行うための鍵（1 から 200 文字）。トークンごとに覚える（マシンのトークンはマシンごと）。同じ鍵で別の要求を送ると IDEMPOTENCY_MISMATCH。
       schema:
         type: string
         minLength: 1

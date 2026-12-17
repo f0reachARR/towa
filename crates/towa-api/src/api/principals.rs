@@ -38,13 +38,15 @@ async fn whoami(caller: Caller) -> Json {
 
 type Json = axum::Json<Value>;
 
-/// An operator makes a principal and gets its first token, to hand over.
+/// An operator makes a principal and gets its first token, to hand over. From a token neither
+/// narrowed to projects nor expiring, operator or not: the new principal's token has every
+/// scope, no expiry and no parent, so it outlives the token that made it.
 async fn create_principal(
     State(s): State<AppState>,
     caller: Caller,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
-    caller.require_operator()?;
+    caller.require_full_operator()?;
     let name = field(&body, "name")?.to_owned();
     let kind = match opt_field(&body, "kind")? {
         None => PrincipalKind::Human,
@@ -61,9 +63,6 @@ async fn create_principal(
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(ApiError::invalid("operator", "true or false")),
     };
-    if operator {
-        caller.require_full_operator()?;
-    }
     // Not idempotent: the answer holds a token, which is not kept.
     let mut tx = s.db.begin().await?;
     let id = auth::create_principal(&mut tx, &name, kind, operator).await?;
@@ -77,8 +76,7 @@ async fn create_principal(
         &caller.actor(),
     )
     .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(Reply(
         StatusCode::CREATED,
         json!({"principal": {"id": id, "name": name, "kind": kind, "operator": operator}, "token": token}),
@@ -144,9 +142,9 @@ async fn create_token(
         Some(refs) => {
             let mut ids = BTreeSet::new();
             for r in refs {
-                // Only among the projects the caller may see: one it may not
-                // is answered as one that is not there.
-                let id: Option<String> = if caller.operator {
+                // Only among the projects the caller may see (and its token reaches): one it
+                // may not is answered as one that is not there.
+                let id: Option<String> = if caller.is_operator() {
                     sqlx::query("SELECT id FROM projects WHERE id = $1 OR name = $1")
                         .bind(&r)
                         .fetch_optional(&s.db.pool)
@@ -161,7 +159,8 @@ async fn create_token(
                     .fetch_optional(&s.db.pool)
                     .await?
                 }
-                .map(|row| row.get(0));
+                .map(|row| row.get::<String, _>(0))
+                .filter(|id| caller.reaches(Some(id)));
                 ids.insert(
                     id.ok_or_else(|| ApiError::invalid("projects", format!("no project {r}")))?,
                 );
@@ -202,40 +201,35 @@ async fn create_token(
         &caller.actor(),
     )
     .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(Reply(StatusCode::CREATED, json!(t)))
 }
 
-/// The caller's token and those made from it.
+/// The caller's token and those made from it, in one query.
 async fn list_tokens(State(s): State<AppState>, caller: Caller) -> ApiResult<Json> {
-    let mut out = vec![];
-    let mut frontier = vec![caller.token.clone()];
-    while let Some(t) = frontier.pop() {
-        let r = sqlx::query(
-            "SELECT id, holder, scopes, projects, expires_ms, revoked, description, created_ms FROM tokens WHERE id = $1",
-        )
-        .bind(&t)
-        .fetch_one(&s.db.pool)
-        .await?;
-        out.push(json!({
-            "id": r.get::<String, _>("id"),
-            "holder": r.get::<String, _>("holder"),
-            "scopes": serde_json::from_str::<Value>(&r.get::<String, _>("scopes")).unwrap_or(Value::Null),
-            "projects": r.get::<Option<String>, _>("projects").and_then(|p| serde_json::from_str::<Value>(&p).ok()),
-            "expires_ms": r.get::<Option<i64>, _>("expires_ms"),
-            "revoked": r.get::<i64, _>("revoked") != 0,
-            "description": r.get::<String, _>("description"),
-            "created_ms": r.get::<i64, _>("created_ms"),
-        }));
-        for c in sqlx::query("SELECT id FROM tokens WHERE parent = $1")
-            .bind(&t)
-            .fetch_all(&s.db.pool)
-            .await?
-        {
-            frontier.push(c.get(0));
-        }
-    }
+    let rows = sqlx::query(
+        "WITH RECURSIVE d(id) AS (SELECT CAST($1 AS TEXT) UNION SELECT t.id FROM tokens t JOIN d ON t.parent = d.id) \
+         SELECT id, holder, scopes, projects, expires_ms, revoked, description, created_ms FROM tokens \
+         WHERE id IN (SELECT id FROM d) ORDER BY created_ms, id",
+    )
+    .bind(&caller.token)
+    .fetch_all(&s.db.pool)
+    .await?;
+    let out: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<String, _>("id"),
+                "holder": r.get::<String, _>("holder"),
+                "scopes": serde_json::from_str::<Value>(&r.get::<String, _>("scopes")).unwrap_or(Value::Null),
+                "projects": crate::api::json_col(r, "projects"),
+                "expires_ms": r.get::<Option<i64>, _>("expires_ms"),
+                "revoked": r.get::<i64, _>("revoked") != 0,
+                "description": r.get::<String, _>("description"),
+                "created_ms": r.get::<i64, _>("created_ms"),
+            })
+        })
+        .collect();
     Ok(axum::Json(json!({"tokens": out})))
 }
 
@@ -256,7 +250,6 @@ async fn revoke_token(
         &caller.actor(),
     )
     .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

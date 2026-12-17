@@ -9,10 +9,12 @@
 //! Revoking a token ends every token made from it: the chain is walked at
 //! every use.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use sqlx::Row;
+use sqlx::any::AnyRow;
 use subtle::ConstantTimeEq;
 
 use crate::db::{Db, Tx, flag, now_ms};
@@ -56,30 +58,12 @@ crate::str_enum! {
     }
 }
 
-/// A role in a project; each includes the ones before it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    Viewer,
-    Member,
-    Admin,
-}
-
-impl Role {
-    pub fn parse(s: &str) -> Option<Role> {
-        match s {
-            "viewer" => Some(Role::Viewer),
-            "member" => Some(Role::Member),
-            "admin" => Some(Role::Admin),
-            _ => None,
-        }
-    }
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Role::Viewer => "viewer",
-            Role::Member => "member",
-            Role::Admin => "admin",
-        }
+crate::str_enum! {
+    /// A role in a project; each includes the ones before it (the order of the variants).
+    pub enum Role {
+        Viewer = "viewer",
+        Member = "member",
+        Admin = "admin",
     }
 }
 
@@ -115,6 +99,9 @@ pub struct Caller {
     /// The authority is an operator, who has every role in every project: what a machine's
     /// token, which never acts as an operator, still counts as its role.
     pub authority_operator: bool,
+    /// The authority's role in each project looked up so far: once per project for the
+    /// request this caller is made for (a long stream takes a `fresh` copy to look again).
+    roles: Arc<Mutex<HashMap<String, Option<Role>>>>,
 }
 
 impl Caller {
@@ -130,6 +117,21 @@ impl Caller {
     pub fn has_scope(&self, scope: Scope) -> bool {
         self.scopes.contains(&scope)
             || (scope == Scope::MachinesPort && self.scopes.contains(&Scope::MachinesExec))
+    }
+
+    /// Whether the token reaches `project` (None: something of no project, which it does).
+    pub fn reaches(&self, project: Option<&str>) -> bool {
+        match (project, &self.projects) {
+            (Some(p), Some(mine)) => mine.contains(p),
+            _ => true,
+        }
+    }
+
+    /// Whether the caller acts on its authority's own `owner`'s resource (a Credential, a
+    /// login) with `scope`: the authority is the owner, the token has the scope and reaches
+    /// the project the resource is shared with, if any.
+    pub fn owns(&self, owner: &str, project: Option<&str>, scope: Scope) -> bool {
+        self.authority == owner && self.has_scope(scope) && self.reaches(project)
     }
 
     /// An operator acting as one: the scope, and an operator as the authority.
@@ -156,14 +158,14 @@ impl Caller {
         Ok(())
     }
 
-    /// An operator's action that makes another operator: from a token that
-    /// is neither narrowed to projects nor expiring, since what it makes
-    /// outlives it (a new principal's token has no parent to revoke with).
+    /// An operator's action that makes a principal: from a token that is neither narrowed to
+    /// projects nor expiring, since what it makes outlives it (a new principal's token has no
+    /// parent to revoke with, no expiry and every scope).
     pub fn require_full_operator(&self) -> ApiResult<()> {
         self.require_operator()?;
         if self.projects.is_some() || self.expires_ms.is_some() {
             return Err(ApiError::denied(
-                "only a token neither narrowed to projects nor expiring may make an operator",
+                "only a token neither narrowed to projects nor expiring may make a principal",
             ));
         }
         Ok(())
@@ -172,6 +174,14 @@ impl Caller {
     /// `scope` in `project`: the token's scope and project restriction, and
     /// the authority's role there (operators have every role).
     pub async fn require(&self, db: &Db, project: &str, scope: Scope) -> ApiResult<()> {
+        self.require_in(&db.pool, project, scope).await
+    }
+
+    /// `require`, looking the role up on `conn` (a transaction's, say).
+    pub async fn require_in<'c, E>(&self, conn: E, project: &str, scope: Scope) -> ApiResult<()>
+    where
+        E: sqlx::Executor<'c, Database = sqlx::Any>,
+    {
         self.require_scope(scope)?;
         if let Some(p) = &self.projects
             && !p.contains(project)
@@ -180,41 +190,68 @@ impl Caller {
             // which names exist beyond its reach.
             return Err(ApiError::not_found("project"));
         }
-        if self.is_operator() || (self.machine.is_some() && self.authority_operator) {
+        if self.has_every_role() {
             return Ok(());
         }
-        let role = sqlx::query("SELECT role FROM members WHERE project = $1 AND principal = $2")
-            .bind(project)
-            .bind(&self.authority)
-            .fetch_optional(&db.pool)
-            .await?
-            .and_then(|r| Role::parse(&r.get::<String, _>(0)));
-        match role {
+        match self.role(conn, project).await? {
             Some(r) if r >= role_for(scope) => Ok(()),
             // Not telling apart "no such project" and "not yours".
             _ => Err(ApiError::not_found("project")),
         }
     }
 
+    /// An operator, or a machine's token whose authority is one: every role in every project.
+    pub fn has_every_role(&self) -> bool {
+        self.is_operator() || (self.machine.is_some() && self.authority_operator)
+    }
+
+    /// The authority's role in `project`, looked up once per caller.
+    async fn role<'c, E>(&self, conn: E, project: &str) -> ApiResult<Option<Role>>
+    where
+        E: sqlx::Executor<'c, Database = sqlx::Any>,
+    {
+        if let Some(r) = self.roles.lock().expect("not poisoned").get(project) {
+            return Ok(*r);
+        }
+        let role = sqlx::query("SELECT role FROM members WHERE project = $1 AND principal = $2")
+            .bind(project)
+            .bind(&self.authority)
+            .fetch_optional(conn)
+            .await?
+            .and_then(|r| Role::parse(&r.get::<String, _>(0)));
+        self.roles
+            .lock()
+            .expect("not poisoned")
+            .insert(project.to_owned(), role);
+        Ok(role)
+    }
+
+    /// This caller with no role looked up yet: for what outlives a request (a stream).
+    pub fn fresh(&self) -> Caller {
+        Caller {
+            roles: Default::default(),
+            ..self.clone()
+        }
+    }
+
     /// The projects this caller can see.
     pub async fn visible_projects(&self, db: &Db) -> ApiResult<Vec<String>> {
-        let all: Vec<String> =
-            if self.is_operator() || (self.machine.is_some() && self.authority_operator) {
-                sqlx::query("SELECT id FROM projects")
-                    .fetch_all(&db.pool)
-                    .await?
-                    .iter()
-                    .map(|r| r.get(0))
-                    .collect()
-            } else {
-                sqlx::query("SELECT project FROM members WHERE principal = $1")
-                    .bind(&self.authority)
-                    .fetch_all(&db.pool)
-                    .await?
-                    .iter()
-                    .map(|r| r.get(0))
-                    .collect()
-            };
+        let all: Vec<String> = if self.has_every_role() {
+            sqlx::query("SELECT id FROM projects")
+                .fetch_all(&db.pool)
+                .await?
+                .iter()
+                .map(|r| r.get(0))
+                .collect()
+        } else {
+            sqlx::query("SELECT project FROM members WHERE principal = $1")
+                .bind(&self.authority)
+                .fetch_all(&db.pool)
+                .await?
+                .iter()
+                .map(|r| r.get(0))
+                .collect()
+        };
         Ok(all
             .into_iter()
             .filter(|p| self.projects.as_ref().is_none_or(|s| s.contains(p)))
@@ -237,109 +274,108 @@ fn parse_token(s: &str) -> Option<(&str, &str)> {
     Some((id, secret))
 }
 
+/// The longest chain of tokens (a token, its parent, and so on) that is used: a longer one, or
+/// a cycle, is refused.
+const MAX_CHAIN: i64 = 32;
+
+/// The chain of the token `$1`: it and each parent up to one without, nearest first (`depth`
+/// from 1), one link past `MAX_CHAIN` at most. A parent that is not there is a row with no
+/// token; a principal that is not there, one with no principal's columns.
+macro_rules! chain_cte {
+    () => {
+        "WITH RECURSIVE chain(id, depth) AS (SELECT CAST($1 AS TEXT), CAST(1 AS BIGINT) \
+         UNION ALL SELECT t.parent, c.depth + 1 FROM chain c JOIN tokens t ON t.id = c.id \
+         WHERE t.parent IS NOT NULL AND c.depth <= $2) "
+    };
+}
+
+/// Each link of a chain with what checking it takes, in one query.
+const CHAIN: &str = concat!(
+    chain_cte!(),
+    "SELECT c.depth, t.id, t.secret_hash, t.authority, t.holder, t.parent, t.scopes, t.projects, \
+     t.expires_ms, t.revoked, h.machine, a.operator, a.disabled AS a_disabled, h.disabled AS h_disabled \
+     FROM chain c LEFT JOIN tokens t ON t.id = c.id LEFT JOIN principals a ON a.id = t.authority \
+     LEFT JOIN principals h ON h.id = t.holder ORDER BY c.depth"
+);
+
+/// The IDs of a chain, nearest first.
+const CHAIN_IDS: &str = concat!(chain_cte!(), "SELECT id FROM chain ORDER BY depth");
+
+/// The links of `id`'s chain, if every one is there and good now (not revoked, not expired,
+/// both principals there and not disabled) and the last has no parent; None otherwise.
+async fn good_chain(db: &Db, id: &str) -> Result<Option<Vec<AnyRow>>, sqlx::Error> {
+    let rows = sqlx::query(CHAIN)
+        .bind(id)
+        .bind(MAX_CHAIN)
+        .fetch_all(&db.pool)
+        .await?;
+    let now = now_ms();
+    // Whether the link is there and good now, and whether it is a root (has no parent).
+    let good = |r: &AnyRow| -> Option<(bool, bool)> {
+        let parent: Option<String> = r.try_get("parent").ok()?;
+        let _: String = r.try_get::<Option<String>, _>("id").ok().flatten()?;
+        let a_disabled: i64 = r.try_get::<Option<i64>, _>("a_disabled").ok().flatten()?;
+        let h_disabled: i64 = r.try_get::<Option<i64>, _>("h_disabled").ok().flatten()?;
+        let revoked: i64 = r.try_get::<Option<i64>, _>("revoked").ok().flatten()?;
+        let expires: Option<i64> = r.try_get("expires_ms").ok()?;
+        let ok =
+            revoked == 0 && expires.is_none_or(|e| e > now) && a_disabled == 0 && h_disabled == 0;
+        Some((ok, parent.is_none()))
+    };
+    // Every link good, the chain whole (each the parent of the one before), the last a root.
+    let whole = !rows.is_empty()
+        && rows.len() as i64 <= MAX_CHAIN
+        && rows.iter().enumerate().all(|(i, r)| {
+            let last = i + 1 == rows.len();
+            matches!(good(r), Some((true, root)) if root == last)
+        });
+    Ok(whole.then_some(rows))
+}
+
 /// Checks a bearer token and its whole chain.
 pub async fn authenticate(db: &Db, bearer: &str) -> ApiResult<Caller> {
     let bad = || ApiError::unauthenticated("the token is not valid");
     let (id, secret) = parse_token(bearer).ok_or_else(bad)?;
-    let now = now_ms();
-    let mut caller: Option<Caller> = None;
-    let mut next = Some(id.to_owned());
-    let mut depth = 0;
-    while let Some(id) = next.take() {
-        depth += 1;
-        if depth > 32 {
-            return Err(bad());
-        }
-        let r = sqlx::query(
-            "SELECT t.id, t.secret_hash, t.authority, t.holder, t.parent, t.scopes, t.projects, \
-             t.expires_ms, t.revoked, h.machine, a.operator, a.disabled AS a_disabled, h.disabled AS h_disabled \
-             FROM tokens t JOIN principals a ON a.id = t.authority JOIN principals h ON h.id = t.holder \
-             WHERE t.id = $1",
-        )
-        .bind(&id)
-        .fetch_optional(&db.pool)
-        .await?
-        .ok_or_else(bad)?;
-        if caller.is_none() {
-            let want = r.get::<String, _>("secret_hash");
-            let got = sha256_hex(secret.as_bytes());
-            if !bool::from(want.as_bytes().ct_eq(got.as_bytes())) {
-                return Err(bad());
-            }
-        }
-        let revoked: i64 = r.get("revoked");
-        let expires: Option<i64> = r.get("expires_ms");
-        let disabled = r.get::<i64, _>("a_disabled") != 0 || r.get::<i64, _>("h_disabled") != 0;
-        if revoked != 0 || expires.is_some_and(|e| e <= now) || disabled {
-            return Err(bad());
-        }
-        if caller.is_none() {
-            // A scope this version does not know (from a newer one) gives nothing.
-            let scopes: BTreeSet<Scope> =
-                serde_json::from_str::<Vec<String>>(&r.get::<String, _>("scopes"))
-                    .map_err(ApiError::internal)?
-                    .iter()
-                    .filter_map(|s| Scope::parse(s))
-                    .collect();
-            let projects: Option<BTreeSet<String>> = r
-                .get::<Option<String>, _>("projects")
-                .map(|p| serde_json::from_str(&p))
-                .transpose()
-                .map_err(ApiError::internal)?;
-            let machine: Option<String> = r.get("machine");
-            caller = Some(Caller {
-                token: r.get("id"),
-                authority: r.get("authority"),
-                holder: r.get("holder"),
-                // A machine never acts as an operator, whoever it works for.
-                operator: machine.is_none() && r.get::<i64, _>("operator") != 0,
-                authority_operator: r.get::<i64, _>("operator") != 0,
-                scopes,
-                projects,
-                expires_ms: expires,
-                machine,
-            });
-        }
-        next = r.get("parent");
+    let rows = good_chain(db, id).await?.ok_or_else(bad)?;
+    let r = &rows[0];
+    let want = r.get::<String, _>("secret_hash");
+    let got = sha256_hex(secret.as_bytes());
+    if !bool::from(want.as_bytes().ct_eq(got.as_bytes())) {
+        return Err(bad());
     }
-    caller.ok_or_else(bad)
+    // A scope this version does not know (from a newer one) gives nothing.
+    let scopes: BTreeSet<Scope> =
+        serde_json::from_str::<Vec<String>>(&r.get::<String, _>("scopes"))
+            .map_err(ApiError::internal)?
+            .iter()
+            .filter_map(|s| Scope::parse(s))
+            .collect();
+    let projects: Option<BTreeSet<String>> = r
+        .get::<Option<String>, _>("projects")
+        .map(|p| serde_json::from_str(&p))
+        .transpose()
+        .map_err(ApiError::internal)?;
+    let machine: Option<String> = r.get("machine");
+    let operator = r.get::<Option<i64>, _>("operator").unwrap_or(0) != 0;
+    Ok(Caller {
+        token: r.get("id"),
+        authority: r.get("authority"),
+        holder: r.get("holder"),
+        // A machine never acts as an operator, whoever it works for.
+        operator: machine.is_none() && operator,
+        authority_operator: operator,
+        scopes,
+        projects,
+        expires_ms: r.get("expires_ms"),
+        machine,
+        roles: Default::default(),
+    })
 }
 
 /// Whether the caller's token and its chain are still good (for long
 /// streams, which outlive the check made when they opened).
 pub async fn still_valid(db: &Db, caller: &Caller) -> bool {
-    let now = now_ms();
-    let mut next = Some(caller.token.clone());
-    let mut depth = 0;
-    while let Some(id) = next.take() {
-        depth += 1;
-        if depth > 32 {
-            return false;
-        }
-        let Ok(Some(r)) = sqlx::query(
-            "SELECT t.parent, t.expires_ms, t.revoked, a.disabled AS a_disabled, h.disabled AS h_disabled \
-             FROM tokens t JOIN principals a ON a.id = t.authority JOIN principals h ON h.id = t.holder \
-             WHERE t.id = $1",
-        )
-        .bind(&id)
-        .fetch_optional(&db.pool)
-        .await
-        else {
-            return false;
-        };
-        let expired = r
-            .get::<Option<i64>, _>("expires_ms")
-            .is_some_and(|e| e <= now);
-        if r.get::<i64, _>("revoked") != 0
-            || expired
-            || r.get::<i64, _>("a_disabled") != 0
-            || r.get::<i64, _>("h_disabled") != 0
-        {
-            return false;
-        }
-        next = r.get("parent");
-    }
-    true
+    matches!(good_chain(db, &caller.token).await, Ok(Some(_)))
 }
 
 /// What a new token may hold.
@@ -503,9 +539,9 @@ pub async fn end_machine_principal(
     lineage: bool,
 ) -> Result<(), sqlx::Error> {
     let machines = if lineage {
-        "WITH RECURSIVE d(id) AS (SELECT CAST($1 AS TEXT) UNION SELECT m.id FROM machines m JOIN d ON m.parent = d.id) SELECT id FROM d"
+        crate::tree::self_and_below("$1")
     } else {
-        "SELECT CAST($1 AS TEXT)"
+        "SELECT CAST($1 AS TEXT)".to_owned()
     };
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE principals SET disabled = 1 WHERE machine IN ({machines})"
@@ -527,32 +563,15 @@ pub async fn end_machine_principal(
 /// token for an operator. A narrowed token cannot revoke its parent.
 pub async fn revoke(tx: &mut Tx<'_>, caller: &Caller, id: &str) -> ApiResult<()> {
     caller.require_scope(Scope::TokensWrite)?;
-    let allowed = if caller.is_operator() {
-        true
-    } else {
-        // Walk up from `id`: it must reach the caller's token.
-        let mut cur = Some(id.to_owned());
-        let mut ok = false;
-        let mut depth = 0;
-        while let Some(t) = cur.take() {
-            depth += 1;
-            if depth > 32 {
-                break;
-            }
-            if t == caller.token {
-                ok = true;
-                break;
-            }
-            let Some(r) = sqlx::query("SELECT parent FROM tokens WHERE id = $1")
-                .bind(&t)
-                .fetch_optional(&mut **tx)
-                .await?
-            else {
-                break;
-            };
-            cur = r.get("parent");
-        }
-        ok
+    let allowed = caller.is_operator() || {
+        // `id`'s chain must reach the caller's token.
+        sqlx::query(CHAIN_IDS)
+            .bind(id)
+            .bind(MAX_CHAIN)
+            .fetch_all(&mut **tx)
+            .await?
+            .iter()
+            .any(|r| r.get::<String, _>(0) == caller.token)
     };
     if !allowed {
         return Err(ApiError::not_found("token"));
@@ -586,6 +605,16 @@ pub async fn create_principal(
         return Err(ApiError::invalid(
             "name",
             "1 to 100 of letters, digits, '-', '.' and '@'",
+        ));
+    }
+    // A machine's list names principals and this keyword in one place (crate::sharing).
+    if name.eq_ignore_ascii_case(crate::sharing::PROJECT) {
+        return Err(ApiError::invalid(
+            "name",
+            format!(
+                "{} is reserved (a machine's list uses it for the whole project)",
+                crate::sharing::PROJECT
+            ),
         ));
     }
     let id = new_id("prn");

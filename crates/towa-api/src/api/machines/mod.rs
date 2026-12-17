@@ -9,12 +9,13 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use sqlx::any::AnyRow;
 
-use super::images::{Table, deletable, owned};
+use super::access::{Table, deletable, hold_operated, owned};
 use super::{AppState, Reply, opt_field, project};
 use crate::auth::{Caller, Scope};
 use crate::db::{Tx, now_ms};
 use crate::error::{ApiError, ApiResult, Kind};
 use crate::events::{EventKind, emit};
+use crate::hello::Hello;
 use crate::states::{Desired, RestorePolicy};
 
 mod create;
@@ -46,7 +47,7 @@ pub(crate) fn machine_json(r: &sqlx::any::AnyRow) -> Value {
         "network": r.get::<String, _>("network"),
         // profile, added rulesets and Credentials by slot (GET .../egress has what is in
         // effect).
-        "egress": r.get::<Option<String>, _>("egress").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+        "egress": crate::api::json_col(r, "egress"),
         "resources": {
             "vcpus": r.get::<i64, _>("vcpus"),
             "memory_bytes": r.get::<i64, _>("memory_bytes"),
@@ -61,11 +62,11 @@ pub(crate) fn machine_json(r: &sqlx::any::AnyRow) -> Value {
         "observed": {
             "phase": r.get::<String, _>("phase"),
             "generation": r.get::<i64, _>("observed_generation"),
-            "error": r.get::<Option<String>, _>("error").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+            "error": crate::api::json_col(r, "error"),
         },
         // Why the latest declaration has not reached the node yet (it is
         // sent again), or why the node refused it (it is not).
-        "declaration_error": r.get::<Option<String>, _>("declaration_error").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+        "declaration_error": crate::api::json_col(r, "declaration_error"),
         // The node refused the latest declaration for good: it is not sent again, and the
         // machine will not get to the desired state until it is declared anew.
         "declaration_rejected": r.get::<i64, _>("rejected_generation") == r.get::<i64, _>("generation"),
@@ -73,10 +74,10 @@ pub(crate) fn machine_json(r: &sqlx::any::AnyRow) -> Value {
         // Suspended when idle this long with no lease (null: never).
         "idle_suspend_secs": r.get::<Option<i64>, _>("idle_suspend_ms").map(|ms| ms / 1000),
         // The node's last restore of it: from its image, or afresh (cold_boot).
-        "last_restore": r.get::<Option<String>, _>("last_restore").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+        "last_restore": crate::api::json_col(r, "last_restore"),
         // The machine that made it with its own token (ADR 6), and what it may make itself.
         "parent": r.get::<Option<String>, _>("parent"),
-        "spawn": r.get::<Option<String>, _>("spawn").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+        "spawn": crate::api::json_col(r, "spawn"),
         "forgotten": r.get::<i64, _>("forgotten") != 0,
         "created_ms": r.get::<i64, _>("created_ms"),
         "updated_ms": r.get::<i64, _>("updated_ms"),
@@ -111,41 +112,34 @@ fn idle_suspend(body: &Value) -> ApiResult<Option<Option<i64>>> {
     }
 }
 
-/// Whether the node's runtime class reports `suspend`.
-pub(crate) fn class_suspends(hello: &Value, class: &str) -> bool {
-    hello["runtime_classes"].as_array().is_some_and(|a| {
-        a.iter().any(|c| {
-            c["name"] == class
-                && c["capabilities"].as_array().is_some_and(|caps| {
-                    caps.iter()
-                        .any(|x| x == towa_node_proto::capability::CLASS_SUSPEND)
-                })
-        })
-    })
-}
-
 async fn list(
     State(s): State<AppState>,
     caller: Caller,
     Path(p): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
     let project = project(&s.db, &caller, &p, Scope::MachinesRead).await?;
-    let rows = sqlx::query(
-        "SELECT * FROM machines WHERE project = $1 AND forgotten = 0 ORDER BY created_ms",
-    )
-    .bind(&project)
-    .fetch_all(&s.db.pool)
-    .await?;
-    let mut out = Vec::new();
-    for r in &rows {
-        // A machine's token sees the machines it made and theirs.
-        if let Some(me) = &caller.machine
-            && !descends(&s.db, me, &r.get::<String, _>("id")).await?
-        {
-            continue;
+    let rows = match &caller.machine {
+        None => {
+            sqlx::query(
+                "SELECT * FROM machines WHERE project = $1 AND forgotten = 0 ORDER BY created_ms",
+            )
+            .bind(&project)
+            .fetch_all(&s.db.pool)
+            .await?
         }
-        out.push(machine_json(r));
-    }
+        // A machine's token sees the machines it made and theirs.
+        Some(me) => {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT * FROM machines WHERE project = $1 AND forgotten = 0 AND id IN ({}) ORDER BY created_ms",
+                crate::tree::below("$2")
+            )))
+            .bind(&project)
+            .bind(me)
+            .fetch_all(&s.db.pool)
+            .await?
+        }
+    };
+    let out: Vec<Value> = rows.iter().map(machine_json).collect();
     Ok(axum::Json(json!({"machines": out})))
 }
 
@@ -197,15 +191,11 @@ async fn apply(
     let project: String = r.get("project");
     let if_match = if_match(headers)?;
     let mut tx = s.db.begin().await?;
-    let cur = sqlx::query(
-        "SELECT m.desired, m.generation, m.restore_policy, m.runtime_class, n.hello \
-         FROM machines m JOIN nodes n ON n.id = m.node WHERE m.id = $1",
-    )
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let (cur_desired, generation, cur_policy): (String, i64, String) =
-        (cur.get(0), cur.get(1), cur.get(2));
+    let Some(cur) = hold(&mut tx, caller, id, &change).await? else {
+        // Deleted again: as it is, nothing changed.
+        return Ok(machine_json(&r));
+    };
+    let (cur_desired, generation, cur_policy) = (cur.desired, cur.generation, cur.policy);
     if let Some(g) = if_match
         && g != generation
     {
@@ -216,25 +206,15 @@ async fn apply(
         )
         .with("generation", generation));
     }
-    let cur_desired = Desired::parse(&cur_desired);
-    let cur_policy = RestorePolicy::parse(&cur_policy).unwrap_or(RestorePolicy::Require);
     let want = change.desired.or(cur_desired).unwrap_or(Desired::Running);
     let policy = change.restore_policy.unwrap_or(cur_policy);
-    if cur_desired == Some(Desired::Deleted) && want != Desired::Deleted {
-        return Err(ApiError::precondition("the machine is being deleted"));
-    }
-    let hello: Value = cur
-        .get::<Option<String>, _>(4)
-        .and_then(|h| serde_json::from_str(&h).ok())
-        .unwrap_or(Value::Null);
-    let class: String = cur.get(3);
     let wants_suspend = (want == Desired::Suspended && cur_desired != Some(want))
         || matches!(change.idle_suspend_ms, Some(Some(_)));
-    if wants_suspend && !class_suspends(&hello, &class) {
+    if wants_suspend && !cur.hello.suspends(&cur.class) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             Kind::Unsupported,
-            format!("{class} cannot suspend"),
+            format!("{} cannot suspend", cur.class),
         ));
     }
     let now = now_ms();
@@ -283,9 +263,56 @@ async fn apply(
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
-    tx.commit().await?;
-    s.db.events.notify_waiters();
+    crate::api::done(&s.db, tx).await?;
     Ok(machine_json(&m))
+}
+
+/// The machine as a change finds it, its row locked.
+struct Current {
+    desired: Option<Desired>,
+    generation: i64,
+    policy: RestorePolicy,
+    class: String,
+    hello: Hello,
+}
+
+/// The machine's row locked for `change`, after the egress version if deleting it revokes its
+/// Credentials (which changes what is assembled; the order every writer takes), and the list
+/// read again: it may have changed since `Change::target`. None: deleted already, and `change`
+/// is a DELETE, which then changes nothing; a PATCH of a deleted machine is refused.
+async fn hold(
+    tx: &mut Tx<'_>,
+    caller: &Caller,
+    id: &str,
+    change: &Change,
+) -> ApiResult<Option<Current>> {
+    if change.desired == Some(Desired::Deleted) && holds_credentials(tx, id).await? {
+        crate::egress::bump(tx).await?;
+    }
+    hold_operated(tx, caller, id, change.by_delete).await?;
+    let cur = sqlx::query(
+        "SELECT m.desired, m.generation, m.restore_policy, m.runtime_class, n.hello, m.forgotten \
+         FROM machines m JOIN nodes n ON n.id = m.node WHERE m.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let desired = Desired::parse(&cur.get::<String, _>(0));
+    if desired == Some(Desired::Deleted) || cur.get::<i64, _>(5) != 0 {
+        if change.by_delete {
+            return Ok(None);
+        }
+        return Err(ApiError::precondition(
+            "the machine is deleted or being deleted: nothing of it changes any more",
+        ));
+    }
+    Ok(Some(Current {
+        desired,
+        generation: cur.get(1),
+        policy: RestorePolicy::parse(&cur.get::<String, _>(2)).unwrap_or(RestorePolicy::Require),
+        class: cur.get(3),
+        hello: Hello::parse(cur.get::<Option<String>, _>(4).as_deref()),
+    }))
 }
 
 /// `If-Match: <generation>`, if sent.
@@ -322,9 +349,22 @@ async fn not_changed(tx: &mut Tx<'_>, id: &str) -> ApiResult<ApiError> {
     ))
 }
 
-/// Its own token goes with it, and with the token what it could reach (ADR 6).
+/// Whether Credentials of the machine (its own token's) are still in effect.
+async fn holds_credentials(tx: &mut Tx<'_>, id: &str) -> ApiResult<bool> {
+    Ok(
+        sqlx::query("SELECT 1 FROM credentials WHERE machine = $1 AND revoked = 0")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .is_some(),
+    )
+}
+
+/// Its own token goes with it, and with the token what it could reach (ADR 6); so do the
+/// tokens of every machine below it, made with its authority, at once: their own deletion
+/// follows after this commits and may fail (an image being committed from one).
 async fn end_own_token(tx: &mut Tx<'_>, id: &str) -> ApiResult<()> {
-    crate::auth::end_machine_principal(tx, id, false).await?;
+    crate::auth::end_machine_principal(tx, id, true).await?;
     sqlx::query("DELETE FROM credential_values WHERE credential IN (SELECT id FROM credentials WHERE machine = $1)")
         .bind(id)
         .execute(&mut **tx)

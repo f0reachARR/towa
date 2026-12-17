@@ -208,3 +208,74 @@ async fn tokens_narrow_delegate_and_die_with_their_parent() {
         assert!(authenticate(&db, &other).await.is_err(), "{name}");
     }
 }
+
+/// A chain with a link that is not there, a cycle, or one longer than 32 tokens is refused, as
+/// is a token whose principal is not there; `still_valid` says the same.
+#[tokio::test]
+async fn broken_chains_are_refused() {
+    for (name, db, _d) in common::dbs().await {
+        let (admin, root) = bootstrap(&db, "admin").await.unwrap();
+        let child = issue(
+            &db,
+            &root.token,
+            TokenSpec {
+                scopes: scopes(&["tokens:write"]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let caller = authenticate(&db, &child).await.unwrap();
+        assert!(auth::still_valid(&db, &caller).await, "{name}");
+        let root_id = authenticate(&db, &root.token).await.unwrap().token;
+        let set_parent = |parent: Option<String>| {
+            let (db, root_id) = (&db, root_id.clone());
+            async move {
+                sqlx::query("UPDATE tokens SET parent = $1 WHERE id = $2")
+                    .bind(parent)
+                    .bind(root_id)
+                    .execute(&db.pool)
+                    .await
+                    .unwrap();
+            }
+        };
+        // The root's parent is not there.
+        set_parent(Some("tok_aaaaaaaaaaaaaaaaaaaa".into())).await;
+        assert!(authenticate(&db, &child).await.is_err(), "{name}");
+        assert!(!auth::still_valid(&db, &caller).await, "{name}");
+        // A cycle: the root's parent is its child.
+        set_parent(Some(caller.token.clone())).await;
+        assert!(authenticate(&db, &child).await.is_err(), "{name}");
+        assert!(authenticate(&db, &root.token).await.is_err(), "{name}");
+        set_parent(None).await;
+        assert!(authenticate(&db, &child).await.is_ok(), "{name}");
+        // 32 tokens in a line pass; 33 do not.
+        let mut line = vec![root.token.clone(), child.clone()];
+        while line.len() < 33 {
+            let next = issue(
+                &db,
+                line.last().unwrap(),
+                TokenSpec {
+                    scopes: scopes(&["tokens:write"]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            line.push(next);
+        }
+        assert!(authenticate(&db, &line[31]).await.is_ok(), "{name}");
+        assert!(authenticate(&db, &line[32]).await.is_err(), "{name}");
+        // A principal that is not there.
+        sqlx::query("UPDATE tokens SET holder = 'prn_aaaaaaaaaaaaaaaaaaaa' WHERE id = $1")
+            .bind(&caller.token)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(authenticate(&db, &child).await.is_err(), "{name}");
+        assert!(
+            authenticate(&db, &root.token).await.is_ok(),
+            "{name}: {admin}"
+        );
+    }
+}

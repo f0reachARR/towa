@@ -149,7 +149,7 @@ towa は、承認の依頼を資源として持たない。
 | EgressSecretSource | `/v1/egress/secret-sources/{name}` | kanata の secret source の JSON | 運用者（`operator`） |
 | EgressRuleset | `/v1/egress/rulesets/{name}` | kanata の ruleset の JSON | 運用者 |
 | EgressProfile | `/v1/egress/profiles/{name}` | kanata の profile の JSON（slot の割り当ては持たない） | 運用者 |
-| Credential | `/v1/credentials` | 持ち主の Principal、secret source と `ref`、使える `<ruleset>.<slot>`、Project で共有するか | `ref` で登録するのは運用者、値を送って登録するのは持ち主（`credentials:write`、段階 2a）。取り消しは持ち主（`credentials:write`）か運用者 |
+| Credential | `/v1/credentials` | 持ち主の Principal、secret source と `ref`、使える `<ruleset>.<slot>`、Project で共有するか | `ref` で登録するのは運用者、値を送って登録するのは持ち主（`credentials:write`、段階 2a）。取り消しは持ち主（`credentials:write`）か運用者。読むのは運用者、持ち主、共有した Project を読める人（`machines:read`）で、持ち主のトークンは `credentials:write` を持ち、共有した Project に届くものに限る。一覧は、見えるものだけを DB で選ぶ。説明は 500 バイトまで、取り消していない Credential は持ち主ごとに 100 まで（マシンのトークンのものは数えない。超えると `409`） |
 | Machine の egress の欄 | `/v1/machines/{id}/egress` | profile、追加の ruleset、slot ごとの Credential | `machines:write` |
 | 期限つきの許可 | `/v1/machines/{id}/egress/grants`、`/v1/grants/{id}` | allow だけの ruleset（宛先とポート）と期限（省くとマシンの削除まで） | `egress:grant`（Project の admin） |
 
