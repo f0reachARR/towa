@@ -134,9 +134,16 @@ impl Caller {
         self.authority == owner && self.has_scope(scope) && self.reaches(project)
     }
 
-    /// An operator acting as one: the scope, and an operator as the authority.
+    /// An operator acting as one: the scope, an operator as the authority, and a token not
+    /// narrowed to projects (one that is acts as a member of them: `member_floor`).
     pub fn is_operator(&self) -> bool {
-        self.operator && self.has_scope(Scope::Operator)
+        self.operator && self.has_scope(Scope::Operator) && self.projects.is_none()
+    }
+
+    /// An operator's token narrowed to projects: no operator, but at least a member of each
+    /// project it reaches, whether or not the operator is in its members.
+    fn member_floor(&self) -> bool {
+        self.operator && self.has_scope(Scope::Operator) && self.projects.is_some()
     }
 
     pub fn require_scope(&self, scope: Scope) -> ApiResult<()> {
@@ -149,23 +156,29 @@ impl Caller {
         }
     }
 
-    /// An operator's action: the scope, and an operator as the authority.
+    /// An operator's action: the scope, an operator as the authority, and a token not narrowed
+    /// to projects.
     pub fn require_operator(&self) -> ApiResult<()> {
         self.require_scope(Scope::Operator)?;
         if !self.operator {
             return Err(ApiError::denied("only an operator may do this"));
         }
+        if self.projects.is_some() {
+            return Err(ApiError::denied(
+                "a token narrowed to projects acts as a member of them, not as an operator",
+            ));
+        }
         Ok(())
     }
 
-    /// An operator's action that makes a principal: from a token that is neither narrowed to
-    /// projects nor expiring, since what it makes outlives it (a new principal's token has no
-    /// parent to revoke with, no expiry and every scope).
+    /// An operator's action that makes a principal: from a token that does not expire either,
+    /// since what it makes outlives it (a new principal's token has no parent to revoke with,
+    /// no expiry and every scope).
     pub fn require_full_operator(&self) -> ApiResult<()> {
         self.require_operator()?;
-        if self.projects.is_some() || self.expires_ms.is_some() {
+        if self.expires_ms.is_some() {
             return Err(ApiError::denied(
-                "only a token neither narrowed to projects nor expiring may make a principal",
+                "only a token that does not expire may make a principal",
             ));
         }
         Ok(())
@@ -193,7 +206,11 @@ impl Caller {
         if self.has_every_role() {
             return Ok(());
         }
-        match self.role(conn, project).await? {
+        let mut role = self.role(conn, project).await?;
+        if self.member_floor() {
+            role = Some(role.map_or(Role::Member, |r| r.max(Role::Member)));
+        }
+        match role {
             Some(r) if r >= role_for(scope) => Ok(()),
             // Not telling apart "no such project" and "not yours".
             _ => Err(ApiError::not_found("project")),
@@ -203,6 +220,12 @@ impl Caller {
     /// An operator, or a machine's token whose authority is one: every role in every project.
     pub fn has_every_role(&self) -> bool {
         self.is_operator() || (self.machine.is_some() && self.authority_operator)
+    }
+
+    /// Whether the caller has a role in every project its token reaches: `has_every_role`, or
+    /// an operator's narrowed token (a member of each). The token's narrowing still applies.
+    pub fn sees_every_project(&self) -> bool {
+        self.has_every_role() || self.member_floor()
     }
 
     /// The authority's role in `project`, looked up once per caller.
@@ -236,7 +259,7 @@ impl Caller {
 
     /// The projects this caller can see.
     pub async fn visible_projects(&self, db: &Db) -> ApiResult<Vec<String>> {
-        let all: Vec<String> = if self.has_every_role() {
+        let all: Vec<String> = if self.sees_every_project() {
             sqlx::query("SELECT id FROM projects")
                 .fetch_all(&db.pool)
                 .await?

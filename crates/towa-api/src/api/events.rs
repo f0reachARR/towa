@@ -52,7 +52,8 @@ async fn filter(db: &Db, caller: &Caller, only: Option<&str>) -> ApiResult<Filte
     caller.require_scope(Scope::MachinesRead)?;
     let mut projects: BTreeSet<String> = caller.visible_projects(db).await?.into_iter().collect();
     let mut global = caller.is_operator();
-    let mut all = global && caller.projects.is_none();
+    // An operator's token is never narrowed to projects (a narrowed one is no operator).
+    let mut all = global;
     if let Some(p) = only {
         let id = super::project(db, caller, p, Scope::MachinesRead).await?;
         projects = [id].into();

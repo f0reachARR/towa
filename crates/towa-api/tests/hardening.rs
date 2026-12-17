@@ -186,6 +186,122 @@ async fn principals_come_from_whole_operator_tokens_only() {
     }
 }
 
+/// S24 (decided): an operator's token narrowed to projects is no operator: it makes no project,
+/// node or ruleset and revokes no one else's token, but acts as a member of its projects,
+/// whether or not the operator is in their members.
+#[tokio::test]
+async fn a_narrowed_operator_token_is_a_member_of_its_projects() {
+    for (name, db, _d) in common::dbs().await {
+        let api = TestApi::start(db).await;
+        let p = id(&api.post("/v1/projects", "p", json!({"name": "p"})).await);
+        let q = id(&api.post("/v1/projects", "q", json!({"name": "q"})).await);
+        let bob = person(&api, Some(&p), "bob", "member").await;
+        let bobs = call(&api, &bob.token, Method::GET, "/v1/whoami", None)
+            .await
+            .1;
+        let all: Vec<&str> = towa_api::auth::Scope::ALL
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        let narrow = token(&api, &api.token, json!({"scopes": all, "projects": [p]})).await;
+        let (_, who) = call(&api, &narrow, Method::GET, "/v1/whoami", None).await;
+        assert_eq!(who["operator"], false, "{name}: {who}");
+        for (method, path, body) in [
+            (
+                Method::POST,
+                "/v1/projects".to_owned(),
+                json!({"name": "r"}),
+            ),
+            (
+                Method::POST,
+                "/v1/nodes".to_owned(),
+                json!({"name": "n", "endpoint": "http://127.0.0.1:1"}),
+            ),
+            (
+                Method::PUT,
+                "/v1/egress/rulesets/x".to_owned(),
+                json!({"allow": [{"hosts": ["x.test"]}]}),
+            ),
+            (
+                Method::POST,
+                "/v1/principals".to_owned(),
+                json!({"name": "eve"}),
+            ),
+        ] {
+            let (st, v) = call(&api, &narrow, method, &path, Some(body)).await;
+            assert_eq!(st, 403, "{name}: {path}: {v}");
+        }
+        let (st, v) = call(
+            &api,
+            &narrow,
+            Method::DELETE,
+            &format!("/v1/tokens/{}", bobs["token"].as_str().unwrap()),
+            None,
+        )
+        .await;
+        assert_eq!(st, 404, "{name}: {v}");
+        // A member of p: it reads p and gets as far as the template when it makes a machine;
+        // not an admin of p, and q is not there for it.
+        let (st, v) = call(
+            &api,
+            &narrow,
+            Method::GET,
+            &format!("/v1/projects/{p}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "{name}: {v}");
+        let (st, v) = call(
+            &api,
+            &narrow,
+            Method::POST,
+            &format!("/v1/projects/{p}/machines"),
+            Some(json!({"template": "none"})),
+        )
+        .await;
+        assert_eq!(
+            (st, v["error"]["field"].as_str()),
+            (400, Some("template")),
+            "{name}: {v}"
+        );
+        let (st, v) = call(
+            &api,
+            &narrow,
+            Method::PUT,
+            &format!("/v1/projects/{p}/members/{}", bob.id),
+            Some(json!({"role": "admin"})),
+        )
+        .await;
+        assert_eq!(st, 404, "{name}: {v}");
+        let (st, v) = call(
+            &api,
+            &narrow,
+            Method::GET,
+            &format!("/v1/projects/{q}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, 404, "{name}: {v}");
+        let (_, v) = call(&api, &narrow, Method::GET, "/v1/projects", None).await;
+        assert_eq!(
+            v["projects"].as_array().map(Vec::len),
+            Some(1),
+            "{name}: {v}"
+        );
+        // Its own token it still revokes.
+        let (_, me) = call(&api, &narrow, Method::GET, "/v1/whoami", None).await;
+        let (st, v) = call(
+            &api,
+            &narrow,
+            Method::DELETE,
+            &format!("/v1/tokens/{}", me["token"].as_str().unwrap()),
+            None,
+        )
+        .await;
+        assert_eq!(st, 204, "{name}: {v}");
+    }
+}
+
 /// S26: a machine's list tells a member nothing of the principals outside the project: a name
 /// no one has and an outsider's are refused alike.
 #[tokio::test]

@@ -29,7 +29,8 @@ async fn whoami(caller: Caller) -> Json {
         "token": caller.token,
         "authority": caller.authority,
         "holder": caller.holder,
-        "operator": caller.operator,
+        // Whether this token acts as an operator (not narrowed to projects, with the scope).
+        "operator": caller.is_operator(),
         "scopes": caller.scopes,
         "projects": caller.projects,
         "expires_ms": caller.expires_ms,
@@ -144,7 +145,7 @@ async fn create_token(
             for r in refs {
                 // Only among the projects the caller may see (and its token reaches): one it
                 // may not is answered as one that is not there.
-                let id: Option<String> = if caller.is_operator() {
+                let id: Option<String> = if caller.sees_every_project() {
                     sqlx::query("SELECT id FROM projects WHERE id = $1 OR name = $1")
                         .bind(&r)
                         .fetch_optional(&s.db.pool)

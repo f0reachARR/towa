@@ -67,7 +67,7 @@ async fn create(
 async fn list(State(s): State<AppState>, caller: Caller) -> ApiResult<axum::Json<Value>> {
     caller.require_scope(Scope::MachinesRead)?;
     // What `Caller::visible_projects` gives, with the names, in one query.
-    let rows = if caller.has_every_role() {
+    let rows = if caller.sees_every_project() {
         sqlx::query("SELECT id, name FROM projects ORDER BY created_ms")
             .fetch_all(&s.db.pool)
             .await?
