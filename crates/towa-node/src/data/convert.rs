@@ -121,3 +121,54 @@ pub(super) fn from_guest_info(i: guest::FileInfo) -> FileInfo {
         mtime_ms: i.mtime_ms,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use towa_node_proto::v1::{ExecState, FileKind, OutputStream};
+
+    /// What the two protocols define apart but must agree on: the chunk bound, and the enums
+    /// passed through by number.
+    #[test]
+    fn the_guest_and_node_protocols_agree() {
+        assert_eq!(
+            towa_guest_proto::PORT_DATA_MAX,
+            towa_node_proto::PORT_DATA_MAX
+        );
+        for n in 0..8 {
+            assert_eq!(
+                guest::OutputStream::try_from(n).map(|v| v.as_str_name()),
+                OutputStream::try_from(n).map(|v| v.as_str_name()),
+                "output stream {n}"
+            );
+            assert_eq!(
+                guest::FileKind::try_from(n).map(|v| v.as_str_name()),
+                FileKind::try_from(n).map(|v| v.as_str_name()),
+                "file kind {n}"
+            );
+            assert_eq!(
+                guest::ExecState::try_from(n).map(|v| v.as_str_name()),
+                ExecState::try_from(n).map(|v| v.as_str_name()),
+                "exec state {n}"
+            );
+        }
+    }
+
+    /// Every guest error comes out as the node error of the same name (an unspecified one as
+    /// internal).
+    #[test]
+    fn guest_errors_keep_their_kind() {
+        for n in 0..16 {
+            let Ok(kind) = guest::ErrorKind::try_from(n) else {
+                continue;
+            };
+            let status = from_guest(guest::ErrorDetail::new(kind, "m").into());
+            let got = ErrorDetail::from_status(&status).unwrap().kind();
+            let want = match kind {
+                guest::ErrorKind::Unspecified => ErrorKind::Internal,
+                k => ErrorKind::from_str_name(k.as_str_name()).unwrap(),
+            };
+            assert_eq!(got, want, "{kind:?}");
+        }
+    }
+}
