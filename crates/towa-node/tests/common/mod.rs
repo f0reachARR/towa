@@ -20,7 +20,7 @@ pub use towa_node::node::{Config, MIB, Node};
 pub use towa_node::runtime::fake::{FakeImages, FakeRuntime};
 pub use towa_node::runtime::{Failure, Observed};
 pub use towa_node::server::NodeService;
-pub use towa_node::store::Store;
+pub use towa_node::store::{SharedStore, Store};
 pub use towa_node_proto::v1::data_client::DataClient;
 pub use towa_node_proto::v1::node_client::NodeClient;
 pub use towa_node_proto::v1::{
@@ -73,15 +73,14 @@ pub async fn serve_any(
     config: Config,
 ) -> (Node, JoinHandle<()>, NodeClient<Channel>, Data) {
     let mut config = config;
+    // One connection for the node and its egress, as towa-node has.
+    let store = SharedStore::new(Store::open(db).unwrap());
     // A restarted node reads its egress state again from the store, as the process would.
     if let Some(e) = config.egress.as_mut() {
         e.egress =
-            towa_node::egress::Egress::open(e.egress.kanata().clone(), Store::open(db).unwrap())
-                .unwrap();
+            towa_node::egress::Egress::open(e.egress.kanata().clone(), store.clone()).unwrap();
     }
-    let node = Node::start(Store::open(db).unwrap(), runtimes, images, config)
-        .await
-        .unwrap();
+    let node = Node::start(store, runtimes, images, config).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let svc = NodeService::new(node.clone()).into_server();

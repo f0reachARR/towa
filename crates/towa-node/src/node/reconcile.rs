@@ -108,7 +108,8 @@ impl Node {
                 Ok(Step::Done) => {
                     backoff = Duration::from_millis(200);
                     if record.spec.desired() == DesiredState::Deleted {
-                        match self.finish_deletion(&record) {
+                        let deleted = record.clone();
+                        match self.blocking(move |n| n.finish_deletion(&deleted)).await {
                             Finished::Done => return,
                             // A newer declaration came while deleting.
                             Finished::Newer => continue,
@@ -600,7 +601,7 @@ impl Node {
         status.observed_generation = record.generation();
         status.error = None;
         status.conditions.clear();
-        let revision = match st.store.write(|tx| {
+        let revision = match self.store().write(|tx| {
             tx.put_machine(&tomb)?;
             Ok(tx.bump())
         }) {

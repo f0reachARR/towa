@@ -232,7 +232,7 @@ impl Node {
         }
         *last = Some(now);
         let mut st = self.state();
-        let revision = match st.store.write(|tx| Ok(tx.bump())) {
+        let revision = match self.store().bump() {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(error = %e, "telling the egress status");
@@ -263,7 +263,7 @@ impl Node {
             self.egress_of(&r.spec).is_some() && phase != Some(towa_node_proto::v1::Phase::Running)
         });
         let mut st = self.state();
-        let revision = match st.store.write(|tx| Ok(tx.bump())) {
+        let revision = match self.store().bump() {
             Ok(r) => r,
             Err(e) => return Err(internal(e)),
         };

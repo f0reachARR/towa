@@ -196,8 +196,8 @@ impl Node {
             status.error = None;
             status.conditions.clear();
         }
-        let revision = st
-            .store
+        let revision = self
+            .store()
             .write(|tx| {
                 tx.put_machine(&record)?;
                 Ok(tx.bump())
@@ -240,8 +240,8 @@ impl Node {
                 "the machine has not been deleted",
             ));
         }
-        let revision = st
-            .store
+        let revision = self
+            .store()
             .write(|tx| {
                 tx.remove_machine(id)?;
                 Ok(tx.bump())
@@ -292,16 +292,19 @@ impl Node {
         let st = self.state();
         let retention = self.inner.config.operation_retention.as_secs() as i64;
         let since = now().seconds - retention;
-        let mut operations = st.store.unfinished_operations().map_err(internal)?;
-        operations.extend(
-            st.store
-                .finished_operations_since(since)
-                .map_err(internal)?,
-        );
+        let store = self.store();
+        let mut operations = store.unfinished_operations().map_err(internal)?;
+        // With the progress reported since they were written.
+        for op in &mut operations {
+            if let Some(p) = st.progress.get(&op.id) {
+                *op = p.clone();
+            }
+        }
+        operations.extend(store.finished_operations_since(since).map_err(internal)?);
         let mut machines: Vec<_> = st.statuses.values().cloned().collect();
         machines.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(NodeState {
-            revision: st.store.revision().map_err(internal)?,
+            revision: store.revision().map_err(internal)?,
             node: Some(node_status(&st, &self.inner.config)),
             machines,
             images: st.images.values().cloned().collect(),
@@ -311,7 +314,7 @@ impl Node {
 
     pub fn subscribe(&self, from_revision: u64) -> Result<Subscription, ErrorDetail> {
         let st = self.state();
-        let current = st.store.revision().map_err(internal)?;
+        let current = self.store().revision().map_err(internal)?;
         if from_revision > current {
             return Err(err(
                 ErrorKind::RevisionExpired,

@@ -15,7 +15,7 @@ use towa_node_proto::v1::{
 
 use crate::events::EventLog;
 use crate::runtime::{ImageBackend, Observed, Runtime};
-use crate::store::{MachineRecord, Store, StoreError};
+use crate::store::{MachineRecord, SharedStore, Store, StoreError};
 
 mod api;
 mod egress;
@@ -108,6 +108,9 @@ pub struct Node {
 struct Inner {
     node_id: String,
     config: Config,
+    /// Taken after `state` when both are needed. Writes that must be durable before they are
+    /// reported (declarations, operations, deletions) run on blocking threads.
+    store: SharedStore,
     runtimes: HashMap<String, Arc<dyn Runtime>>,
     images: Arc<dyn ImageBackend>,
     state: Mutex<State>,
@@ -131,7 +134,6 @@ struct Inner {
 }
 
 struct State {
-    store: Store,
     log: EventLog,
     statuses: HashMap<String, MachineStatus>,
     /// The store's machines and images, kept in memory too: written to the store first, then
@@ -147,6 +149,9 @@ struct State {
     /// Unfinished DeleteImage operations per image: the last one to fail puts the image back
     /// to ready.
     deleting: HashMap<String, usize>,
+    /// Unfinished operations' progress since they were last written: reported, not kept (an
+    /// operation that resumes after a restart reports it again).
+    progress: HashMap<String, Operation>,
 }
 
 enum Reservation {
@@ -177,6 +182,33 @@ fn phase_of(observed: Observed) -> Phase {
         Observed::Running => Phase::Running,
         Observed::Suspended => Phase::Suspended,
     }
+}
+
+/// What the node starts from: its id, machines, images, unfinished operations, and a fresh
+/// revision for the statuses rebuilt at start.
+#[allow(clippy::type_complexity)]
+fn load(
+    store: &mut Store,
+) -> Result<
+    (
+        String,
+        Vec<MachineRecord>,
+        BTreeMap<String, Image>,
+        Vec<Operation>,
+        u64,
+    ),
+    StoreError,
+> {
+    let node_id = store.node_id()?;
+    let records = store.machines()?;
+    let images = store
+        .images()?
+        .into_iter()
+        .map(|i| (i.id.clone(), i))
+        .collect();
+    let unfinished = store.unfinished_operations()?;
+    let revision = store.bump()?;
+    Ok((node_id, records, images, unfinished, revision))
 }
 
 /// The images that unfinished operations import or commit, commit (with their machines) and
@@ -210,17 +242,18 @@ fn images_in_progress(
 }
 
 impl Node {
-    /// Opens the node on `store`, adopts what exists and starts reconciling.
+    /// Opens the node on `store` (shared with its egress, if it has one), adopts what exists
+    /// and starts reconciling.
     pub async fn start(
-        mut store: Store,
+        store: impl Into<SharedStore>,
         runtimes: Vec<Arc<dyn Runtime>>,
         backend: Arc<dyn ImageBackend>,
         config: Config,
     ) -> Result<Node, StoreError> {
-        let node_id = store.node_id()?;
+        let shared: SharedStore = store.into();
+        let (node_id, records, images, unfinished, revision) = load(&mut shared.lock())?;
         let runtimes: HashMap<_, _> = runtimes.into_iter().map(|r| (r.class().name, r)).collect();
 
-        let records = store.machines()?;
         let mut statuses = HashMap::new();
         for r in &records {
             let phase = if r.deleted {
@@ -249,15 +282,7 @@ impl Node {
                 },
             );
         }
-        let images: BTreeMap<_, _> = store
-            .images()?
-            .into_iter()
-            .map(|i| (i.id.clone(), i))
-            .collect();
-        let unfinished = store.unfinished_operations()?;
         let (importing, committing, deleting) = images_in_progress(&unfinished);
-        // Statuses rebuilt at start are reported under a fresh revision.
-        let revision = store.write(|tx| Ok(tx.bump()))?;
         let log = EventLog::new(revision, config.event_history);
         let config_limits = (config.max_suspends, config.max_restores);
 
@@ -269,10 +294,10 @@ impl Node {
             inner: Arc::new(Inner {
                 node_id,
                 config,
+                store: shared,
                 runtimes,
                 images: backend,
                 state: Mutex::new(State {
-                    store,
                     log,
                     statuses,
                     machines,
@@ -281,6 +306,7 @@ impl Node {
                     committing,
                     reserved: HashMap::new(),
                     deleting,
+                    progress: HashMap::new(),
                 }),
                 wakers: Mutex::new(HashMap::new()),
                 machines_changed: Notify::new(),
@@ -333,6 +359,20 @@ impl Node {
         self.inner.state.lock().unwrap()
     }
 
+    /// The store: after `state`, if both are taken.
+    fn store(&self) -> MutexGuard<'_, Store> {
+        self.inner.store.lock()
+    }
+
+    /// Runs `f` on a blocking thread: for what writes the store durably (an fsync), so that
+    /// no async thread waits for the disk.
+    async fn blocking<T: Send + 'static>(&self, f: impl FnOnce(&Node) -> T + Send + 'static) -> T {
+        let node = self.clone();
+        tokio::task::spawn_blocking(move || f(&node))
+            .await
+            .expect("a store write panicked")
+    }
+
     pub fn node_id(&self) -> &str {
         &self.inner.node_id
     }
@@ -348,7 +388,8 @@ impl Node {
         if new == old {
             return;
         }
-        let revision = match st.store.write(|tx| Ok(tx.bump())) {
+        // Kept only in what is reported: no write of its own.
+        let revision = match self.store().bump() {
             Ok(r) => r,
             Err(e) => {
                 internal(e);
@@ -369,7 +410,10 @@ impl Node {
         let every = retention.clamp(Duration::from_secs(1), Duration::from_secs(600));
         loop {
             let before = now().seconds - retention.as_secs() as i64;
-            match self.state().store.prune_operations(before) {
+            match self
+                .blocking(move |n| n.store().prune_operations(before))
+                .await
+            {
                 Ok(0) => {}
                 Ok(n) => tracing::debug!(n, "finished operations pruned"),
                 Err(e) => tracing::warn!(error = %e, "pruning finished operations"),

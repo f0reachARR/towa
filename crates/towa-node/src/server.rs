@@ -34,6 +34,19 @@ impl NodeService {
 /// node with egress (tonic's default, 4 MiB, would cap their number).
 pub const MESSAGE_MAX: usize = 16 * 1024 * 1024;
 
+/// Runs a call of the node that writes the store durably on a blocking thread, so that no
+/// async thread waits for the disk.
+async fn blocking<T: Send + 'static>(
+    node: &Node,
+    f: impl FnOnce(&Node) -> Result<T, ErrorDetail> + Send + 'static,
+) -> Result<T, Status> {
+    let node = node.clone();
+    tokio::task::spawn_blocking(move || f(&node))
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(Status::from)
+}
+
 fn missing(field: &str) -> Status {
     ErrorDetail::new(ErrorKind::InvalidSpec, format!("{field} is missing"))
         .with("field", field)
@@ -49,7 +62,7 @@ impl node_server::Node for NodeService {
         req: Request<PutEgressRequest>,
     ) -> Result<Response<PutEgressResponse>, Status> {
         let config = req.into_inner().config.ok_or_else(|| missing("config"))?;
-        let version = self.node.put_egress(config)?;
+        let version = blocking(&self.node, move |n| n.put_egress(config)).await?;
         Ok(Response::new(PutEgressResponse { version }))
     }
 
@@ -71,7 +84,7 @@ impl node_server::Node for NodeService {
         req: Request<PutMachineRequest>,
     ) -> Result<Response<PutMachineResponse>, Status> {
         let spec = req.into_inner().spec.ok_or_else(|| missing("spec"))?;
-        let accepted_generation = self.node.put_machine(spec)?;
+        let accepted_generation = blocking(&self.node, move |n| n.put_machine(spec)).await?;
         Ok(Response::new(PutMachineResponse {
             accepted_generation,
         }))
@@ -81,7 +94,8 @@ impl node_server::Node for NodeService {
         &self,
         req: Request<ForgetMachineRequest>,
     ) -> Result<Response<ForgetMachineResponse>, Status> {
-        self.node.forget_machine(&req.into_inner().id)?;
+        let id = req.into_inner().id;
+        blocking(&self.node, move |n| n.forget_machine(&id)).await?;
         Ok(Response::new(ForgetMachineResponse {}))
     }
 
@@ -89,7 +103,9 @@ impl node_server::Node for NodeService {
         &self,
         _req: Request<GetStateRequest>,
     ) -> Result<Response<NodeState>, Status> {
-        Ok(Response::new(self.node.get_state()?))
+        Ok(Response::new(
+            blocking(&self.node, |n| n.get_state()).await?,
+        ))
     }
 
     type WatchStream = EventStream;
@@ -119,6 +135,7 @@ impl node_server::Node for NodeService {
     ) -> Result<Response<Operation>, Status> {
         let req = req.into_inner();
         let spec = req.spec.ok_or_else(|| missing("spec"))?;
-        Ok(Response::new(self.node.start_operation(req.id, spec)?))
+        let op = blocking(&self.node, move |n| n.start_operation(req.id, spec)).await?;
+        Ok(Response::new(op))
     }
 }

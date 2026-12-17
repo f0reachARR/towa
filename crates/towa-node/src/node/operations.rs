@@ -22,7 +22,8 @@ impl Node {
             ));
         }
         let mut st = self.state();
-        if let Some(op) = st.store.operation(&id).map_err(internal)? {
+        let found = self.store().operation(&id).map_err(internal)?;
+        if let Some(op) = found {
             if op.spec.as_ref() == Some(&spec) {
                 return Ok(op);
             }
@@ -57,8 +58,8 @@ impl Node {
                 deleting = Some(img);
             }
         }
-        let (r_op, r_img) = st
-            .store
+        let (r_op, r_img) = self
+            .store()
             .write(|tx| {
                 let r_img = match &deleting {
                     Some(img) => {
@@ -94,10 +95,30 @@ impl Node {
         Ok(op)
     }
 
-    /// Writes an operation and reports it.
-    fn save_operation(&self, op: &Operation, image: Option<ImageChange>) {
+    /// Reports an operation's progress, without writing it.
+    fn report_progress(&self, op: &Operation) {
         let mut st = self.state();
-        let result = st.store.write(|tx| {
+        let revision = match self.store().bump() {
+            Ok(r) => r,
+            Err(e) => {
+                internal(e);
+                return;
+            }
+        };
+        st.progress.insert(op.id.clone(), op.clone());
+        Self::emit(&mut st, revision, event::Object::Operation(op.clone()));
+    }
+
+    /// Writes an operation (with the change it made to an image) and reports it, on a
+    /// blocking thread.
+    async fn save_operation(&self, op: Operation, image: Option<ImageChange>) {
+        self.blocking(move |n| n.save_operation_now(&op, image))
+            .await;
+    }
+
+    fn save_operation_now(&self, op: &Operation, image: Option<ImageChange>) {
+        let mut st = self.state();
+        let result = self.store().write(|tx| {
             let r_img = match &image {
                 Some(ImageChange::Put(img)) => {
                     tx.put_image(img)?;
@@ -130,6 +151,7 @@ impl Node {
             }
             _ => {}
         }
+        st.progress.remove(&op.id);
         Self::emit(&mut st, r_op, event::Object::Operation(op.clone()));
     }
 
@@ -143,7 +165,7 @@ impl Node {
             return;
         };
         op.state = OperationState::Running as i32;
-        self.save_operation(&op, None);
+        self.save_operation(op.clone(), None).await;
         match kind {
             operation_spec::Kind::ImportImage(imp) => self.import_image(op, &imp).await,
             operation_spec::Kind::CommitImage(c) => self.commit_image(op, &c).await,
@@ -165,7 +187,7 @@ impl Node {
                 total,
                 unit: "bytes".into(),
             });
-            node.save_operation(&p, None);
+            node.report_progress(&p);
         };
         let result = self
             .inner
@@ -196,7 +218,7 @@ impl Node {
                 None
             }
         };
-        self.save_operation(&op, change);
+        self.save_operation(op, change).await;
         self.state().importing.remove(&imp.image_id);
         self.wake_for_image(&imp.image_id, None);
     }
@@ -246,7 +268,7 @@ impl Node {
                 None
             }
         };
-        self.save_operation(&op, change);
+        self.save_operation(op, change).await;
         {
             let mut st = self.state();
             st.importing.remove(&c.image_id);
@@ -308,7 +330,7 @@ impl Node {
                 })
             }
         };
-        self.save_operation(&op, change);
+        self.save_operation(op, change).await;
         drop(guard);
         let mut turns = self.inner.image_deletions.lock().unwrap();
         // Ours and the map's: no other deletion of the image waits for its turn.

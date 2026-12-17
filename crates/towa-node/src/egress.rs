@@ -18,7 +18,7 @@ use tokio::sync::{Notify, watch};
 use towa_node_proto::v1::{EgressConfig, EgressStatus, ErrorKind};
 
 use crate::runtime::Failure;
-use crate::store::Store;
+use crate::store::SharedStore;
 
 /// Allocation kind of the machines' addresses.
 pub const ADDRESS_KIND: &str = "egress";
@@ -259,8 +259,8 @@ pub struct Egress {
 
 struct Inner {
     kanata: Arc<dyn Kanata>,
-    /// A connection of its own to the node's state store.
-    store: Mutex<Store>,
+    /// The node's state store (the node's connection, in towa-node), taken after `state`.
+    store: SharedStore,
     state: Mutex<State>,
     /// Wakes the applier.
     changed: Notify,
@@ -272,9 +272,10 @@ const CONFIG_KEY: &str = "egress_config";
 
 impl Egress {
     /// Loads what the store has. Call [`Egress::run`] to apply.
-    pub fn open(kanata: Arc<dyn Kanata>, store: Store) -> Result<Egress, String> {
+    pub fn open(kanata: Arc<dyn Kanata>, store: impl Into<SharedStore>) -> Result<Egress, String> {
+        let store: SharedStore = store.into();
         let (config, clients) = {
-            let st = &store;
+            let st = store.lock();
             let config = match st.blob(CONFIG_KEY).map_err(|e| e.to_string())? {
                 Some(b) => EgressConfig::decode(&*b).map_err(|e| e.to_string())?,
                 None => EgressConfig::default(),
@@ -290,7 +291,7 @@ impl Egress {
         Ok(Egress {
             inner: Arc::new(Inner {
                 kanata,
-                store: Mutex::new(store),
+                store,
                 state: Mutex::new(State {
                     config,
                     clients,
@@ -331,7 +332,6 @@ impl Egress {
             self.inner
                 .store
                 .lock()
-                .unwrap()
                 .put_blob(CONFIG_KEY, &config.encode_to_vec())
                 .map_err(|e| e.to_string())?;
             st.config = config;
@@ -364,26 +364,17 @@ impl Egress {
         {
             return Ok(None);
         }
-        let addr = {
-            let mut st = self.inner.state.lock().unwrap();
-            match st.clients.get(machine) {
-                Some(a) => *a,
-                None => {
-                    let index = self
-                        .inner
-                        .store
-                        .lock()
-                        .unwrap()
-                        .write(|tx| tx.allocate(ADDRESS_KIND, machine, 0, ADDRESSES - 1))
-                        .map_err(|e| Failure::retry(ErrorKind::Internal, e.to_string()))?
-                        .ok_or_else(|| {
-                            Failure::retry(ErrorKind::NoCapacity, "no egress address is left")
-                        })?;
-                    let a = Address { index };
-                    st.clients.insert(machine.to_owned(), a);
-                    a
-                }
-            }
+        let had = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .clients
+            .get(machine)
+            .copied();
+        let addr = match had {
+            Some(a) => a,
+            None => self.allocate(machine).await?,
         };
         self.wait_applied(|st| st.applied_clients.contains(machine))
             .await?;
@@ -410,12 +401,38 @@ impl Egress {
                 .insert(machine.to_owned(), addr);
             return Err(e);
         }
+        let store = self.inner.store.clone();
+        tokio::task::spawn_blocking(move || {
+            store
+                .lock()
+                .write(|tx| tx.release(ADDRESS_KIND, addr.index))
+        })
+        .await
+        .map_err(|e| Failure::retry(ErrorKind::Internal, e.to_string()))?
+        .map_err(|e| Failure::retry(ErrorKind::Internal, e.to_string()))
+    }
+
+    /// Allocates the machine an address (written on a blocking thread) and makes it a client.
+    /// Only the machine's reconciler attaches it, so no other allocation for it runs at once.
+    async fn allocate(&self, machine: &str) -> Result<Address, Failure> {
+        let (store, owner) = (self.inner.store.clone(), machine.to_owned());
+        let index = tokio::task::spawn_blocking(move || {
+            store
+                .lock()
+                .write(|tx| tx.allocate(ADDRESS_KIND, &owner, 0, ADDRESSES - 1))
+        })
+        .await
+        .map_err(|e| Failure::retry(ErrorKind::Internal, e.to_string()))?
+        .map_err(|e| Failure::retry(ErrorKind::Internal, e.to_string()))?
+        .ok_or_else(|| Failure::retry(ErrorKind::NoCapacity, "no egress address is left"))?;
+        let a = Address { index };
         self.inner
-            .store
+            .state
             .lock()
             .unwrap()
-            .write(|tx| tx.release(ADDRESS_KIND, addr.index))
-            .map_err(|e| Failure::retry(ErrorKind::Internal, e.to_string()))
+            .clients
+            .insert(machine.to_owned(), a);
+        Ok(a)
     }
 
     /// Asks the applier to run and waits until `done` holds, or until an attempt fails.
