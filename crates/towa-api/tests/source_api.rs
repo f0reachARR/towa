@@ -584,6 +584,11 @@ async fn a_broker_learns_which_logins_it_may_use() {
             .execute(&api.db.pool)
             .await
             .unwrap();
+        // As every write to a machine's egress field does (towa-api keeps what it read by it).
+        sqlx::query("UPDATE counters SET n = n + 1 WHERE id = 'egress'")
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
         assert_eq!(
             status(&mut c, "claude", &m1).await.0,
             Status::NotAssigned,
@@ -597,6 +602,11 @@ async fn a_broker_learns_which_logins_it_may_use() {
         sqlx::query("UPDATE machines SET egress = $1 WHERE id = $2")
             .bind(fields.to_string())
             .bind(&m1)
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        // As every write to a machine's egress field does (towa-api keeps what it read by it).
+        sqlx::query("UPDATE counters SET n = n + 1 WHERE id = 'egress'")
             .execute(&api.db.pool)
             .await
             .unwrap();

@@ -6,18 +6,21 @@
 //! the configuration again when it reports an older version. A reader takes the counter
 //! before the rows, so what it sends is at least as new as the version it names.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
-use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::Row;
 use towa_node_proto::v1::{EgressRulesetRef, MachineEgress};
 
-use crate::db::{Tx, now_ms};
-use crate::error::{ApiError, ApiResult, Kind};
+use crate::db::{Db, Tx, now_ms};
+use crate::error::{ApiError, ApiResult};
 
+mod check;
 pub(crate) mod fields;
+
+pub use check::{validate, validate_now};
 
 /// What kanata's validation needs to know of the nodes' kanata: the same as their settings
 /// files say, or towa-api accepts what the nodes refuse (or the other way round).
@@ -178,7 +181,7 @@ pub struct World {
 }
 
 /// The configuration for one node, or for all of them (validation).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Assembly {
     /// kanata's configuration without clients.
     pub shared: Map<String, Value>,
@@ -202,7 +205,47 @@ pub async fn version(conn: &mut sqlx::AnyConnection) -> Result<i64, sqlx::Error>
         .get(0))
 }
 
+/// The World at an egress version, kept for the next reader at that version (`Db::world`).
+pub struct Cached {
+    version: i64,
+    world: Arc<World>,
+    /// When its first grant expires (expiry bumps no version): no longer the World then.
+    until: Option<i64>,
+}
+
+impl Cached {
+    pub fn version(&self) -> i64 {
+        self.version
+    }
+
+    /// The World kept, if it is the one at `version` still.
+    pub fn at(&self, version: i64) -> Option<Arc<World>> {
+        (self.version == version && self.until.is_none_or(|u| now_ms() < u))
+            .then(|| self.world.clone())
+    }
+}
+
 impl World {
+    /// The World at the egress version now (or newer), and that version: from `db`'s cache when
+    /// it has that version, read through `conn` and kept otherwise. The version first, as every
+    /// reader does: every write to what World reads bumps it first in its transaction, so the
+    /// rows read after it are at least as new. Never in a transaction that wrote: what it reads
+    /// would be kept under a version not committed.
+    pub async fn current(db: &Db, conn: &mut sqlx::AnyConnection) -> ApiResult<(i64, Arc<World>)> {
+        let v = version(conn).await?;
+        if let Some(w) = db.world(v) {
+            return Ok((v, w));
+        }
+        let w = Arc::new(World::load(conn).await?);
+        let until = w.grants.values().filter_map(|g| g.expires_ms).min();
+        db.keep_world(Cached {
+            version: v,
+            world: w.clone(),
+            until,
+        });
+        Ok((v, w))
+    }
+
     pub async fn load(conn: &mut sqlx::AnyConnection) -> ApiResult<World> {
         let mut w = World::default();
         for kind in ResourceKind::ALL {
@@ -325,6 +368,11 @@ impl World {
         let (mut profiles, mut rulesets, mut secrets) =
             (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         let mut grant_rulesets = Map::new();
+        // Each machine's grants, found once.
+        let mut grants: HashMap<&str, Vec<(&String, &Grant)>> = HashMap::new();
+        for (gid, g) in &self.grants {
+            grants.entry(g.machine.as_str()).or_default().push((gid, g));
+        }
         for (id, m) in &self.machines {
             if node.is_some_and(|n| n != m.node) {
                 continue;
@@ -342,7 +390,7 @@ impl World {
                     }
                 })
                 .collect();
-            for (gid, g) in self.grants.iter().filter(|(_, g)| g.machine == *id) {
+            for &(gid, g) in grants.get(id.as_str()).into_iter().flatten() {
                 grant_rulesets.insert(gid.clone(), json!({"allow": g.allow}));
                 refs.push(EgressRulesetRef {
                     name: gid.clone(),
@@ -442,80 +490,10 @@ impl Assembly {
     }
 }
 
-/// Warnings taken as errors: they are where kanata's order would decide
-/// (docs/design/egress-config.md, "順序が効く場面を作らない").
-const REFUSED_WARNINGS: &[&str] = &["inject-overlap", "rewrite-overlap", "rewrite-shadowed"];
-
-/// Compiles the configuration for every node at once (`None`), or for one node: what its
-/// kanata gets, which a node must take as surely as the whole.
-fn compile(
-    w: &World,
-    node: Option<&str>,
-    settings: &Settings,
-) -> ApiResult<kanata_policy::Snapshot> {
-    let text = w.assemble(node).kanata_json().to_string();
-    let config = kanata_policy::Config::from_json(text.as_bytes()).map_err(|e| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            Kind::EgressInvalid,
-            format!("kanata cannot read the configuration: {e}"),
-        )
-    })?;
-    let (snapshot, report) = kanata_policy::compile(&config, &settings.policy());
-    let refused: Vec<&kanata_policy::Issue> = report
-        .errors
-        .iter()
-        .chain(
-            report
-                .warnings
-                .iter()
-                .filter(|i| REFUSED_WARNINGS.contains(&i.code.as_str())),
-        )
-        .collect();
-    match snapshot {
-        Some(s) if refused.is_empty() => Ok(s),
-        _ => Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            Kind::EgressInvalid,
-            "kanata's validation refused the egress configuration",
-        )
-        .with(
-            "issues",
-            serde_json::to_value(&refused).map_err(ApiError::internal)?,
-        )),
-    }
-}
-
-/// Checks `new` before it is written: kanata's errors and the warnings above refuse it; with
-/// `reach`, so does a Credential's value reaching more destinations than in `old`, unless
-/// confirmed.
-pub fn validate(old: &World, new: &World, settings: &Settings, reach: bool) -> ApiResult<()> {
-    let snapshot = compile(new, None, settings)?;
-    let nodes: BTreeSet<&str> = new.machines.values().map(|m| m.node.as_str()).collect();
-    for node in nodes {
-        compile(new, Some(node), settings).map_err(|e| e.with("node", node))?;
-    }
-    if reach {
-        let before = compile(old, None, settings).ok();
-        let growth = kanata_policy::reach::reach_growth(before.as_ref(), &snapshot);
-        if !growth.is_empty() {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                Kind::ReachGrowth,
-                "secrets would reach more destinations: send again with confirm_reach_growth",
-            )
-            .with(
-                "reach_growth",
-                serde_json::to_value(&growth).map_err(ApiError::internal)?,
-            ));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::Kind;
 
     fn world() -> World {
         let mut w = World::default();
@@ -594,7 +572,7 @@ mod tests {
         let none = w.assemble(Some("nod_2"));
         assert!(none.machines.is_empty());
         assert_eq!(none.shared["secrets"], json!({}));
-        validate(&w, &w, &settings(), true).unwrap();
+        validate_now(&w, &w, &settings(), true).unwrap();
     }
 
     /// A source that only a ruleset names (a broker rule's): a node's kanata needs it too,
@@ -630,7 +608,26 @@ mod tests {
             "{:?}",
             a.shared
         );
-        validate(&w, &w, &settings(), false).unwrap();
+        // From a World without the machine: its node's configuration is compiled too.
+        let before = World {
+            machines: BTreeMap::new(),
+            ..w.clone()
+        };
+        validate_now(&before, &w, &settings(), false).unwrap();
+    }
+
+    /// A World kept is given for its version only, and not once one of its grants expired.
+    #[test]
+    fn a_kept_world_is_the_one_at_its_version_until_a_grant_expires() {
+        let kept = |until| Cached {
+            version: 3,
+            world: Arc::new(world()),
+            until,
+        };
+        assert!(kept(None).at(3).is_some());
+        assert!(kept(None).at(4).is_none());
+        assert!(kept(Some(now_ms() + 60_000)).at(3).is_some());
+        assert!(kept(Some(now_ms() - 1)).at(3).is_none());
     }
 
     #[test]
@@ -669,7 +666,7 @@ mod tests {
         let old = world();
         let mut new = old.clone();
         new.machines.get_mut("mch_1").unwrap().fields.profile = "missing".into();
-        let e = validate(&old, &new, &settings(), false).unwrap_err();
+        let e = validate_now(&old, &new, &settings(), false).unwrap_err();
         assert_eq!(e.kind, Kind::EgressInvalid, "{e:?}");
 
         // The same header of the same host, written by two rulesets of one machine.
@@ -688,7 +685,7 @@ mod tests {
         m.fields
             .credentials
             .insert("dup.token".into(), "cred_a".into());
-        let e = validate(&old, &new, &settings(), false).unwrap_err();
+        let e = validate_now(&old, &new, &settings(), false).unwrap_err();
         assert_eq!(e.kind, Kind::EgressInvalid, "{e:?}");
         assert!(
             e.details["issues"].to_string().contains("inject-overlap"),
@@ -702,8 +699,8 @@ mod tests {
             .unwrap()
             .get_mut("web")
             .unwrap()["inject"][0]["hosts"] = json!(["api.example.com", "evil.example"]);
-        let e = validate(&old, &new, &settings(), true).unwrap_err();
+        let e = validate_now(&old, &new, &settings(), true).unwrap_err();
         assert_eq!(e.kind, Kind::ReachGrowth, "{e:?}");
-        validate(&old, &new, &settings(), false).unwrap();
+        validate_now(&old, &new, &settings(), false).unwrap();
     }
 }

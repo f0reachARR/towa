@@ -52,7 +52,8 @@ pub(super) async fn sync(
     if (status.version as i64) >= latest || view.egress_sent >= latest {
         return Ok(());
     }
-    let world = crate::egress::World::load(&mut conn)
+    // Shared by every node's loop at this version (and newer than `latest`, if it moved since).
+    let (latest, world) = crate::egress::World::current(db, &mut conn)
         .await
         .map_err(|e| anyhow::anyhow!("{}", e.message))?;
     drop(conn);

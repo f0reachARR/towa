@@ -32,6 +32,29 @@ pub struct Db {
     pub backend: Backend,
     /// Woken after a transaction commits: what waits for events, and the node loops.
     pub events: Arc<Wake>,
+    /// The egress World last read, by its version (`crate::egress::World::current`): shared by
+    /// the node loops, the source API and validation, read again once the version moved (in
+    /// this process or another on the database).
+    world: Arc<std::sync::Mutex<Option<crate::egress::Cached>>>,
+}
+
+impl Db {
+    /// The World kept, if it is the one at `version`.
+    pub fn world(&self, version: i64) -> Option<Arc<crate::egress::World>> {
+        self.world
+            .lock()
+            .expect("not poisoned")
+            .as_ref()
+            .and_then(|c| c.at(version))
+    }
+
+    /// Keeps a World read, unless one of a newer version is kept.
+    pub fn keep_world(&self, c: crate::egress::Cached) {
+        let mut kept = self.world.lock().expect("not poisoned");
+        if kept.as_ref().is_none_or(|k| k.version() <= c.version()) {
+            *kept = Some(c);
+        }
+    }
 }
 
 /// What a commit wakes, in this process (another towa-api on the database finds it at its next
@@ -540,6 +563,7 @@ impl Db {
             pool,
             backend,
             events: Arc::new(Wake::default()),
+            world: Arc::default(),
         };
         if let Some(version) = migrate {
             db.migrate(version).await?;

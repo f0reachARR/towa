@@ -104,7 +104,7 @@ pub(super) async fn put_resource(
         .or_default()
         .insert(name.clone(), body.clone())
         .is_none();
-    validate(&old, &new, &s.egress, !q.confirm_reach_growth)?;
+    validate(&old, &new, &s.egress, !q.confirm_reach_growth).await?;
     let now = now_ms();
     sqlx::query(
         "INSERT INTO egress_resources (kind, name, body, created_ms, updated_ms) VALUES ($1, $2, $3, $4, $4) \
@@ -207,7 +207,7 @@ pub(super) async fn delete_resource(
     {
         return Err(ApiError::not_found("egress resource"));
     }
-    validate(&old, &new, &s.egress, false)?;
+    validate(&old, &new, &s.egress, false).await?;
     sqlx::query("DELETE FROM egress_resources WHERE kind = $1 AND name = $2")
         .bind(kind.as_str())
         .bind(&name)

@@ -91,6 +91,7 @@ towa-api は、kanata の検証のライブラリ（`kanata-policy`）をその�
 
 - 誤りは変更を拒否する。警告のうち、`inject-overlap`、`rewrite-overlap`、`rewrite-shadowed` は誤りとして扱う（[egress の設定がマシンにどう効くか](egress-config.md#順序が効く場面を作らない)）。
 - `reach_growth` が空でない変更は、確認（要求に `confirm_reach_growth: true`）がなければ拒否し、増える宛先を返す。
+- 検証するのは、全ノードをまとめた設定と、変更で設定が変わるノードの設定だけである。変わらないノードの設定は、前の変更のときに検証してある。組み立ては要求のタスクで行い、kanata のライブラリでの検証は、非同期の処理を止めないよう、ブロックしてよいスレッド（`spawn_blocking`）で行う。
 
 ノードに問い合わせて kanata の `dry_run` を使う形にしなかったのは、ノードが止まっていると変更を受け付けられなくなるためである。
 ライブラリは kanata と同じ版を使う（ノードの kanata と版がずれると、検証の結果がずれる）。
@@ -121,6 +122,7 @@ towa-guest-agent は capability `egress` を申告し、新しい RPC で egress
 
 towa-api の制御ループが、ノードごとに towa-node の新しい RPC で拒否を読む。
 towa-node は kanata の `GET /v1/denials` をそのまま中継し、カーソルは持たない。
+読むのは、ノードのセッションと同じ接続（gRPC の channel）で、セッションがノードを確かめた（`Hello` の `node_id` が記録と合った）後だけである。セッションが終わるか張り直されると、読んでいた分は捨て、次のセッションの接続で読み直す。
 
 - カーソル（kanata の `store` と番号）は、towa-api が nodes の行に持ち、拒否のイベントを書くのと同じトランザクションで進める。読んだ記録は、イベントか件数のどちらかに必ず入り、二度は入らない。
 - イベントは `machine.egress_denied`（Machine の Project に属する）。データは、kanata の記録のうち、宛先、ポート、method、path、理由、決めた規則である。接続の記録には method と path がなく、host もない場合がある（ADR 2）。
@@ -160,7 +162,7 @@ towa は、承認の依頼を資源として持たない。
 - Credential の結びつけの検査は ADR 5 のとおりである（egress の Principal 自身のものか Project の共有のもの、Credential の slot と結びつける slot が同じこと、ruleset がマシンに入っていること、slot ごとに一つ）。
 - 組み立ての時点でも、Credential が使えるかを確かめ直す。取り消された Credential、無効になった持ち主の Credential、持ち主が Project を抜けた個人の Credential は、マシンの欄に残っていても配らない。
 - Credential を取り消すと、使っているマシンの欄から割り当てを外し、egress の版を上げ、`credential.revoked` と、マシンごとの `machine.egress_changed` のイベントを出す。
-- egress の設定を変える書き込み（運用者の資源、Credential の取り消し、マシンの欄、許可、egress のマシンの作成と忘却、Project の所属の変更）は、トランザクションの最初で egress の版を一つ上げる。制御ループは、版を読んでから行を読み、ノードの申告した版が古ければ組み立て直して送る。ノードの `egress`（`version`、`applied_version`、`error`）と、towa-api の版（`latest_version`）は `GET /v1/nodes/{id}` で読める。
+- egress の設定を変える書き込み（運用者の資源、Credential の取り消し、マシンの欄、許可、egress のマシンの作成と忘却、Project の所属の変更）は、トランザクションの最初で egress の版を一つ上げる。制御ループは、版を読んでから行を読み、ノードの申告した版が古ければ組み立て直して送る。組み立ての元（`World`）は、版ごとに一つだけ読んでプロセスに覚えておき、ノードごとの制御ループ、外の broker への API の `List`、検証が使い回す。版が動けば読み直すので、DB を共有するほかの towa-api の書き込みも見落とさない。許可の期限が来ても版は上がらないので、覚えた `World` の許可のうち最も早い期限が来たら、読み直す。この使い回しは、組み立ての結果を変えうる書き込みがすべて版を上げることに頼る（ノードに設定を送り直すのも、同じことに頼っている）。書き込みのトランザクションでの検証は、覚えたものを使わず、トランザクションの中で読む。検証は、まだ何も指していない Credential の有無など、組み立ての結果を変えない行も見るので、版を上げない書き込みがあると、覚えたものでは誤るためである。ノードの `egress`（`version`、`applied_version`、`error`）と、towa-api の版（`latest_version`）は `GET /v1/nodes/{id}` で読める。
 
 ## towa-broker（段階 2a）
 

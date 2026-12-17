@@ -93,7 +93,7 @@ pub(super) async fn put_machine_egress(
     }
     check_fields(&new, &new.machines[&id])?;
     check_machine_tokens(&new, &id, &fields)?;
-    validate(&old, &new, &s.egress, false)?;
+    validate(&old, &new, &s.egress, false).await?;
     sqlx::query("UPDATE machines SET egress = $1, updated_ms = $2 WHERE id = $3")
         .bind(serde_json::to_string(&fields).expect("JSON"))
         .bind(now_ms())

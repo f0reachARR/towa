@@ -200,9 +200,9 @@ impl Source for Service {
         let r = request.into_inner();
         let mut tx = self.shared.db.begin().await.map_err(unavailable)?;
         authorize(&mut tx, &self.shared.broker, &who, &r.source).await?;
-        // The version before the rows (crate::egress), as the nodes' configuration is read.
-        let version = crate::egress::version(&mut tx).await.map_err(unavailable)?;
-        let w = crate::egress::World::load(&mut tx)
+        // The version before the rows (crate::egress), as the nodes' configuration is read (and
+        // from the same cache: this transaction writes nothing).
+        let (version, w) = crate::egress::World::current(&self.shared.db, &mut tx)
             .await
             .map_err(|e| unavailable(e.message))?;
         tx.commit().await.map_err(unavailable)?;

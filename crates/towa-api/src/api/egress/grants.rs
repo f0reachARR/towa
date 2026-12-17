@@ -101,7 +101,7 @@ pub(super) async fn create_grant(
                 expires_ms,
             },
         );
-        validate(&old, &new, &egress, false)?;
+        validate(&old, &new, &egress, false).await?;
         sqlx::query(
             "INSERT INTO grants (id, machine, project, allow, expires_ms, revoked, created_ms, version, applied, ended) \
              VALUES ($1, $2, $3, $4, $5, 0, $6, $7, 0, $8)",
