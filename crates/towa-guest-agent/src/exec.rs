@@ -689,13 +689,23 @@ impl Ring {
         self.start + self.buf.len() as u64
     }
 
+    /// Room is made before the bytes go in, and grows to `cap` at most: extending first would
+    /// let the buffer double past it.
     fn push(&mut self, data: &[u8]) {
-        self.buf.extend(data);
-        if self.buf.len() > self.cap {
-            let excess = self.buf.len() - self.cap;
+        let skipped = data.len().saturating_sub(self.cap);
+        let data = &data[skipped..];
+        let excess = (self.buf.len() + data.len()).saturating_sub(self.cap);
+        if excess > 0 {
             self.buf.drain(..excess);
-            self.start += excess as u64;
         }
+        // Everything pushed counts, kept or not.
+        self.start += (excess + skipped) as u64;
+        let need = self.buf.len() + data.len();
+        if need > self.buf.capacity() {
+            let grow = need.max(self.buf.capacity() * 2).min(self.cap);
+            self.buf.reserve_exact(grow - self.buf.len());
+        }
+        self.buf.extend(data);
     }
 
     /// Up to `max` bytes from `from`, or from the oldest byte kept if `from`
@@ -707,7 +717,15 @@ impl Ring {
         }
         let i = (from - self.start) as usize;
         let n = max.min(self.buf.len() - i);
-        Some((from, self.buf.range(i..i + n).copied().collect()))
+        // Copied slice by slice, not byte by byte.
+        let (a, b) = self.buf.as_slices();
+        let mut out = Vec::with_capacity(n);
+        if i < a.len() {
+            out.extend_from_slice(&a[i..a.len().min(i + n)]);
+        }
+        let from_b = i.saturating_sub(a.len());
+        out.extend_from_slice(&b[from_b..from_b + (n - out.len())]);
+        Some((from, out))
     }
 }
 
@@ -790,6 +808,29 @@ mod tests {
         assert_eq!(r.read(5, 10), Some((5, b"f".to_vec())));
         assert_eq!(r.read(6, 10), None);
         assert_eq!(r.read(2, 2), Some((2, b"cd".to_vec())));
+        // More than the cap at once: only its end, counted whole.
+        r.push(b"0123456789");
+        assert_eq!(r.end(), 16);
+        assert_eq!(r.read(0, 10), Some((12, b"6789".to_vec())));
+    }
+
+    /// Pushed past its cap again and again, the buffer stays within it (no doubling), and reads
+    /// across the wrap come out whole.
+    #[test]
+    fn ring_stays_within_its_cap() {
+        let mut r = Ring::new(1000);
+        let mut all = vec![];
+        for i in 0..500u32 {
+            let chunk: Vec<u8> = (0..7).map(|j| (i * 7 + j) as u8).collect();
+            r.push(&chunk);
+            all.extend(chunk);
+            assert!(r.buf.capacity() <= 1024, "capacity {}", r.buf.capacity());
+        }
+        let (from, got) = r.read(0, 1000).unwrap();
+        assert_eq!(from, 2500);
+        assert_eq!(got, all[2500..]);
+        let (from, got) = r.read(2900, 50).unwrap();
+        assert_eq!((from, got.as_slice()), (2900, &all[2900..2950]));
     }
 
     async fn run_to_exit(execs: &Execs, argv: &[&str]) -> Arc<Exec> {
