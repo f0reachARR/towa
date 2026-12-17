@@ -1,8 +1,9 @@
-//! Images as thin volumes (ADR 4): an ext4 file, however it was made, is
-//! written once into a new thin volume, which machines' disks snapshot.
+//! Images as thin volumes (ADR 4): an image is written once into a new thin volume, which
+//! machines' disks snapshot.
 //!
-//! Making the ext4 file is a [`Fetch`]: from an OCI image ([`super::oci::Oci`]), or a
-//! local file for tests ([`LocalFiles`]).
+//! What goes in is a [`Fetch`]: an OCI image unpacked into a tree ([`super::oci::Oci`]),
+//! of which an ext4 is made directly on the volume, or an ext4 file copied in (a local file
+//! for tests, [`LocalFiles`]).
 //!
 //! **Images of the same content share their blocks.** A source the fetch can name by its
 //! content ([`Resolved`]) is recorded with the volume made from it. An import of the same
@@ -19,18 +20,26 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use towa_node_proto::v1::{ErrorKind, Image, OciSource};
 
+use super::oci::ext4;
 use super::thin::{self, ThinPool};
 use super::{Failure, ImageBackend, Imported, Result};
 use crate::store::Content;
 
-/// An image made into an ext4 file.
+/// An image, fetched.
 pub struct Fetched {
-    pub ext4: PathBuf,
+    pub made: Made,
     pub digest: String,
     /// The default user of exec; empty for root.
     pub user: String,
-    /// Remove `ext4` once it is written into the pool.
-    pub temporary: bool,
+}
+
+/// What a fetch made.
+pub enum Made {
+    /// An ext4 file, copied into the volume.
+    File(PathBuf),
+    /// A tree, `rootfs`, an ext4 is made of on the volume; `dir` (holding `rootfs`) is
+    /// removed once it is written.
+    Tree { rootfs: PathBuf, dir: PathBuf },
 }
 
 /// What a source names now, by its content, before anything is downloaded.
@@ -91,10 +100,9 @@ impl Fetch for LocalFiles {
             ));
         }
         Ok(Fetched {
-            ext4: path.into(),
+            made: Made::File(path.into()),
             digest: format!("file:{path}"),
             user: String::new(),
-            temporary: false,
         })
     }
 }
@@ -254,8 +262,9 @@ impl ImageBackend for ThinImages {
             .filter(|r| r.digest == fetched.digest)
             .map(|r| r.key);
         let result = self.write(image_id, &fetched, key, progress).await;
-        if fetched.temporary {
-            let _ = std::fs::remove_file(&fetched.ext4);
+        if let Made::Tree { dir, .. } = &fetched.made {
+            let dir = dir.clone();
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
         }
         let size = result?;
         Ok(Imported {
@@ -325,7 +334,7 @@ impl ThinImages {
         }))
     }
 
-    /// Writes the ext4 file into a new volume, recorded as holding `key` if given; returns its
+    /// Writes the image into a new volume, recorded as holding `key` if given; returns its
     /// size.
     async fn write(
         &self,
@@ -335,15 +344,42 @@ impl ThinImages {
         progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<u64> {
         let owner = thin::image_owner(image_id);
-        let file = &fetched.ext4;
+        let (thin_id, sectors, size) = match &fetched.made {
+            Made::File(file) => self.write_file(&owner, file, progress).await?,
+            Made::Tree { rootfs, .. } => self.write_tree(&owner, rootfs).await?,
+        };
+        match key {
+            Some(key) => self.pool.complete_holding(
+                &owner,
+                thin_id,
+                sectors,
+                &Content {
+                    key,
+                    digest: fetched.digest.clone(),
+                    size_bytes: size,
+                    user: fetched.user.clone(),
+                },
+            )?,
+            None => self.pool.complete(&owner, thin_id, sectors)?,
+        }
+        Ok(size)
+    }
+
+    /// Copies an ext4 file into `owner`'s new volume: (thin id, sectors, bytes).
+    async fn write_file(
+        &self,
+        owner: &str,
+        file: &Path,
+        progress: &(dyn Fn(u64, u64) + Send + Sync),
+    ) -> Result<(u64, u64, u64)> {
         let size = std::fs::metadata(file)
             .map_err(|e| Failure::retry(ErrorKind::Internal, format!("{}: {e}", file.display())))?
             .len();
         let sectors = thin::sectors_for(size);
-        let thin_id = self.pool.make(&owner, None).await?;
+        let thin_id = self.pool.make(owner, None).await?;
         let dev = self.pool.activate(thin_id, sectors).await?;
         let copied = {
-            let (file, dev) = (file.clone(), dev.clone());
+            let (file, dev) = (file.to_owned(), dev.clone());
             // The progress callback is borrowed: report from here instead.
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let task = tokio::task::spawn_blocking(move || {
@@ -360,20 +396,34 @@ impl ThinImages {
         self.pool.deactivate(thin_id).await?;
         copied
             .map_err(|e| Failure::retry(ErrorKind::Internal, format!("writing the image: {e}")))?;
-        match key {
-            Some(key) => self.pool.complete_holding(
-                &owner,
-                thin_id,
-                sectors,
-                &Content {
-                    key,
-                    digest: fetched.digest.clone(),
-                    size_bytes: size,
-                    user: fetched.user.clone(),
-                },
-            )?,
-            None => self.pool.complete(&owner, thin_id, sectors)?,
-        }
-        Ok(size)
+        Ok((thin_id, sectors, size))
+    }
+
+    /// Makes an ext4 of `rootfs` directly on `owner`'s new volume (no file in between: the
+    /// image is written once): (thin id, sectors, bytes).
+    async fn write_tree(&self, owner: &str, rootfs: &Path) -> Result<(u64, u64, u64)> {
+        let failed = |e: std::io::Error| {
+            Failure::retry(
+                ErrorKind::Internal,
+                format!("making the image's filesystem: {e}"),
+            )
+        };
+        let joined = |e: tokio::task::JoinError| Failure::retry(ErrorKind::Internal, e.to_string());
+        let root = rootfs.to_owned();
+        let plan = tokio::task::spawn_blocking(move || ext4::plan(&root))
+            .await
+            .map_err(joined)?
+            .map_err(failed)?;
+        let sectors = thin::sectors_for(plan.size);
+        let thin_id = self.pool.make(owner, None).await?;
+        let dev = self.pool.activate(thin_id, sectors).await?;
+        // Under the work area: unmounted at the next start if towa-node dies meanwhile.
+        let mnt = self.work.join(format!("mnt-{thin_id}"));
+        let root = rootfs.to_owned();
+        let made =
+            tokio::task::spawn_blocking(move || ext4::make_on(&root, &dev, plan, &mnt)).await;
+        self.pool.deactivate(thin_id).await?;
+        made.map_err(joined)?.map_err(failed)?;
+        Ok((thin_id, sectors, plan.size))
     }
 }

@@ -139,6 +139,11 @@ impl Why {
     }
 }
 
+/// Registries kept between requests (a resolve and the fetch after it), by their base: their
+/// connections, and the token they were given.
+static KEPT: std::sync::Mutex<Vec<Registry>> = std::sync::Mutex::new(Vec::new());
+const KEPT_MAX: usize = 4;
+
 pub(super) struct Registry {
     http: reqwest::Client,
     base: String,
@@ -172,6 +177,26 @@ impl Registry {
             local,
             bearer: None,
         })
+    }
+
+    /// One kept for `r`'s registry and repository, else a new one.
+    pub(super) fn reuse(r: &Reference) -> Result<Self> {
+        let want = base(r);
+        let mut kept = KEPT.lock().unwrap();
+        match kept.iter().position(|k| k.base == want) {
+            Some(i) => Ok(kept.remove(i)),
+            None => Self::new(r),
+        }
+    }
+
+    /// Keeps it for the next request to the same registry and repository.
+    pub(super) fn keep(self) {
+        let mut kept = KEPT.lock().unwrap();
+        kept.retain(|k| k.base != self.base);
+        kept.push(self);
+        if kept.len() > KEPT_MAX {
+            kept.remove(0);
+        }
     }
 
     /// A GET that takes the anonymous token a public registry asks for.
@@ -340,13 +365,15 @@ impl Registry {
         to: &Path,
         seen: &mut (dyn FnMut(u64) + Send),
     ) -> std::result::Result<(), Why> {
-        use std::io::Write;
+        use tokio::io::AsyncWriteExt;
         let Some(want) = digest.strip_prefix("sha256:") else {
             return Err(Why::Answer(format!("unsupported digest {digest}")));
         };
         let mut res = self.get(&format!("blobs/{digest}")).await?;
         let io = |e: std::io::Error| Why::Dropped(format!("writing {}: {e}", to.display()));
-        let mut file = std::io::BufWriter::new(std::fs::File::create(to).map_err(io)?);
+        // Written through tokio's blocking pool, not on this async thread.
+        let file = tokio::fs::File::create(to).await.map_err(io)?;
+        let mut file = tokio::io::BufWriter::with_capacity(1 << 20, file);
         let mut sha = Sha256::new();
         let mut size = 0u64;
         while let Some(chunk) = res.chunk().await.map_err(|e| Why::Dropped(e.to_string()))? {
@@ -358,10 +385,10 @@ impl Registry {
                 )));
             }
             sha.update(&chunk);
-            file.write_all(&chunk).map_err(io)?;
+            file.write_all(&chunk).await.map_err(io)?;
             seen(chunk.len() as u64);
         }
-        file.flush().map_err(io)?;
+        file.flush().await.map_err(io)?;
         if hex::encode(sha.finalize()) != want {
             // A proxy on the way may have broken it: worth another try.
             return Err(Why::Dropped(format!(
