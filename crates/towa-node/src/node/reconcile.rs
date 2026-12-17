@@ -601,6 +601,7 @@ impl Node {
         status.observed_generation = record.generation();
         status.error = None;
         status.conditions.clear();
+        status.running_execs = 0;
         let revision = match self.store().write(|tx| {
             tx.put_machine(&tomb)?;
             Ok(tx.bump())
@@ -613,6 +614,7 @@ impl Node {
         };
         st.machines.insert(id.clone(), tomb);
         st.guests.phase_changed(&id, Phase::Running, Phase::Deleted);
+        self.inner.execs.lock().unwrap().left_running(&id);
         st.statuses.insert(id, status.clone());
         Self::emit(&mut st, revision, event::Object::Machine(status));
         drop(st);

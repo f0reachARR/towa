@@ -19,12 +19,14 @@ use crate::store::{MachineRecord, SharedStore, Store, StoreError};
 
 mod api;
 mod egress;
+mod execs;
 mod guests;
 mod operations;
 mod reconcile;
 mod status;
 
 pub use crate::runtime::MIB;
+pub use execs::ExecStream;
 pub use guests::Guest;
 
 pub const COND_RECONCILING: condition::Type = condition::Type::Reconciling;
@@ -57,6 +59,9 @@ pub struct Config {
     /// At most this many machines are restored at once (PoC item 7). The node's memory is
     /// checked as for a start too.
     pub max_restores: usize,
+    /// How often the execs of a machine with running execs are listed again (an exec that ends
+    /// with nobody attached is seen only so; until then it holds the machine off idle suspend).
+    pub exec_poll: Duration,
 }
 
 /// The node's egress: kanata, and what a machine's start needs.
@@ -103,6 +108,7 @@ impl Default for Config {
             egress: None,
             max_suspends: 2,
             max_restores: 4,
+            exec_poll: Duration::from_secs(10),
         }
     }
 }
@@ -141,6 +147,10 @@ struct Inner {
     /// One image deletion at a time per image: two DeleteImage operations on one image take
     /// turns.
     image_deletions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Running execs per machine (after `state` in the lock order).
+    execs: Mutex<execs::ExecCounts>,
+    /// Wakes the listing of execs.
+    execs_wake: Notify,
 }
 
 struct State {
@@ -294,6 +304,7 @@ impl Node {
                     conditions: vec![],
                     error: None,
                     last_restore: None,
+                    running_execs: 0,
                 },
             );
         }
@@ -338,6 +349,8 @@ impl Node {
                 suspends: tokio::sync::Semaphore::new(config_limits.0.max(1)),
                 restores: tokio::sync::Semaphore::new(config_limits.1.max(1)),
                 image_deletions: Mutex::new(HashMap::new()),
+                execs: Mutex::default(),
+                execs_wake: Notify::new(),
             }),
         };
         if let Some(e) = &node.inner.config.egress {
@@ -352,6 +365,7 @@ impl Node {
             });
         }
         node.spawn(node.clone().prune_operations());
+        node.spawn(node.clone().watch_execs());
         for r in records.iter().filter(|r| !r.deleted) {
             node.spawn_reconciler(r.id());
         }
@@ -407,6 +421,10 @@ impl Node {
         };
         let mut new = old.clone();
         f(&mut new);
+        // Only a running machine runs execs.
+        if new.phase() != Phase::Running {
+            new.running_execs = 0;
+        }
         if new == old {
             return;
         }
@@ -421,6 +439,12 @@ impl Node {
         st.guests.phase_changed(id, old.phase(), new.phase());
         if new.phase() != Phase::Running {
             st.found_running.remove(id);
+        }
+        if old.phase() == Phase::Running && new.phase() != Phase::Running {
+            self.inner.execs.lock().unwrap().left_running(id);
+        } else if old.phase() != Phase::Running && new.phase() == Phase::Running {
+            // A restore brings back the execs that ran.
+            self.execs_changed(id);
         }
         st.statuses.insert(id.to_owned(), new.clone());
         st.log.push(Event {

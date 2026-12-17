@@ -86,6 +86,10 @@ pub mod capability {
     /// The node: MachineSpec.hostname is the machine's hostname. A node without it drops the
     /// field (and keeps the declaration without it): towa-api sends it only to nodes with this.
     pub const MACHINE_HOSTNAME: &str = "machine.hostname";
+    /// The node: MachineStatus.running_execs counts the machine's running execs (PTY sessions
+    /// included), which hold it off idle suspend (an implicit Lease, ADR 3). A node without it
+    /// leaves the field 0: towa-api ignores the field then and suspends as before.
+    pub const MACHINE_EXECS: &str = "machine.execs";
 }
 
 /// The longest hostname (one DNS label).

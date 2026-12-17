@@ -170,6 +170,10 @@ message MachineStatus {
   reserved 7;                        // 使用量は状態の変化の流れに載せない。別の呼び出しにする（段階 1c 以降）。
   // suspended から running に寄せた最後の結果。towa-node を再起動すると消える。
   Restore last_restore = 8;
+  // マシンの中で動いている exec の数（PTY セッションを含む）。暗黙の Lease として数える（ADR 3）。
+  // running でないマシンでは 0。capability "machine.execs" を申告するノードだけが入れる。
+  // 接続の切れた exec も数えるため、ゲストの exec の一覧を数える。変わったときに報告する。
+  uint32 running_execs = 9;
 }
 
 message Restore {

@@ -104,11 +104,13 @@ impl data_server::Data for DataService {
             .await
             .map_err(|s| self.guest_failed(&machine_id, from_guest(s)))?
             .into_inner();
+        // Counted while relayed (an implicit Lease); the guest's list says once it ends.
+        let counted = self.node.exec_stream(&machine_id);
         // The output ends the response when the guest's ends, and the input with it.
         let (done_tx, done_rx) = oneshot::channel::<()>();
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(relay::exec_up(input, to_guest, tx.downgrade(), done_rx));
-        relay::down(from, from_guest_response, tx, (done_tx, opened));
+        relay::down(from, from_guest_response, tx, (done_tx, opened, counted));
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 
