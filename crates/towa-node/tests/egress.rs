@@ -488,3 +488,28 @@ async fn an_unchanged_configuration_is_not_put_again() {
     h.wait_for("version 3 applied", applied(3)).await;
     assert_eq!(puts(), before + 1);
 }
+
+/// GetState and PutEgress at once never wait on each other for good (they share the store
+/// and the egress's state).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_state_and_put_egress_run_side_by_side() {
+    let (h, _kanata) = egress_harness().await;
+    let (a, b) = (h.node.clone(), h.node.clone());
+    let both = async move {
+        let reads = tokio::task::spawn_blocking(move || {
+            for _ in 0..500 {
+                a.get_state().unwrap();
+            }
+        });
+        let puts = tokio::task::spawn_blocking(move || {
+            for v in 1..=500 {
+                b.put_egress(config(v, &[("m1", web())])).unwrap();
+            }
+        });
+        reads.await.unwrap();
+        puts.await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(60), both)
+        .await
+        .expect("no deadlock");
+}

@@ -110,8 +110,11 @@ pub struct Node {
 struct Inner {
     node_id: String,
     config: Config,
-    /// Taken after `state` when both are needed. Writes that must be durable before they are
-    /// reported (declarations, operations, deletions) run on blocking threads.
+    /// Shared with the egress. Lock order: `state`, then the egress's state, then the store;
+    /// nothing that takes the egress's state runs while the store is held. Writes that must be
+    /// durable before they are reported (declarations, operations, deletions) run on blocking
+    /// threads, but under `state` (their revision orders their event), so callers of `state`
+    /// may still wait for them.
     store: SharedStore,
     runtimes: HashMap<String, Arc<dyn Runtime>>,
     images: Arc<dyn ImageBackend>,
@@ -156,6 +159,9 @@ struct State {
     progress: HashMap<String, Operation>,
     /// Running machines' guest agents, for the data plane.
     guests: guests::Guests,
+    /// Machines found running when this process started, until they leave running: only
+    /// their egress check is lenient (docs/design/egress.md).
+    found_running: HashSet<String>,
 }
 
 enum Reservation {
@@ -287,6 +293,11 @@ impl Node {
             );
         }
         let (importing, committing, deleting) = images_in_progress(&unfinished);
+        let found_running = statuses
+            .values()
+            .filter(|s| s.phase() == Phase::Running)
+            .map(|s| s.id.clone())
+            .collect();
         let log = EventLog::new(revision, config.event_history);
         let config_limits = (config.max_suspends, config.max_restores);
 
@@ -312,6 +323,7 @@ impl Node {
                     deleting,
                     progress: HashMap::new(),
                     guests: guests::Guests::default(),
+                    found_running,
                 }),
                 wakers: Mutex::new(HashMap::new()),
                 machines_changed: Notify::new(),
@@ -364,13 +376,13 @@ impl Node {
         self.inner.state.lock().unwrap()
     }
 
-    /// The store: after `state`, if both are taken.
+    /// The store: after `state` and the egress's state, if they are taken.
     fn store(&self) -> MutexGuard<'_, Store> {
         self.inner.store.lock()
     }
 
     /// Runs `f` on a blocking thread: for what writes the store durably (an fsync), so that
-    /// no async thread waits for the disk.
+    /// the calling task's thread does not wait for the disk.
     async fn blocking<T: Send + 'static>(&self, f: impl FnOnce(&Node) -> T + Send + 'static) -> T {
         let node = self.clone();
         tokio::task::spawn_blocking(move || f(&node))
@@ -402,6 +414,9 @@ impl Node {
             }
         };
         st.guests.phase_changed(id, old.phase(), new.phase());
+        if new.phase() != Phase::Running {
+            st.found_running.remove(id);
+        }
         st.statuses.insert(id.to_owned(), new.clone());
         st.log.push(Event {
             revision,

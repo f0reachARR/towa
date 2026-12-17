@@ -259,7 +259,8 @@ pub struct Egress {
 
 struct Inner {
     kanata: Arc<dyn Kanata>,
-    /// The node's state store (the node's connection, in towa-node), taken after `state`.
+    /// The node's state store (the node's connection, in towa-node), taken after `state`;
+    /// nothing takes `state` while it is held.
     store: SharedStore,
     state: Mutex<State>,
     /// Wakes the applier.

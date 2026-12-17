@@ -92,13 +92,14 @@ impl Node {
         }))
     }
 
-    /// A running machine with egress not checked under this process (towa-node restarted, or
-    /// the machine was restarted outside it): configured and checked again (see
-    /// `egress_checked`). It ran before, so it is stopped only on evidence that kanata does not
-    /// take its traffic as its own (no address, another client's name, an agent without
-    /// egress); while the guest or kanata cannot be asked, it keeps running and the check is
-    /// tried again with the reconciler's backoff. Its traffic stays fail-closed meanwhile: the
-    /// host drops what kanata's interception does not take.
+    /// A running machine with egress not checked under this process: configured and checked
+    /// again (see `egress_checked`). One found running when this process started ran before,
+    /// so it is stopped only on evidence that kanata does not take its traffic as its own (no
+    /// address, another client's name, an agent without egress); while the guest or kanata
+    /// cannot be asked, it keeps running and the check is tried again with the reconciler's
+    /// backoff. Its traffic stays fail-closed meanwhile: the host drops what kanata's
+    /// interception does not take. Any other (started under this process, its check or its
+    /// stop failed) is stopped on any failure, as just after a start.
     pub(super) async fn egress_recheck(
         &self,
         rt: &Arc<dyn Runtime>,
@@ -122,11 +123,11 @@ impl Node {
         };
         match self.egress_check(rt, e, id, addr).await {
             Ok(()) => Ok(()),
-            Err(Check::Unanswered(f)) => {
+            Err(Check::Unanswered(f)) if self.state().found_running.contains(id) => {
                 tracing::warn!(machine = %id, error = %f.detail.message, "the egress of a running machine cannot be checked now; it keeps running and is checked again");
                 Err(f)
             }
-            Err(Check::Failed(f)) => {
+            Err(Check::Unanswered(f) | Check::Failed(f)) => {
                 stop_unconfined(rt, id).await;
                 Err(f)
             }

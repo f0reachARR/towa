@@ -295,6 +295,9 @@ impl Node {
         let st = self.state();
         let retention = self.inner.config.operation_retention.as_secs() as i64;
         let since = now().seconds - retention;
+        // Before the store: it takes the egress state, which is taken before the store
+        // (lock order: node state, egress state, store).
+        let node = node_status(&st, &self.inner.config);
         let store = self.store();
         let mut operations = store.unfinished_operations().map_err(internal)?;
         // With the progress reported since they were written.
@@ -308,7 +311,7 @@ impl Node {
         machines.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(NodeState {
             revision: store.revision().map_err(internal)?,
-            node: Some(node_status(&st, &self.inner.config)),
+            node: Some(node),
             machines,
             images: st.images.values().cloned().collect(),
             operations,

@@ -118,6 +118,26 @@ impl Node {
 
     fn save_operation_now(&self, op: &Operation, image: Option<ImageChange>) {
         let mut st = self.state();
+        let image = match image {
+            Some(ImageChange::DeletionEnded { image, id, removed }) => {
+                let n = st.deleting.entry(id.clone()).or_default();
+                *n = n.saturating_sub(1);
+                let last = *n == 0;
+                if last {
+                    st.deleting.remove(&id);
+                }
+                match image {
+                    Some(_) if removed => Some(ImageChange::Remove(id)),
+                    // Still whole: machines may be declared on it again.
+                    Some(mut img) if last => {
+                        img.state = ImageState::Ready as i32;
+                        Some(ImageChange::Put(img))
+                    }
+                    _ => None,
+                }
+            }
+            other => other,
+        };
         let result = self.store().write(|tx| {
             let r_img = match &image {
                 Some(ImageChange::Put(img)) => {
@@ -128,7 +148,7 @@ impl Node {
                     tx.remove_image(id)?;
                     Some(tx.bump())
                 }
-                None => None,
+                Some(ImageChange::DeletionEnded { .. }) | None => None,
             };
             tx.put_operation(op)?;
             Ok((r_img, tx.bump()))
@@ -305,32 +325,20 @@ impl Node {
             None => Ok(()),
         };
         op.finished_at = Some(now());
-        let last = {
-            let mut st = self.state();
-            let n = st.deleting.entry(del.image_id.clone()).or_default();
-            *n = n.saturating_sub(1);
-            let last = *n == 0;
-            if last {
-                st.deleting.remove(&del.image_id);
-            }
-            last
-        };
-        let change = match result {
-            Ok(()) => {
-                op.state = OperationState::Succeeded as i32;
-                image.map(|_| ImageChange::Remove(del.image_id.clone()))
-            }
+        let removed = result.is_ok();
+        match result {
+            Ok(()) => op.state = OperationState::Succeeded as i32,
             Err(f) => {
                 op.state = OperationState::Failed as i32;
                 op.error = Some(f.detail);
-                // Still whole: machines may be declared on it again.
-                image.filter(|_| last).map(|mut img| {
-                    img.state = ImageState::Ready as i32;
-                    ImageChange::Put(img)
-                })
             }
+        }
+        let change = ImageChange::DeletionEnded {
+            image,
+            id: del.image_id.clone(),
+            removed,
         };
-        self.save_operation(op, change).await;
+        self.save_operation(op, Some(change)).await;
         drop(guard);
         let mut turns = self.inner.image_deletions.lock().unwrap();
         // Ours and the map's: no other deletion of the image waits for its turn.
@@ -350,6 +358,15 @@ impl Node {
 enum ImageChange {
     Put(Image),
     Remove(String),
+    /// A DeleteImage ended (`removed` or failed): its count goes down, then the image is
+    /// removed, or put back to ready if it failed and no other deletion of it is pending.
+    /// Decided under the lock that writes it, so that a deletion started meanwhile keeps the
+    /// image DELETING.
+    DeletionEnded {
+        image: Option<Image>,
+        id: String,
+        removed: bool,
+    },
 }
 
 /// The user an operation named for its image, else `otherwise`.
