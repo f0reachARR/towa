@@ -340,6 +340,7 @@ async fn lookups_use_their_indexes() {
             "SELECT * FROM machines WHERE machines.desired = 'running' AND machines.phase = 'running' \
              AND machines.forgotten = 0 AND machines.idle_suspend_ms IS NOT NULL",
         ),
+        ("events_time", "SELECT seq FROM events WHERE time_ms < 5"),
         (
             "machines_network",
             "SELECT * FROM machines WHERE network = 'egress' AND forgotten = 0",

@@ -21,6 +21,10 @@ struct Config {
     database_url: String,
     #[serde(default = "default_resync")]
     resync_secs: u64,
+    /// Events and ended egress grants older than this are deleted, hourly (docs/design/api.md,
+    /// "保持"); events only once every webhook of their project has them. 0: never.
+    #[serde(default = "default_retention")]
+    retention_days: u64,
     /// The key that signs data plane tokens (`towa-api keygen` makes one;
     /// towa-node gets the public half). Without it, no machine can be
     /// connected to.
@@ -45,6 +49,10 @@ struct Config {
 
 fn default_resync() -> u64 {
     10
+}
+
+fn default_retention() -> u64 {
+    90
 }
 
 fn fail(what: impl std::fmt::Display) -> ! {
@@ -158,7 +166,7 @@ async fn serve(cfg: Config) {
             ..Default::default()
         },
     );
-    let expiry = spawn_expiry(db.clone());
+    let expiry = spawn_expiry(db.clone(), cfg.retention_days);
     let listener = tokio::net::TcpListener::bind(cfg.listen)
         .await
         .unwrap_or_else(|e| fail(format!("{}: {e}", cfg.listen)));
@@ -175,8 +183,8 @@ async fn serve(cfg: Config) {
     logins.stop().await;
 }
 
-/// Idempotency keys are kept a day (docs/design/api.md).
-fn spawn_expiry(db: Db) -> tokio::task::JoinHandle<()> {
+/// Idempotency keys are kept a day; events and ended grants `retention_days` (docs/design/api.md).
+fn spawn_expiry(db: Db, retention_days: u64) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut every = tokio::time::interval(Duration::from_secs(3600));
         loop {
@@ -185,6 +193,17 @@ fn spawn_expiry(db: Db) -> tokio::task::JoinHandle<()> {
                 Ok(n) if n > 0 => tracing::info!(n, "idempotency keys expired"),
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e, "expiring idempotency keys"),
+            }
+            if retention_days == 0 {
+                continue;
+            }
+            let retention = Duration::from_secs(retention_days.saturating_mul(24 * 3600));
+            match towa_api::retention::prune(&db, retention, towa_api::retention::BATCH).await {
+                Ok(p) if p != towa_api::retention::Pruned::default() => {
+                    tracing::info!(events = p.events, grants = p.grants, "retention: deleted");
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "retention: deleting"),
             }
         }
     })

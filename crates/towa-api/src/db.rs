@@ -498,6 +498,13 @@ CREATE INDEX machines_network ON machines (network, forgotten);
     r#"
 ALTER TABLE machines ADD COLUMN running_execs BIGINT NOT NULL DEFAULT 0;
 "#,
+    // Retention (crate::retention): when a grant was revoked (none for those revoked before:
+    // the first pruning stamps them), events found by age, and the highest event number deleted.
+    r#"
+ALTER TABLE grants ADD COLUMN revoked_ms BIGINT;
+CREATE INDEX events_time ON events (time_ms);
+INSERT INTO counters (id, n) VALUES ('events_pruned', 0);
+"#,
 ];
 
 /// The PostgreSQL advisory lock that migrations hold (any number of its own: "towa" in ASCII).

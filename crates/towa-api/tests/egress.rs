@@ -8,6 +8,7 @@ mod common;
 use common::stack::*;
 use reqwest::Method;
 use serde_json::{Value, json};
+use sqlx::Row;
 use towa_node::egress::fake::FakeKanata;
 
 fn web_ruleset(inject_hosts: &[&str]) -> Value {
@@ -315,6 +316,25 @@ async fn egress_from_the_api_to_kanata_and_back() {
             )
             .await;
         assert_eq!(st, 400, "{name}: a grant with more than allow rules: {v}");
+
+        // Revoked: when, kept for retention.
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::DELETE,
+                &format!("/v1/grants/{gid}"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(st, 204, "{name}");
+        let revoked_ms = sqlx::query("SELECT revoked_ms FROM grants WHERE id = $1")
+            .bind(&gid)
+            .fetch_one(&api.db.pool)
+            .await
+            .unwrap()
+            .get::<Option<i64>, _>(0);
+        assert!(revoked_ms.is_some(), "{name}");
 
         // Another member may not bind the egress principal's personal Credentials: the
         // machine, which binds one, is personal (stage 2f), and theirs is not to operate.

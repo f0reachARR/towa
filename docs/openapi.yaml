@@ -403,6 +403,13 @@ paths:
         - `data`: `Event` の JSON（一行）。
 
 
+        読む位置より後のイベントが保持期間で消えていたら（位置 + 1 < 一覧の `oldest`）、その位置のイベントより先に、`id` のないフレームを一つ送る：
+
+        - `event`: `gap`
+
+        - `data`: `{"after": <読む位置>, "oldest": <この番号から後はすべて残っている>}`
+
+
         15 秒ごとに keep-alive のコメント行を送る。
 
         '
@@ -3114,6 +3121,7 @@ components:
       required:
       - events
       - cursor
+      - oldest
       properties:
         events:
           type: array
@@ -3123,6 +3131,15 @@ components:
           type: integer
           format: int64
           description: 次に `after` に渡す番号（読み飛ばしたイベントを含めて、読んだところまで）。
+        oldest:
+          type: integer
+          format: int64
+          description: 'この番号から後のイベントはすべて残っている（保持期間で消したものの最大の番号 + 1。消していなければ 1）。
+
+            `after + 1 < oldest` なら、`after` の後のイベントのいくつかは読む前に消えている。`oldest` より前のイベントも、Webhook
+            がまだ受け取っていないものは残っていることがある。
+
+            '
     WebhookKinds:
       type: array
       maxItems: 50

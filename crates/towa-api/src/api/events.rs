@@ -18,6 +18,7 @@ use crate::auth::{Caller, Scope, still_valid};
 use crate::db::Db;
 use crate::error::{ApiError, ApiResult};
 use crate::events::{Event, EventKind, from_row};
+use crate::retention::oldest_event;
 use sqlx::Row;
 
 pub fn routes() -> Router<AppState> {
@@ -279,10 +280,38 @@ async fn list(
             .map(|r| r.get::<i64, _>("seq"))
             .or(q.after)
             .unwrap_or(0);
-        return Ok(axum::Json(json!({"events": events, "cursor": cursor})));
+        let oldest = oldest_event(&s.db.pool).await?;
+        return Ok(axum::Json(
+            json!({"events": events, "cursor": cursor, "oldest": oldest}),
+        ));
     }
     let (events, cursor, _) = page(&s.db, &mut f, q.after.unwrap_or(0), limit, None).await?;
-    Ok(axum::Json(json!({"events": events, "cursor": cursor})))
+    // After the page: a deletion it missed raises it.
+    let oldest = oldest_event(&s.db.pool).await?;
+    Ok(axum::Json(
+        json!({"events": events, "cursor": cursor, "oldest": oldest}),
+    ))
+}
+
+crate::str_enum! {
+    /// SSE events of the stream that are not events of the log.
+    pub enum StreamNotice {
+        /// Events after the stream's position were deleted by retention before it read them:
+        /// `{"after": <position>, "oldest": <first number every event from which is kept>}`.
+        Gap = "gap",
+    }
+}
+
+/// The `gap` notice when events after `cursor` may have been deleted unread, unless this
+/// `oldest` was told already (`told`, raised).
+async fn gap(db: &Db, cursor: i64, told: &mut i64) -> Option<SseEvent> {
+    let oldest = oldest_event(&db.pool).await.ok()?;
+    (cursor + 1 < oldest && oldest > *told).then(|| {
+        *told = oldest;
+        SseEvent::default()
+            .event(StreamNotice::Gap.as_str())
+            .data(json!({"after": cursor, "oldest": oldest}).to_string())
+    })
 }
 
 /// The events after `Last-Event-ID` (or `after`), then each new one as it
@@ -318,6 +347,7 @@ async fn stream(
         let _open = Open(open);
         let mut cursor = start;
         let mut refreshed = start;
+        let mut told = 0;
         let mut checked = tokio::time::Instant::now();
         loop {
             // Registered before reading, so a commit in between is not lost.
@@ -333,6 +363,12 @@ async fn stream(
             else {
                 return;
             };
+            // Read after the page, so that a deletion it missed is told (once for each `oldest`).
+            if let Some(notice) = gap(&db, cursor, &mut told).await
+                && tx.send(notice).await.is_err()
+            {
+                return;
+            }
             cursor = next;
             for e in events {
                 let ev = SseEvent::default()
