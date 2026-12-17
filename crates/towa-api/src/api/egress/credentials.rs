@@ -191,7 +191,9 @@ pub(super) async fn create_credential(
         Ok(Reply(StatusCode::CREATED, credential_json(&r)))
     }
     .await;
-    p.finish(result).await
+    // A new Credential is in no assembly until a machine's egress names it (which bumps):
+    // nothing a node is told changes.
+    p.finish_appended(result).await
 }
 
 /// The fields of a value as sent, checked against the slot it is for: `value` for a slot
@@ -328,7 +330,9 @@ async fn create_held_credential(
         Ok(Reply(StatusCode::CREATED, credential_json(&r)))
     }
     .await;
-    p.finish(result).await
+    // A new Credential is in no assembly until a machine's egress names it (which bumps):
+    // nothing a node is told changes.
+    p.finish_appended(result).await
 }
 
 /// A Credential with a value, as asked for.
