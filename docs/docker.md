@@ -249,6 +249,9 @@ OAuth App の宛先を `http://` にできるのは、`TOWA_LOGINS_ALLOW_HTTP=1`
 
 状態はボリュームに残ります。
 DB、鍵、設定、kanata の CA、towa-node の状態、pool のファイル（マシンのディスクと Image）です。
+SQLite の DB（`api/towa.db`）は先行書き込みログ（WAL）で書くので、横に `towa.db-wal` と `towa.db-shm` ができます。
+towa-api が書いている間も towa-broker が読めるようにするためで、WAL の索引は共有メモリなので、ボリュームはローカルのファイルシステムに置きます（NFS などは不可）。
+DB を写すときは三つのファイルを一緒に写すか、止めてから写します。
 次の起動では、同じファイルから pool を作り直し、towa-node が記録しているマシンを調べます。
 動いているはずのマシンは、towa-node がディスクから起動し直します（中のプロセスとメモリは失われます）。
 

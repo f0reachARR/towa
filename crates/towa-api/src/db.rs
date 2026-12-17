@@ -418,6 +418,21 @@ UPDATE nodes SET node_id = NULL WHERE node_id IS NOT NULL AND EXISTS (
 );
 CREATE UNIQUE INDEX nodes_node_id ON nodes (node_id);
 "#,
+    // Indexes for what the control loop, the workers and towa-broker look up often. A partial
+    // index only where the queries write its condition as it is (a literal flag, IS NOT NULL):
+    // SQLite uses one only then, and not for a bound value.
+    r#"
+CREATE INDEX images_node ON images (node, state);
+CREATE INDEX grants_unapplied ON grants (machine) WHERE applied = 0;
+CREATE INDEX grants_ending ON grants (expires_ms) WHERE ended = 0;
+CREATE INDEX credentials_ref ON credentials (source, ref);
+CREATE INDEX credentials_machine ON credentials (machine);
+CREATE INDEX members_principal ON members (principal);
+CREATE INDEX tokens_holder ON tokens (holder);
+CREATE INDEX operations_project ON operations (project, created_ms);
+CREATE INDEX machines_idle ON machines (desired, phase) WHERE idle_suspend_ms IS NOT NULL;
+CREATE INDEX machines_network ON machines (network, forgotten);
+"#,
 ];
 
 /// The PostgreSQL advisory lock that migrations hold (any number of its own: "towa" in ASCII).
@@ -465,8 +480,18 @@ impl Db {
         opts = match backend {
             Backend::Sqlite => opts.max_connections(1).after_connect(|conn, _| {
                 Box::pin(async move {
-                    // Another process (towa-api bootstrap) may hold the file.
+                    // Another process (towa-api bootstrap, towa-broker) may hold the file.
                     sqlx::query("PRAGMA busy_timeout = 10000")
+                        .execute(&mut *conn)
+                        .await?;
+                    // towa-broker reads while towa-api writes: with a write-ahead log, neither
+                    // waits for the other. Kept in the file; the database must be on a local
+                    // filesystem (the log's index is shared memory). Each commit still waits
+                    // for the disk (FULL, not WAL's usual NORMAL): a commit told is kept.
+                    sqlx::query("PRAGMA journal_mode = WAL")
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("PRAGMA synchronous = FULL")
                         .execute(&mut *conn)
                         .await?;
                     Ok(())
