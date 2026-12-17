@@ -66,6 +66,9 @@ pub(crate) fn machine_json(r: &sqlx::any::AnyRow) -> Value {
         // Why the latest declaration has not reached the node yet (it is
         // sent again), or why the node refused it (it is not).
         "declaration_error": r.get::<Option<String>, _>("declaration_error").and_then(|e| serde_json::from_str::<Value>(&e).ok()),
+        // The node refused the latest declaration for good: it is not sent again, and the
+        // machine will not get to the desired state until it is declared anew.
+        "declaration_rejected": r.get::<i64, _>("rejected_generation") == r.get::<i64, _>("generation"),
         "restore_policy": r.get::<String, _>("restore_policy"),
         // Suspended when idle this long with no lease (null: never).
         "idle_suspend_secs": r.get::<Option<i64>, _>("idle_suspend_ms").map(|ms| ms / 1000),

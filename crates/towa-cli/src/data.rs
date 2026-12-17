@@ -32,7 +32,7 @@ fn status(s: tonic::Status) -> ! {
 async fn connect(a: &Access) -> DataClient<Channel> {
     DataClient::connect(a.endpoint.clone())
         .await
-        .unwrap_or_else(|e| fail(format!("{}: {e}", a.endpoint)))
+        .unwrap_or_else(|e| fail(format!("{}: {e}", term::word(&a.endpoint))))
 }
 
 /// The terminal in raw mode while this lives.
@@ -159,7 +159,7 @@ pub async fn run(a: Access, first: exec_request::Msg, tty: bool) -> ! {
                     drop(raw);
                     std::process::exit(match e.status {
                         Some(exec_exit::Status::Code(c)) => c,
-                        Some(exec_exit::Status::Signal(s)) => 128 + s,
+                        Some(exec_exit::Status::Signal(s)) => s.saturating_add(128),
                         None => 1,
                     });
                 }
@@ -294,13 +294,21 @@ async fn stdin_content() -> (
     u64,
     std::pin::Pin<Box<dyn tokio_stream::Stream<Item = std::io::Result<Vec<u8>>> + Send>>,
 ) {
-    let fd = std::io::stdin()
-        .as_fd()
-        .try_clone_to_owned()
-        .unwrap_or_else(|e| fail(e));
+    let fd = match std::io::stdin().as_fd().try_clone_to_owned() {
+        Ok(fd) => fd,
+        // Stdin closed (`<&-`): nothing, as std's stdin reads it.
+        Err(e) if e.raw_os_error() == Some(libc::EBADF) => {
+            return (0, Box::pin(client::chunks(vec![])));
+        }
+        Err(e) => fail(e),
+    };
     let mut f = std::fs::File::from(fd);
+    // Only a file on disk: /proc and /sys say "a regular file" of 0 or 4096 bytes whatever
+    // they hold, and have no blocks; those (and any file with no blocks) are read whole.
     if let Ok(m) = f.metadata()
         && m.is_file()
+        && m.len() > 0
+        && std::os::unix::fs::MetadataExt::blocks(&m) > 0
     {
         use std::io::Seek;
         let at = f.stream_position().unwrap_or(0);

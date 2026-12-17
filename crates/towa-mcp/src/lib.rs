@@ -147,7 +147,14 @@ impl Towa {
             return reply(Ok(m));
         };
         let id = take!(seg(&id)).to_owned();
-        reply(wait::machine(&self.api, token, &id, m, Duration::from_secs(secs)).await)
+        reply(Ok(wait::machine(
+            &self.api,
+            token,
+            &id,
+            m,
+            Duration::from_secs(secs),
+        )
+        .await))
     }
 }
 

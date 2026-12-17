@@ -21,6 +21,10 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// The most nodes whose connections are kept; past it, all are let go and made again.
 const MAX_CHANNELS: usize = 64;
 
+/// How often a kept connection is pinged, and how long its answer may take.
+const KEEPALIVE: Duration = Duration::from_secs(30);
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// One HTTP/2 connection per node, shared by the tool calls (a Channel reconnects by itself).
 /// Only the connections: the data plane tokens are asked for at every call (mcp.md).
 #[derive(Clone, Default)]
@@ -36,6 +40,12 @@ impl Channels {
             .map_err(|e| format!("the node's data plane at {}: {e}", a.endpoint))?
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(super::MAX_WAIT_SECS) + CONNECT_TIMEOUT)
+            // A kept connection whose node went away without closing it (a node restarted,
+            // a NAT entry gone) is found out in seconds, not when TCP gives up.
+            .http2_keep_alive_interval(KEEPALIVE)
+            .keep_alive_timeout(KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true)
+            .tcp_keepalive(Some(KEEPALIVE))
             .connect()
             .await
             .map_err(|e| format!("the node's data plane at {}: {e}", a.endpoint))?;
@@ -46,15 +56,35 @@ impl Channels {
         kept.insert(a.endpoint.clone(), ch.clone());
         Ok(DataClient::new(ch))
     }
-}
 
-async fn bounded<T>(
-    what: &str,
-    f: impl std::future::Future<Output = Result<T, tonic::Status>>,
-) -> Result<T, String> {
-    match tokio::time::timeout(CONNECT_TIMEOUT, f).await {
-        Ok(r) => r.map_err(|s| status_text(&s)),
-        Err(_) => Err(format!("the node did not answer {what} in time")),
+    /// Lets the node's connection go, to be made again at the next call: it did not answer,
+    /// or the transport failed.
+    fn forget(&self, a: &Access) {
+        self.0.lock().unwrap().remove(&a.endpoint);
+    }
+
+    /// The text of a call's failure; a failure of the connection lets it go.
+    fn failed(&self, a: &Access, s: &tonic::Status) -> String {
+        if s.code() == tonic::Code::Unavailable {
+            self.forget(a);
+        }
+        status_text(s)
+    }
+
+    /// `f`'s answer if it comes in time; a node that does not answer has its connection let go.
+    async fn bounded<T>(
+        &self,
+        a: &Access,
+        what: &str,
+        f: impl std::future::Future<Output = Result<T, tonic::Status>>,
+    ) -> Result<T, String> {
+        match tokio::time::timeout(CONNECT_TIMEOUT, f).await {
+            Ok(r) => r.map_err(|s| self.failed(a, &s)),
+            Err(_) => {
+                self.forget(a);
+                Err(format!("the node did not answer {what} in time"))
+            }
+        }
     }
 }
 
@@ -140,8 +170,9 @@ pub async fn exec(
 ) -> Result<ExecReport, String> {
     let mut c = ch.client(a).await?;
     let (mut exec_id, mut out, mut err, first, input) = opening(&a.machine, start);
-    let (tx, mut responses) =
-        bounded("the exec", client::open_exec(&mut c, &a.token, first, 8)).await?;
+    let (tx, mut responses) = ch
+        .bounded(a, "the exec", client::open_exec(&mut c, &a.token, first, 8))
+        .await?;
     // Standard input after the call is open, so that more than the channel holds still goes.
     let feeder = tokio::spawn(feed(tx, input));
     let (mut exit_code, mut signal, mut error) = (None, None, None);
@@ -161,7 +192,7 @@ pub async fn exec(
         let m = match m {
             Ok(m) => m,
             Err(e) => {
-                error = Some(status_text(&e));
+                error = Some(ch.failed(a, &e));
                 break;
             }
         };
@@ -216,12 +247,19 @@ pub async fn exec(
 pub async fn list_execs(ch: &Channels, a: &Access, running: bool) -> Result<Vec<Listed>, String> {
     let mut c = ch.client(a).await?;
     let listing = client::list_execs(&mut c, &a.token, &a.machine);
-    let execs = match tokio::time::timeout(CONNECT_TIMEOUT, listing).await {
-        Err(_) => return Err("the node did not answer the listing in time".into()),
-        Ok(Err(s)) if s.code() == tonic::Code::Unimplemented => {
+    let execs = match ch
+        .bounded(a, "the listing", async {
+            match listing.await {
+                Err(s) if s.code() == tonic::Code::Unimplemented => Ok(None),
+                r => r.map(Some),
+            }
+        })
+        .await?
+    {
+        Some(execs) => execs,
+        None => {
             return Err("the machine's node cannot list execs (it predates ListExecs)".into());
         }
-        Ok(r) => r.map_err(|s| status_text(&s))?,
     };
     Ok(execs
         .into_iter()
@@ -296,9 +334,9 @@ pub async fn read_file(
     let mut c = ch.client(a).await?;
     // One more byte tells whether there is more.
     let s = client::read_file(&mut c, &a.token, &a.machine, path, offset, limit as u64 + 1);
-    let mut s = bounded("the read", s).await?;
+    let mut s = ch.bounded(a, "the read", s).await?;
     let mut data = Vec::new();
-    while let Some(chunk) = s.message().await.map_err(|s| status_text(&s))? {
+    while let Some(chunk) = s.message().await.map_err(|s| ch.failed(a, &s))? {
         data.extend_from_slice(&chunk.data);
         if data.len() > limit {
             break;
@@ -320,7 +358,7 @@ pub async fn write_file(
     let content = client::chunks(data);
     match client::write_file(&mut c, &a.token, &a.machine, h, size, content).await {
         Ok(n) => Ok(n),
-        Err(WriteError::Status(s)) => Err(status_text(&s)),
+        Err(WriteError::Status(s)) => Err(ch.failed(a, &s)),
         Err(WriteError::Read(e)) => Err(e.to_string()),
     }
 }

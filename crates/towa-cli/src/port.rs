@@ -264,7 +264,7 @@ async fn accept(f: Arc<Forward>, listener: TcpListener, port: u16) {
 /// forwards until Ctrl-C.
 pub async fn forward(api: Client, first: Access, maps: Vec<Mapping>) -> ! {
     let endpoint = Endpoint::from_shared(first.endpoint.clone())
-        .unwrap_or_else(|e| crate::fail(format!("{}: {e}", first.endpoint)));
+        .unwrap_or_else(|e| crate::fail(format!("{}: {e}", crate::term::word(&first.endpoint))));
     let f = Arc::new(Forward {
         api,
         machine: first.machine.clone(),

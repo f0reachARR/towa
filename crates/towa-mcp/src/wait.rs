@@ -5,37 +5,37 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::api::{Api, Refused};
+use crate::api::Api;
 
 /// How often the machine is read while waited for.
 const POLL: Duration = Duration::from_millis(500);
 
 /// Whether the wait for `m` (towa-api's machine) is over: for the latest declaration, the node
-/// reports the declared state, or an error (why it does not get there). A declaration that has
-/// not reached the node (`declaration_error`) may yet: it is waited for.
+/// reports the declared state, or an error (why it does not get there), or refused the
+/// declaration for good. A declaration that has not reached the node (`declaration_error`
+/// alone) is sent again: it is waited for.
 pub fn settled(m: &Value) -> bool {
     let o = &m["observed"];
     let current = o["generation"].as_i64() >= m["generation"].as_i64();
     let reached = !o["phase"].is_null() && o["phase"] == m["desired_state"];
-    current && (reached || !o["error"].is_null())
+    m["declaration_rejected"] == Value::Bool(true) || current && (reached || !o["error"].is_null())
 }
 
-/// `m` read again until it settles or `wait` passes; the last read.
-pub async fn machine(
-    api: &Api,
-    token: &str,
-    id: &str,
-    m: Value,
-    wait: Duration,
-) -> Result<Value, Refused> {
+/// `m` read again until it settles or `wait` passes; the last read. A read that fails or does
+/// not answer before `wait` passes ends the wait with the last machine read: the call before it
+/// (a create, a change) went through, and its answer is not lost to a later read.
+pub async fn machine(api: &Api, token: &str, id: &str, m: Value, wait: Duration) -> Value {
     let deadline = tokio::time::Instant::now() + wait;
     let path = format!("/v1/machines/{id}");
     let mut m = m;
     while !settled(&m) && tokio::time::Instant::now() + POLL <= deadline {
         tokio::time::sleep(POLL).await;
-        m = api.get(token, &path).await?;
+        match tokio::time::timeout_at(deadline, api.get(token, &path)).await {
+            Ok(Ok(v)) => m = v,
+            Ok(Err(_)) | Err(_) => break,
+        }
     }
-    Ok(m)
+    m
 }
 
 #[cfg(test)]
@@ -69,6 +69,10 @@ mod tests {
             Value::Null,
             json!({"kind": "x"})
         )));
+        // Refused by the node for good: not sent again, so not waited for.
+        let mut refused = m("pending", 0, Value::Null, json!({"kind": "x"}));
+        refused["declaration_rejected"] = json!(true);
+        assert!(settled(&refused));
         assert!(!settled(&json!({"error": "not a machine"})));
     }
 }
