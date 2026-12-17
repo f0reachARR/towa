@@ -6,7 +6,7 @@
 //! module only sends it messages and activates volumes.
 //!
 //! Rules from the PoC (item 5):
-//! - Pool messages run one at a time.
+//! - Pool messages run one at a time (activating and removing volumes need not).
 //! - A thin id is recorded (allocations, kind "thin") before the volume is
 //!   made, and released only once the volume is confirmed gone.
 //! - A snapshot is taken only of an inactive origin.
@@ -19,23 +19,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use tokio::process::Command;
 use towa_node_proto::v1::ErrorKind;
 
+use super::disk::{internal, run, store_failure};
 use super::{Failure, Result};
 use crate::store::{Content, Store};
 
 /// 64 KiB blocks, as in the PoC.
 pub const BLOCK_SECTORS: u64 = 128;
 const MAX_THIN_ID: u64 = (1 << 24) - 1;
-
-fn internal(what: impl std::fmt::Display) -> Failure {
-    Failure::retry(ErrorKind::Internal, what.to_string())
-}
-
-fn store_failure(e: crate::store::StoreError) -> Failure {
-    internal(format!("state store: {e}"))
-}
 
 /// What a volume is for, as recorded in the store.
 pub fn image_owner(image_id: &str) -> String {
@@ -63,22 +55,6 @@ pub struct PoolStatus {
     /// "rw", or "ro" / "out_of_data_space" / "Fail" when the pool cannot
     /// take new work.
     pub mode: String,
-}
-
-async fn run(cmd: &str, args: &[&str]) -> Result<String> {
-    let out = Command::new(cmd)
-        .args(args)
-        .output()
-        .await
-        .map_err(|e| internal(format!("{cmd}: {e}")))?;
-    if !out.status.success() {
-        return Err(internal(format!(
-            "{cmd} {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn parse_status(line: &str) -> Option<PoolStatus> {
@@ -179,6 +155,11 @@ impl ThinPool {
         format!("{}-t{thin_id}", self.prefix)
     }
 
+    /// The device of an active volume (whether or not it is active).
+    fn device(&self, thin_id: u64) -> PathBuf {
+        PathBuf::from("/dev/mapper").join(self.device_name(thin_id))
+    }
+
     /// The complete volume of `owner`: (thin id, sectors).
     pub fn volume(&self, owner: &str) -> Result<Option<(u64, u64)>> {
         self.store
@@ -214,9 +195,9 @@ impl ThinPool {
     /// it holds what it should.
     pub async fn make(&self, owner: &str, origin: Option<u64>) -> Result<u64> {
         let id = self.allocate(owner)?;
-        let _g = self.ops.lock().await;
         // A half-made volume from an earlier try.
-        let _ = run("dmsetup", &["remove", &self.device_name(id)]).await;
+        self.deactivate(id).await?;
+        let _g = self.ops.lock().await;
         let _ = self.message(&format!("delete {id}")).await;
         match origin {
             None => self.message(&format!("create_thin {id}")).await?,
@@ -270,32 +251,33 @@ impl ThinPool {
             .map_err(store_failure)
     }
 
-    /// Activates a volume; idempotent. Returns its device.
+    /// Activates a volume; idempotent. Returns its device. Whether it is active is whether
+    /// its device is there (dmsetup makes and removes it, through udev or itself).
     pub async fn activate(&self, thin_id: u64, sectors: u64) -> Result<PathBuf> {
         let name = self.device_name(thin_id);
-        let dev = PathBuf::from("/dev/mapper").join(&name);
-        let _g = self.ops.lock().await;
-        if run("dmsetup", &["info", &name]).await.is_err() {
+        let dev = self.device(thin_id);
+        if !dev.exists() {
             let pool = self.pool_device();
             let table = format!("0 {sectors} thin {} {thin_id}", pool.display());
-            run("dmsetup", &["create", &name, "--table", &table]).await?;
+            let made = run("dmsetup", &["create", &name, "--table", &table]).await;
+            // Activated meanwhile is activated.
+            if made.is_err() && !dev.exists() {
+                made?;
+            }
         }
         Ok(dev)
     }
 
     pub async fn deactivate(&self, thin_id: u64) -> Result<()> {
         let name = self.device_name(thin_id);
-        let _g = self.ops.lock().await;
-        if run("dmsetup", &["info", &name]).await.is_ok() {
-            run("dmsetup", &["remove", "--retry", &name]).await?;
+        if self.device(thin_id).exists() {
+            let removed = run("dmsetup", &["remove", "--retry", &name]).await;
+            // Removed meanwhile is removed.
+            if removed.is_err() && self.device(thin_id).exists() {
+                removed?;
+            }
         }
         Ok(())
-    }
-
-    pub async fn is_active(&self, thin_id: u64) -> bool {
-        run("dmsetup", &["info", &self.device_name(thin_id)])
-            .await
-            .is_ok()
     }
 
     /// Removes `owner`'s volume, complete or not, and what it was recorded to hold;
