@@ -172,10 +172,13 @@ pub fn install_ca(root: &Path, pem: &[u8]) -> Result<usize, String> {
     }
     let pem = pem.trim_end();
     let anchor = root.join(ANCHOR.trim_start_matches('/'));
-    if let Some(dir) = anchor.parent()
+    let anchor_text = format!("{pem}\n");
+    // Every start sends the CA again: what already says it is left alone.
+    if std::fs::read(&anchor).ok().as_deref() != Some(anchor_text.as_bytes())
+        && let Some(dir) = anchor.parent()
         && std::fs::create_dir_all(dir).is_ok()
     {
-        std::fs::write(&anchor, format!("{pem}\n")).map_err(|e| io(ANCHOR, e))?;
+        std::fs::write(&anchor, anchor_text).map_err(|e| io(ANCHOR, e))?;
     }
     let mut n = 0;
     for b in BUNDLES {
@@ -193,10 +196,13 @@ pub fn install_ca(root: &Path, pem: &[u8]) -> Result<usize, String> {
             text.push('\n');
         }
         text.push_str(&format!("{BEGIN}\n{pem}\n{END}\n"));
+        n += 1;
+        if text == old {
+            continue;
+        }
         let tmp = path.with_extension("towa-tmp");
         std::fs::write(&tmp, text).map_err(|e| io(b, e))?;
         std::fs::rename(&tmp, &path).map_err(|e| io(b, e))?;
-        n += 1;
     }
     if n == 0 {
         // No bundle at all: make the Debian one, which most TLS stacks look for.
@@ -337,8 +343,12 @@ mod tests {
         std::os::unix::fs::symlink("certs/ca-certificates.crt", root.join("etc/ssl/cert.pem"))
             .unwrap();
         assert_eq!(install_ca(&root, PEM.as_bytes()).unwrap(), 1);
-        // Again (the next boot): still once.
+        use std::os::unix::fs::MetadataExt;
+        let bundle = root.join("etc/ssl/certs/ca-certificates.crt");
+        let ino = std::fs::metadata(&bundle).unwrap().ino();
+        // Again (the next boot): still once, and not rewritten.
         assert_eq!(install_ca(&root, PEM.as_bytes()).unwrap(), 1);
+        assert_eq!(std::fs::metadata(&bundle).unwrap().ino(), ino, "rewritten");
         let text = std::fs::read_to_string(root.join("etc/ssl/certs/ca-certificates.crt")).unwrap();
         assert!(text.starts_with("OTHER CA\n"), "{text}");
         assert_eq!(text.matches("BEGIN CERTIFICATE").count(), 1, "{text}");

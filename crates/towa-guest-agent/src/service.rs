@@ -136,6 +136,42 @@ fn tty_size(t: &Tty) -> exec::TtySize {
     }
 }
 
+/// Configure's network, DNS, CA and files.
+fn apply_settings(r: &ConfigureRequest) -> Result<(), Status> {
+    let root = std::path::Path::new("/");
+    let failed = |e: String| Status::failed_precondition(e);
+    if let Some(n) = &r.network
+        && !n.address_cidr.is_empty()
+    {
+        crate::egress::configure_network("eth0", &n.address_cidr, &n.gateway, n.mtu)
+            .map_err(failed)?;
+    }
+    if let Some(d) = &r.dns
+        && !d.nameservers.is_empty()
+    {
+        crate::egress::write_resolv(root, &d.nameservers, &d.search).map_err(failed)?;
+    }
+    if let Some(ca) = &r.ca
+        && !ca.pem.is_empty()
+    {
+        crate::egress::install_ca(root, &ca.pem).map_err(failed)?;
+    }
+    for f in &r.files {
+        if !f.path.starts_with("/run/") || f.path.contains("/../") {
+            return Err(Status::invalid_argument(format!(
+                "{}: files go under /run only",
+                f.path
+            )));
+        }
+        let mut w = crate::files::Writer::create(&f.path, f.mode, &f.owner)
+            .map_err(|e| Status::invalid_argument(e.message))?;
+        w.write(&f.content)
+            .map_err(|e| Status::internal(e.message))?;
+        w.finish().map_err(|e| Status::internal(e.message))?;
+    }
+    Ok(())
+}
+
 /// What this agent can do, for towa-node to check before asking.
 pub const CAPABILITIES: &[&str] = {
     use towa_guest_proto::capability::*;
@@ -226,37 +262,10 @@ impl guest_server::Guest for GuestService {
         req: Request<ConfigureRequest>,
     ) -> Result<Response<ConfigureResponse>, Status> {
         let r = req.into_inner();
-        let root = std::path::PathBuf::from("/");
-        let failed = |e: String| Status::failed_precondition(e);
-        if let Some(n) = &r.network
-            && !n.address_cidr.is_empty()
-        {
-            crate::egress::configure_network("eth0", &n.address_cidr, &n.gateway, n.mtu)
-                .map_err(failed)?;
-        }
-        if let Some(d) = &r.dns
-            && !d.nameservers.is_empty()
-        {
-            crate::egress::write_resolv(&root, &d.nameservers, &d.search).map_err(failed)?;
-        }
-        if let Some(ca) = &r.ca
-            && !ca.pem.is_empty()
-        {
-            crate::egress::install_ca(&root, &ca.pem).map_err(failed)?;
-        }
-        for f in &r.files {
-            if !f.path.starts_with("/run/") || f.path.contains("/../") {
-                return Err(Status::invalid_argument(format!(
-                    "{}: files go under /run only",
-                    f.path
-                )));
-            }
-            let mut w = crate::files::Writer::create(&f.path, f.mode, &f.owner)
-                .map_err(|e| Status::invalid_argument(e.message))?;
-            w.write(&f.content)
-                .map_err(|e| Status::internal(e.message))?;
-            w.finish().map_err(|e| Status::internal(e.message))?;
-        }
+        // Disk and ioctls: off the runtime's threads.
+        let r = tokio::task::spawn_blocking(move || apply_settings(&r).map(|()| r))
+            .await
+            .map_err(|e| Status::internal(e.to_string()))??;
         let mut env: std::collections::HashMap<String, String> = r.env.into_iter().collect();
         let mut reply = ConfigureResponse::default();
         if !r.egress_proxy.is_empty() {
@@ -415,10 +424,13 @@ impl guest_server::Guest for GuestService {
     ) -> Result<Response<FileStream>, Status> {
         let r = req.into_inner();
         // Errors before the first byte are the call's; open it here.
-        crate::files::stat(&r.path)?;
+        let (path, offset) = (r.path.clone(), r.offset);
+        let file = tokio::task::spawn_blocking(move || crate::files::open_read(&path, offset))
+            .await
+            .map_err(|e| Status::internal(e.to_string()))??;
         let (tx, rx) = mpsc::channel(4);
         tokio::task::spawn_blocking(move || {
-            let res = crate::files::read(&r.path, r.offset, r.length, |data| {
+            let res = crate::files::read_from(file, &r.path, r.length, |data| {
                 tx.blocking_send(Ok(FileChunk { data })).is_ok()
             });
             if let Err(e) = res {
@@ -437,14 +449,29 @@ impl guest_server::Guest for GuestService {
         else {
             return Err(invalid("the first message must be the header"));
         };
-        let mut w = crate::files::Writer::create(&h.path, h.mode, &h.user)?;
+        let stopped = |e: tokio::task::JoinError| invalid(&format!("the write stopped: {e}"));
+        let (path, mode, user) = (h.path.clone(), h.mode, h.user.clone());
+        let w =
+            tokio::task::spawn_blocking(move || crate::files::Writer::create(&path, mode, &user))
+                .await
+                .map_err(stopped)??;
+        // One blocking writer for the whole file, a few chunks behind: a disk write may block,
+        // and the exec and PTY pumps go on. Dropping `tx` ends it; a write that failed ends it
+        // early, and its error is the call's.
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
+        let writer = tokio::task::spawn_blocking(move || {
+            let mut w = w;
+            while let Some(d) = rx.blocking_recv() {
+                w.write(&d)?;
+            }
+            Ok::<_, ErrorDetail>(w)
+        });
         while let Some(m) = input.message().await? {
             match m.msg {
-                // A disk write may block; the exec and PTY pumps go on.
                 Some(write_file_request::Msg::Data(d)) => {
-                    w = tokio::task::spawn_blocking(move || w.write(&d).map(|()| w))
-                        .await
-                        .map_err(|e| invalid(&format!("the write stopped: {e}")))??;
+                    if tx.send(d).await.is_err() {
+                        break;
+                    }
                 }
                 Some(write_file_request::Msg::Header(_)) => {
                     return Err(invalid("a header after the first message"));
@@ -452,6 +479,8 @@ impl guest_server::Guest for GuestService {
                 None => {}
             }
         }
+        drop(tx);
+        let w = writer.await.map_err(stopped)??;
         // The client closed its side; the file is whole only if all of it
         // came (a stream cut short may still end cleanly on this side).
         if w.size() != h.size {
