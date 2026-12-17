@@ -6,6 +6,8 @@
 mod common;
 
 use common::stack::*;
+use std::time::Duration;
+
 use reqwest::Method;
 use serde_json::{Value, json};
 use towa_node::egress::fake::FakeKanata;
@@ -458,6 +460,30 @@ async fn a_node_refusing_its_egress_configuration_still_gets_its_machines() {
         )
         .await;
         assert_eq!(st, 200, "{name}: {v}");
+
+        // The version refused is held back for EGRESS_RETRY (steps come every 200 ms), then
+        // sent again.
+        let refused = || {
+            node.refused_egress
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let at_put = refused();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while refused() == at_put {
+            assert!(tokio::time::Instant::now() < deadline, "{name}: never sent");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let first = refused();
+        tokio::time::sleep(EGRESS_RETRY / 2).await;
+        assert_eq!(refused(), first, "{name}: held back meanwhile");
+        let deadline = tokio::time::Instant::now() + EGRESS_RETRY * 3;
+        while refused() == first {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{name}: never sent again"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         let machines = format!("/v1/projects/{}/machines", s.project);
         let m = api

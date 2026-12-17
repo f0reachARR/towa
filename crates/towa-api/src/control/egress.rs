@@ -2,6 +2,9 @@
 
 use serde_json::{Value, json};
 use sqlx::Row;
+use std::time::Duration;
+
+use tokio::time::Instant;
 use tonic::transport::Channel;
 use towa_node_proto::v1::node_client::NodeClient;
 use towa_node_proto::v1::{EgressConfig, EgressStatus, PutEgressRequest};
@@ -10,9 +13,32 @@ use super::{View, Woke};
 use crate::db::{Db, now_ms};
 use crate::events::{EventKind, Pending, emit_all};
 
-/// How long a configuration the node refused waits before it is sent again (a newer version
-/// is sent at once): every step would send it again otherwise, up to 16 MiB each time.
-pub(super) const RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+/// The egress version a node last refused, and when it was asked: not sent again before
+/// `retry` (`Config::egress_retry`), unless a newer one is due; every step would send it again
+/// otherwise, up to 16 MiB each time. The node's loop keeps it across sessions.
+pub(super) struct Gate {
+    retry: Duration,
+    refused: Option<(i64, Instant)>,
+}
+
+/// Steps come at the resync's ticks, and a refusal is timed from the start of its step: a
+/// step that comes `retry` after it, a little early, may send again.
+const SLACK: Duration = Duration::from_millis(500);
+
+impl Gate {
+    pub(super) fn new(retry: Duration) -> Self {
+        Gate {
+            retry,
+            refused: None,
+        }
+    }
+
+    /// Whether version `latest` is held back now.
+    fn holds(&self, latest: i64) -> bool {
+        self.refused
+            .is_some_and(|(v, at)| v >= latest && at.elapsed() + SLACK < self.retry)
+    }
+}
 
 fn egress_status_json(e: &EgressStatus) -> Value {
     json!({"version": e.version, "applied_version": e.applied_version,
@@ -26,8 +52,10 @@ pub(super) async fn sync(
     node: &str,
     client: &mut NodeClient<Channel>,
     view: &mut View,
+    gate: &mut Gate,
     woke: &mut Woke,
 ) -> anyhow::Result<()> {
+    let asked = Instant::now();
     let row = sqlx::query("SELECT hello, egress_status FROM nodes WHERE id = $1")
         .bind(node)
         .fetch_one(&db.pool)
@@ -55,10 +83,7 @@ pub(super) async fn sync(
         .await
         .map_err(|e| anyhow::anyhow!("{}", e.message))?;
     drop(conn);
-    if view
-        .egress_refused
-        .is_some_and(|(v, at)| v >= latest && at.elapsed() < RETRY)
-    {
+    if gate.holds(latest) {
         return Ok(());
     }
     let a = world.assemble(Some(node));
@@ -72,11 +97,11 @@ pub(super) async fn sync(
         })
         .await;
     if let Err(e) = sent {
-        view.egress_refused = Some((latest, tokio::time::Instant::now()));
+        gate.refused = Some((latest, asked));
         return Err(e.into());
     }
     view.egress_sent = latest;
-    view.egress_refused = None;
+    gate.refused = None;
     Ok(())
 }
 

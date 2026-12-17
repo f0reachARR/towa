@@ -75,6 +75,8 @@ pub struct TestNode {
     /// While set, the node answers every PutEgress with RESOURCE_EXHAUSTED (as one over its
     /// message limit), without looking at it.
     pub refuse_egress: Arc<std::sync::atomic::AtomicBool>,
+    /// How many PutEgress were refused so.
+    pub refused_egress: Arc<std::sync::atomic::AtomicUsize>,
     rt: Option<tokio::runtime::Runtime>,
 }
 
@@ -101,6 +103,7 @@ impl TestNode {
             operation_retention: Duration::from_secs(3600),
             kanata,
             refuse_egress: Default::default(),
+            refused_egress: Default::default(),
             rt: None,
         };
         n.up().await;
@@ -131,7 +134,7 @@ impl TestNode {
             self.addr,
             self.kanata.clone(),
         );
-        let refuse = RefuseEgressLayer(self.refuse_egress.clone());
+        let refuse = RefuseEgressLayer(self.refuse_egress.clone(), self.refused_egress.clone());
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -203,9 +206,13 @@ impl TestNode {
     }
 }
 
-/// Refuses PutEgress while its flag is set (`TestNode::refuse_egress`).
+/// Refuses PutEgress while its flag is set (`TestNode::refuse_egress`), and counts the
+/// refusals (`TestNode::refused_egress`).
 #[derive(Clone)]
-struct RefuseEgressLayer(Arc<std::sync::atomic::AtomicBool>);
+struct RefuseEgressLayer(
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::atomic::AtomicUsize>,
+);
 
 impl<S> tower::Layer<S> for RefuseEgressLayer {
     type Service = RefuseEgress<S>;
@@ -213,6 +220,7 @@ impl<S> tower::Layer<S> for RefuseEgressLayer {
         RefuseEgress {
             inner,
             refuse: self.0.clone(),
+            refused: self.1.clone(),
         }
     }
 }
@@ -221,6 +229,7 @@ impl<S> tower::Layer<S> for RefuseEgressLayer {
 struct RefuseEgress<S> {
     inner: S,
     refuse: Arc<std::sync::atomic::AtomicBool>,
+    refused: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl<S, B> tower::Service<axum::http::Request<B>> for RefuseEgress<S>
@@ -244,12 +253,17 @@ where
         if self.refuse.load(std::sync::atomic::Ordering::SeqCst)
             && req.uri().path() == "/towa.node.v1.Node/PutEgress"
         {
+            self.refused
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let refused = tonic::Status::resource_exhausted("refused by the test").into_http();
             return Box::pin(async move { Ok(refused) });
         }
         Box::pin(self.inner.call(req))
     }
 }
+
+/// `control::Config::egress_retry` in the tests: ten of their resyncs.
+pub const EGRESS_RETRY: Duration = Duration::from_secs(2);
 
 pub struct TestApi {
     pub db: Db,
@@ -312,6 +326,7 @@ impl TestApi {
                     resync: Duration::from_millis(200),
                     connect_timeout: Duration::from_secs(1),
                     max_backoff: Duration::from_millis(500),
+                    egress_retry: EGRESS_RETRY,
                 },
             );
             let mut listener = None;

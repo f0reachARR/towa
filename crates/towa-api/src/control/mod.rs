@@ -37,6 +37,9 @@ pub struct Config {
     pub resync: Duration,
     pub connect_timeout: Duration,
     pub max_backoff: Duration,
+    /// How long an egress configuration the node refused waits before it is sent again (a
+    /// newer version is sent at once).
+    pub egress_retry: Duration,
 }
 
 impl Default for Config {
@@ -45,6 +48,7 @@ impl Default for Config {
             resync: Duration::from_secs(10),
             connect_timeout: Duration::from_secs(5),
             max_backoff: Duration::from_secs(30),
+            egress_retry: Duration::from_secs(10),
         }
     }
 }
@@ -219,10 +223,13 @@ impl Drop for Loops {
 
 async fn node_loop(db: Db, cfg: Config, node: String, channel: NodeChannel) {
     let mut backoff = Duration::from_millis(500);
+    // Across sessions: one that ends on a refused PutEgress (a timeout counts as a lost
+    // connection) does not send the same configuration again at once.
+    let mut gate = egress::Gate::new(cfg.egress_retry);
     loop {
         let started = tokio::time::Instant::now();
         // Every end is logged the same way, a clean one included.
-        match session(&db, &cfg, &node, &channel).await {
+        match session(&db, &cfg, &node, &channel, &mut gate).await {
             Err(e) => tracing::warn!(node, error = %e, "node session ended"),
             Ok(()) => tracing::warn!(node, error = "the stream closed", "node session ended"),
         }
@@ -242,9 +249,6 @@ struct View {
     node: Option<NodeStatus>,
     /// The egress version this session sent last.
     egress_sent: i64,
-    /// The egress version the node last refused, and when: not sent again before
-    /// `egress::RETRY`, unless a newer one is due.
-    egress_refused: Option<(i64, tokio::time::Instant)>,
     machines: HashMap<String, MachineStatus>,
     images: HashMap<String, Image>,
     operations: HashMap<String, Operation>,
@@ -256,7 +260,6 @@ impl View {
             revision: s.revision,
             node: s.node,
             egress_sent: 0,
-            egress_refused: None,
             machines: s.machines.into_iter().map(|m| (m.id.clone(), m)).collect(),
             images: s.images.into_iter().map(|i| (i.id.clone(), i)).collect(),
             operations: s
@@ -291,7 +294,13 @@ impl View {
     }
 }
 
-async fn session(db: &Db, cfg: &Config, node: &str, shared: &NodeChannel) -> anyhow::Result<()> {
+async fn session(
+    db: &Db,
+    cfg: &Config,
+    node: &str,
+    shared: &NodeChannel,
+    gate: &mut egress::Gate,
+) -> anyhow::Result<()> {
     let row = sqlx::query("SELECT endpoint, node_id FROM nodes WHERE id = $1")
         .bind(node)
         .fetch_optional(&db.pool)
@@ -323,8 +332,8 @@ async fn session(db: &Db, cfg: &Config, node: &str, shared: &NodeChannel) -> any
     let state = client.get_state(GetStateRequest {}).await?.into_inner();
     let mut view = View::from_state(state);
     report_unknown(db, node, &view).await?;
-    step(db, node, &mut client, &mut view).await?;
-    follow(db, cfg, node, &mut client, view).await
+    step(db, node, &mut client, &mut view, gate).await?;
+    follow(db, cfg, node, &mut client, view, gate).await
 }
 
 /// The node behind the address must be the one recorded: a mistyped
@@ -439,6 +448,7 @@ async fn follow(
     node: &str,
     client: &mut NodeClient<Channel>,
     mut view: View,
+    gate: &mut egress::Gate,
 ) -> anyhow::Result<()> {
     let mut stream = client
         .watch(WatchRequest {
@@ -470,7 +480,7 @@ async fn follow(
         }
         woken.set(db.events.node_work());
         woken.as_mut().enable();
-        step(db, node, client, &mut view).await?;
+        step(db, node, client, &mut view, gate).await?;
     }
 }
 
@@ -549,9 +559,10 @@ async fn step(
     node: &str,
     client: &mut NodeClient<Channel>,
     view: &mut View,
+    gate: &mut egress::Gate,
 ) -> anyhow::Result<()> {
     let mut woke = Woke::default();
-    let egress = egress::sync(db, node, client, view, &mut woke).await;
+    let egress = egress::sync(db, node, client, view, gate, &mut woke).await;
     let r = async {
         machines::sync(db, node, client, view, &mut woke).await?;
         images::sync(db, node, client, view, &mut woke).await
