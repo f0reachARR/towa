@@ -13,6 +13,7 @@ use sqlx::Row;
 
 use crate::db::{Db, now_ms};
 use crate::events::{Actor, Event, EventKind, emit, from_row};
+use crate::lease::{LEASE_MS, Leased};
 use crate::vault::Vault;
 
 /// What the operator decides about webhooks (`[webhooks]` in towa-api's configuration).
@@ -75,11 +76,25 @@ const SECRET_BYTES: usize = 32;
 const SIGNATURE_SCHEME: &str = "v1";
 /// A kind pattern ending in this matches the kinds starting with what is before it.
 pub const KIND_WILDCARD: char = '*';
-/// How long one towa-api holds a webhook to deliver it; another takes it over after.
-const LEASE_MS: i64 = 60_000;
-/// One run of a webhook stops after this long, so that it keeps its lease.
+/// One run of a webhook stops after this long, so that it keeps its lease (`LEASE_MS`: another
+/// towa-api takes it over after).
 const RUN_MS: i64 = 30_000;
 const PAGE: i64 = 100;
+/// At most this many webhooks delivered at once (each holds a connection to its receiver and,
+/// at its start and its end, one to the database): the rest wait for a later look, their
+/// leases untaken.
+const MAX_RUNNING: usize = 16;
+
+/// Webhooks due: enabled, their wait after a failure over, and an event of their project after
+/// their cursor. The longest waiting first.
+const LEASED: Leased = Leased {
+    table: "webhooks",
+    key: "id",
+    due: "enabled = 1 AND next_ms <= $1 \
+          AND EXISTS (SELECT 1 FROM events e WHERE e.project = webhooks.project AND e.seq > webhooks.cursor)",
+    state: None,
+    order: "next_ms",
+};
 
 /// A new signing secret, as given to the webhook's owner once.
 pub fn new_secret() -> String {
@@ -243,77 +258,40 @@ pub fn spawn(
         loop {
             let woken = db.events.notified();
             let owner = crate::ids::new_id("lease");
-            match due(&db, &owner).await {
-                Ok(ids) => {
-                    for id in ids {
-                        let (db, http, settings, broker, owner) = (
-                            db.clone(),
-                            http.clone(),
-                            settings.clone(),
-                            broker.clone(),
-                            owner.clone(),
-                        );
-                        running.spawn(async move {
-                            let vault = broker.as_deref().map(|b| &b.vault);
-                            if let Err(e) = run(&db, &http, &settings, vault, &id, &owner).await {
-                                // Tried again later, as a failed delivery is: not every second.
-                                tracing::warn!(webhook = %id, error = %e, "delivering a webhook");
-                                let _ =
-                                    failed(&db, &settings, &id, &owner, &format!("towa-api: {e}"))
-                                        .await;
-                            }
-                            let _ = release(&db, &id, &owner).await;
-                        });
-                    }
-                }
-                Err(e) => tracing::warn!(error = %e, "webhooks due"),
-            }
             while running.try_join_next().is_some() {}
+            let room = MAX_RUNNING.saturating_sub(running.len());
+            let ids = match LEASED.take(&db, &owner, room).await {
+                Ok(ids) => ids,
+                Err(e) => {
+                    tracing::warn!(error = %e, "webhooks due");
+                    vec![]
+                }
+            };
+            for id in ids {
+                let (db, http, settings, broker, owner) = (
+                    db.clone(),
+                    http.clone(),
+                    settings.clone(),
+                    broker.clone(),
+                    owner.clone(),
+                );
+                running.spawn(async move {
+                    let vault = broker.as_deref().map(|b| &b.vault);
+                    if let Err(e) = run(&db, &http, &settings, vault, &id, &owner).await {
+                        // Tried again later, as a failed delivery is: not every second.
+                        tracing::warn!(webhook = %id, error = %e, "delivering a webhook");
+                        let _ =
+                            failed(&db, &settings, &id, &owner, &format!("towa-api: {e}")).await;
+                    }
+                    let _ = LEASED.release(&db, &id, &owner).await;
+                });
+            }
             tokio::select! {
                 _ = woken => {}
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
         }
     })
-}
-
-/// The webhooks to deliver now, each held for one run (`lease_until_ms`, `lease_owner`).
-async fn due(db: &Db, owner: &str) -> anyhow::Result<Vec<String>> {
-    let now = now_ms();
-    let rows = sqlx::query(
-        "SELECT w.id FROM webhooks w WHERE w.enabled = 1 AND w.next_ms <= $1 AND w.lease_until_ms <= $1 \
-         AND EXISTS (SELECT 1 FROM events e WHERE e.project = w.project AND e.seq > w.cursor)",
-    )
-    .bind(now)
-    .fetch_all(&db.pool)
-    .await?;
-    let mut out = vec![];
-    for r in rows {
-        let id: String = r.get(0);
-        let n = sqlx::query(
-            "UPDATE webhooks SET lease_until_ms = $1, lease_owner = $2 WHERE id = $3 AND enabled = 1 AND lease_until_ms <= $4",
-        )
-        .bind(now + LEASE_MS)
-        .bind(owner)
-        .bind(&id)
-        .bind(now)
-        .execute(&db.pool)
-        .await?
-        .rows_affected();
-        if n > 0 {
-            out.push(id);
-        }
-    }
-    Ok(out)
-}
-
-async fn release(db: &Db, id: &str, owner: &str) -> anyhow::Result<()> {
-    sqlx::query("UPDATE webhooks SET lease_until_ms = 0 WHERE id = $1 AND lease_owner = $2")
-        .bind(id)
-        .bind(owner)
-        .execute(&db.pool)
-        .await?;
-    Ok(())
 }
 
 /// Delivers a webhook's events after its cursor, in order, until one fails, none is left, the
@@ -358,34 +336,71 @@ async fn run(
         if rows.is_empty() {
             return Ok(());
         }
+        // Events the webhook does not take move the cursor with the next delivery, or once at
+        // the page's end: not one write each.
+        let mut moved = false;
         for r in &rows {
             let e = from_row(r);
-            if takes(&kinds, &e.kind)
-                && let Err(err) = deliver(http, &url, &secret, &e).await
-            {
+            if !takes(&kinds, &e.kind) {
+                cursor = e.seq;
+                moved = true;
+                continue;
+            }
+            if let Err(err) = deliver(http, &url, &secret, &e).await {
+                // The events before it, not taken, are past (the failures counted as they were).
+                if moved {
+                    sqlx::query(
+                        "UPDATE webhooks SET cursor = $1 WHERE id = $2 AND cursor < $1 AND enabled = 1 AND lease_owner = $3",
+                    )
+                    .bind(cursor)
+                    .bind(id)
+                    .bind(owner)
+                    .execute(&db.pool)
+                    .await?;
+                }
                 return failed(db, settings, id, owner, &err).await;
             }
             cursor = e.seq;
-            // The cursor and a success at once, the lease held longer: only while this run holds
-            // it and the webhook is as read.
-            let held = sqlx::query(
-                "UPDATE webhooks SET cursor = $1, attempts = 0, failing_since_ms = NULL, last_error = NULL, next_ms = 0, \
-                 lease_until_ms = $2 WHERE id = $3 AND cursor < $1 AND enabled = 1 AND lease_owner = $4 AND url = $5 AND kinds = $6",
-            )
-            .bind(cursor)
-            .bind(now_ms() + LEASE_MS)
-            .bind(id)
-            .bind(owner)
-            .bind(&url)
-            .bind(&kinds_text)
-            .execute(&db.pool)
-            .await?
-            .rows_affected();
-            if held == 0 || now_ms() - started > RUN_MS {
+            moved = false;
+            if !advance(db, id, owner, &url, &kinds_text, cursor).await?
+                || now_ms() - started > RUN_MS
+            {
                 return Ok(());
             }
         }
+        if moved && !advance(db, id, owner, &url, &kinds_text, cursor).await? {
+            return Ok(());
+        }
+        if now_ms() - started > RUN_MS {
+            return Ok(());
+        }
     }
+}
+
+/// The cursor at `cursor` and a success at once, the lease held longer: only while this run
+/// holds it and the webhook is as read (`url`, `kinds`). False when it no longer is.
+async fn advance(
+    db: &Db,
+    id: &str,
+    owner: &str,
+    url: &str,
+    kinds: &str,
+    cursor: i64,
+) -> anyhow::Result<bool> {
+    let held = sqlx::query(
+        "UPDATE webhooks SET cursor = $1, attempts = 0, failing_since_ms = NULL, last_error = NULL, next_ms = 0, \
+         lease_until_ms = $2 WHERE id = $3 AND cursor < $1 AND enabled = 1 AND lease_owner = $4 AND url = $5 AND kinds = $6",
+    )
+    .bind(cursor)
+    .bind(now_ms() + LEASE_MS)
+    .bind(id)
+    .bind(owner)
+    .bind(url)
+    .bind(kinds)
+    .execute(&db.pool)
+    .await?
+    .rows_affected();
+    Ok(held > 0)
 }
 
 /// One event, POSTed: a 2xx answer is a delivery; anything else, or none, is to be tried again.
@@ -436,8 +451,7 @@ async fn failed(
     let project: String = r.get(2);
     let attempts: i64 = r.get::<i64, _>(0) + 1;
     let since = r.get::<Option<i64>, _>(1).unwrap_or(now);
-    let wait =
-        (1000i64 << attempts.clamp(0, 20) as u32).min(settings.max_backoff_secs as i64 * 1000);
+    let wait = crate::lease::backoff_ms(attempts, settings.max_backoff_secs as i64 * 1000);
     let error: String = error.chars().take(500).collect();
     let off = now - since >= settings.disable_after_secs as i64 * 1000;
     let mut tx = db.begin().await?;

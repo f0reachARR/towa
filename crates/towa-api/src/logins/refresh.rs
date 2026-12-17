@@ -172,8 +172,7 @@ async fn failed(run: &Run, l: &Login, error: &str) -> anyhow::Result<()> {
     let now = now_ms();
     let error: String = error.chars().take(500).collect();
     let attempts = l.attempts + 1;
-    let wait =
-        (1000i64 << attempts.clamp(0, 20) as u32).min(run.settings.max_backoff_secs as i64 * 1000);
+    let wait = crate::lease::backoff_ms(attempts, run.settings.max_backoff_secs as i64 * 1000);
     let past = l.access_expires_ms.filter(|e| now >= *e);
     let next = match l.access_expires_ms {
         Some(e) if now < e => (now + wait).min(e),
