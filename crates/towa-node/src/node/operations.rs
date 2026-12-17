@@ -1,5 +1,7 @@
 //! Operations: images imported, committed and deleted.
 
+use std::sync::Arc;
+
 use towa_node_proto::v1::{
     CommitImage, DeleteImage, DesiredState, ErrorDetail, ErrorKind, Image, ImageState, ImportImage,
     Operation, OperationSpec, OperationState, Phase, Progress, event, operation, operation_spec,
@@ -72,8 +74,14 @@ impl Node {
         if let (Some(r), Some(img)) = (r_img, deleting) {
             Self::emit(&mut st, r, event::Object::Image(img));
         }
-        if let operation_spec::Kind::ImportImage(imp) = kind {
-            st.importing.insert(imp.image_id.clone());
+        match kind {
+            operation_spec::Kind::ImportImage(imp) => {
+                st.importing.insert(imp.image_id.clone());
+            }
+            operation_spec::Kind::DeleteImage(del) => {
+                *st.deleting.entry(del.image_id.clone()).or_default() += 1;
+            }
+            operation_spec::Kind::CommitImage(_) => {}
         }
         if let Some((image, machine)) = committing {
             st.importing.insert(image.clone());
@@ -246,8 +254,19 @@ impl Node {
         self.wake_all();
     }
 
-    /// Deletes an image once no machine is declared on it.
+    /// Deletes an image once no machine is declared on it, one deletion of it at a time. A
+    /// failed deletion puts the image back to ready, unless another deletion of it is still to
+    /// run.
     async fn delete_image(&self, mut op: Operation, del: &DeleteImage) {
+        let turn = self
+            .inner
+            .image_deletions
+            .lock()
+            .unwrap()
+            .entry(del.image_id.clone())
+            .or_default()
+            .clone();
+        let guard = turn.lock().await;
         loop {
             let changed = self.inner.machines_changed.notified();
             tokio::pin!(changed);
@@ -263,6 +282,16 @@ impl Node {
             None => Ok(()),
         };
         op.finished_at = Some(now());
+        let last = {
+            let mut st = self.state();
+            let n = st.deleting.entry(del.image_id.clone()).or_default();
+            *n = n.saturating_sub(1);
+            let last = *n == 0;
+            if last {
+                st.deleting.remove(&del.image_id);
+            }
+            last
+        };
         let change = match result {
             Ok(()) => {
                 op.state = OperationState::Succeeded as i32;
@@ -271,10 +300,20 @@ impl Node {
             Err(f) => {
                 op.state = OperationState::Failed as i32;
                 op.error = Some(f.detail);
-                None
+                // Still whole: machines may be declared on it again.
+                image.filter(|_| last).map(|mut img| {
+                    img.state = ImageState::Ready as i32;
+                    ImageChange::Put(img)
+                })
             }
         };
         self.save_operation(&op, change);
+        drop(guard);
+        let mut turns = self.inner.image_deletions.lock().unwrap();
+        // Ours and the map's: no other deletion of the image waits for its turn.
+        if Arc::strong_count(&turn) == 2 {
+            turns.remove(&del.image_id);
+        }
     }
 
     fn image_in_use(&self, image_id: &str) -> bool {

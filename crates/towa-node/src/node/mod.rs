@@ -9,7 +9,7 @@ use prost_types::Timestamp;
 use tokio::sync::{Notify, watch};
 use towa_node_proto::condition;
 use towa_node_proto::v1::{
-    Capacity, ErrorDetail, ErrorKind, Event, MachineStatus, Phase, event, operation_spec,
+    Capacity, ErrorDetail, ErrorKind, Event, MachineStatus, Operation, Phase, event, operation_spec,
 };
 
 use crate::events::EventLog;
@@ -124,6 +124,9 @@ struct Inner {
     clock_checked: Mutex<HashSet<String>>,
     suspends: tokio::sync::Semaphore,
     restores: tokio::sync::Semaphore,
+    /// One image deletion at a time per image: two DeleteImage operations on one image take
+    /// turns.
+    image_deletions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 struct State {
@@ -136,6 +139,9 @@ struct State {
     committing: HashMap<String, String>,
     /// Room taken by a create or start in progress.
     reserved: HashMap<String, Reservation>,
+    /// Unfinished DeleteImage operations per image: the last one to fail puts the image back
+    /// to ready.
+    deleting: HashMap<String, usize>,
 }
 
 enum Reservation {
@@ -166,6 +172,36 @@ fn phase_of(observed: Observed) -> Phase {
         Observed::Running => Phase::Running,
         Observed::Suspended => Phase::Suspended,
     }
+}
+
+/// The images that unfinished operations import or commit, commit (with their machines) and
+/// delete (with how many deletions of each).
+#[allow(clippy::type_complexity)]
+fn images_in_progress(
+    unfinished: &[Operation],
+) -> (
+    HashSet<String>,
+    HashMap<String, String>,
+    HashMap<String, usize>,
+) {
+    let (mut importing, mut committing, mut deleting) =
+        (HashSet::new(), HashMap::new(), HashMap::new());
+    for op in unfinished {
+        match op.spec.as_ref().and_then(|s| s.kind.as_ref()) {
+            Some(operation_spec::Kind::ImportImage(i)) => {
+                importing.insert(i.image_id.clone());
+            }
+            Some(operation_spec::Kind::CommitImage(c)) => {
+                importing.insert(c.image_id.clone());
+                committing.insert(c.image_id.clone(), c.machine_id.clone());
+            }
+            Some(operation_spec::Kind::DeleteImage(d)) => {
+                *deleting.entry(d.image_id.clone()).or_default() += 1;
+            }
+            None => {}
+        }
+    }
+    (importing, committing, deleting)
 }
 
 impl Node {
@@ -209,23 +245,7 @@ impl Node {
             );
         }
         let unfinished = store.unfinished_operations()?;
-        let importing = unfinished
-            .iter()
-            .filter_map(|op| match op.spec.as_ref()?.kind.as_ref()? {
-                operation_spec::Kind::ImportImage(i) => Some(i.image_id.clone()),
-                operation_spec::Kind::CommitImage(c) => Some(c.image_id.clone()),
-                _ => None,
-            })
-            .collect();
-        let committing = unfinished
-            .iter()
-            .filter_map(|op| match op.spec.as_ref()?.kind.as_ref()? {
-                operation_spec::Kind::CommitImage(c) => {
-                    Some((c.image_id.clone(), c.machine_id.clone()))
-                }
-                _ => None,
-            })
-            .collect();
+        let (importing, committing, deleting) = images_in_progress(&unfinished);
         // Statuses rebuilt at start are reported under a fresh revision.
         let revision = store.write(|tx| Ok(tx.bump()))?;
         let log = EventLog::new(revision, config.event_history);
@@ -244,6 +264,7 @@ impl Node {
                     importing,
                     committing,
                     reserved: HashMap::new(),
+                    deleting,
                 }),
                 wakers: Mutex::new(HashMap::new()),
                 machines_changed: Notify::new(),
@@ -252,6 +273,7 @@ impl Node {
                 clock_checked: Mutex::new(HashSet::new()),
                 suspends: tokio::sync::Semaphore::new(config_limits.0.max(1)),
                 restores: tokio::sync::Semaphore::new(config_limits.1.max(1)),
+                image_deletions: Mutex::new(HashMap::new()),
             }),
         };
         if let Some(e) = &node.inner.config.egress {
