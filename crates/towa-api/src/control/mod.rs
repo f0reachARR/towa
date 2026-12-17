@@ -100,8 +100,8 @@ fn ensure<F>(
     }
 }
 
-/// Suspends machines left idle (ADR 3): running, with `idle_suspend_secs`, no lease running,
-/// and nothing for that long since the later of the last start, connect or lease release
+/// Suspends machines left idle (ADR 3): running, with `idle_suspend_secs`, no lease running, no
+/// exec running (as the node reports), and nothing for that long since the later of the last start, connect or lease release
 /// (`active_ms`) and the last lease's end. Each in its own transaction, under the same
 /// conditions it was picked by: a lease taken or a change made meanwhile wins. Also tells the
 /// grants that expired, and deletes the machines whose parent was deleted (across nodes: a
@@ -130,12 +130,13 @@ fn logged<T>(what: &str, r: anyhow::Result<T>) -> Option<T> {
 /// The idle condition on `machines` at `$1` (now), with `$2` the desired state and `$3` the
 /// phase `running`, as a literal for `concat!`. On the row itself, not through a subquery of
 /// `machines`: PostgreSQL checks the row's columns again when another transaction changed it
-/// meanwhile, and everything that holds a machine off (a lease, a connect, a PATCH) changes the
-/// row (`active_ms`, `idle_suspend_ms`, `desired`).
+/// meanwhile, and everything that holds a machine off (a lease, a connect, a PATCH, an exec)
+/// changes the row (`active_ms`, `idle_suspend_ms`, `desired`, `running_execs`).
 macro_rules! idle {
     () => {
         "machines.desired = $2 AND machines.phase = $3 AND machines.forgotten = 0 \
          AND machines.idle_suspend_ms IS NOT NULL AND machines.active_ms + machines.idle_suspend_ms <= $1 \
+         AND machines.running_execs = 0 \
          AND COALESCE((SELECT MAX(l.expires_ms) FROM leases l WHERE l.machine = machines.id), 0) \
          + machines.idle_suspend_ms <= $1"
     };

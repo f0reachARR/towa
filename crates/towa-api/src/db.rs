@@ -492,6 +492,12 @@ CREATE INDEX operations_project ON operations (project, created_ms);
 CREATE INDEX machines_idle ON machines (desired, phase) WHERE idle_suspend_ms IS NOT NULL;
 CREATE INDEX machines_network ON machines (network, forgotten);
 "#,
+    // The running execs (PTY sessions included) the node reports of the machine
+    // (MachineStatus.running_execs, capability machine.execs): an implicit Lease, no idle suspend
+    // while not 0 (ADR 3). Always 0 from a node without the capability.
+    r#"
+ALTER TABLE machines ADD COLUMN running_execs BIGINT NOT NULL DEFAULT 0;
+"#,
 ];
 
 /// The PostgreSQL advisory lock that migrations hold (any number of its own: "towa" in ASCII).

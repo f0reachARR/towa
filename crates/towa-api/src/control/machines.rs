@@ -15,6 +15,7 @@ use crate::db::{Db, Tx, now_ms};
 use crate::egress::Network;
 use crate::events::{Actor, EventKind, Pending, emit, emit_all};
 use crate::states;
+use towa_node_proto::capability::MACHINE_EXECS;
 
 /// A machine of this node, as read for one step.
 struct Machine<'a> {
@@ -49,7 +50,9 @@ pub(super) async fn sync(
     let machines: Vec<Machine<'_>> = rows.iter().map(Machine::of).collect();
     // What the node reported, kept for every machine in one transaction; then the node is
     // told what it is to do, machine by machine.
-    let kept = observe_all(db, view, &machines, woke).await?;
+    // Running execs count only from a node that reports them (an older one leaves them 0).
+    let execs = super::node_reports(db, node.to_owned(), MACHINE_EXECS).await?;
+    let kept = observe_all(db, view, &machines, execs, woke).await?;
     for (m, kept) in machines.iter().zip(kept) {
         if !kept {
             continue;
@@ -79,11 +82,13 @@ pub(super) async fn sync(
 /// The node's reports of the machines kept as a cache, its last restores told once, and the
 /// error of an earlier declaration cleared once the node has it (accepted, perhaps by a towa-api
 /// that died before clearing it): in one transaction, the events last. False for a machine
-/// another loop wrote first: nothing more is done with it in this step.
+/// another loop wrote first: nothing more is done with it in this step. The running execs
+/// (`execs`: whether the node reports them) are kept too, without an event.
 async fn observe_all(
     db: &Db,
     view: &View,
     machines: &[Machine<'_>],
+    execs: bool,
     woke: &mut Woke,
 ) -> anyhow::Result<Vec<bool>> {
     let mut kept = vec![true; machines.len()];
@@ -104,7 +109,13 @@ async fn observe_all(
             && m.row
                 .get::<Option<String>, _>("declaration_error")
                 .is_some();
-        if changed.is_none() && !restore_changed && !clear {
+        let running_execs = if execs {
+            i64::from(st.running_execs)
+        } else {
+            0
+        };
+        let execs_changed = running_execs != m.row.get::<i64, _>("running_execs");
+        if changed.is_none() && !restore_changed && !clear && !execs_changed {
             continue;
         }
         if tx.is_none() {
@@ -122,6 +133,9 @@ async fn observe_all(
         }
         if clear {
             clear_declaration_error(&mut **tx, m).await?;
+        }
+        if execs_changed {
+            keep_execs(&mut **tx, m, running_execs).await?;
         }
     }
     if let Some(mut tx) = tx {
@@ -198,6 +212,26 @@ fn restore_json(r: &Restore) -> Value {
         "reason": r.reason,
         "at_ms": r.at.as_ref().map(|t| t.seconds * 1000 + t.nanos as i64 / 1_000_000),
     })
+}
+
+/// The machine's running execs, an implicit Lease that holds off idle suspend (ADR 3). Their
+/// end counts as activity: the machine is idle from then on. Only from what was read.
+async fn keep_execs<'e, E>(db: E, m: &Machine<'_>, running_execs: i64) -> anyhow::Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Any>,
+{
+    sqlx::query(
+        "UPDATE machines SET running_execs = $1, \
+         active_ms = CASE WHEN $1 = 0 AND active_ms < $2 THEN $2 ELSE active_ms END \
+         WHERE id = $3 AND running_execs = $4",
+    )
+    .bind(running_execs)
+    .bind(now_ms())
+    .bind(&m.id)
+    .bind(m.row.get::<i64, _>("running_execs"))
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// The node's last restore of the machine, told once.
