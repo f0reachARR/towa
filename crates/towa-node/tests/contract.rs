@@ -476,18 +476,24 @@ async fn a_crash_loop_is_started_again_after_a_growing_wait() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let starts = crash(&rt);
     assert!(
-        !within(Duration::from_millis(600), || rt.starts() > starts).await,
+        !within(Duration::from_millis(500), || rt.starts() > starts).await,
         "a second early end is not started again at once"
     );
     let m = machine(&h.state().await, "m1").unwrap().clone();
     assert_eq!(m.phase(), Phase::Stopped, "the phase is true while waiting");
+    assert!(
+        m.conditions
+            .iter()
+            .any(|c| c.r#type == "Reconciling" && c.status && c.reason == "Retrying"),
+        "and the condition says it waits: {m:?}"
+    );
     h.wait_for("a restart after the wait", |_| rt.starts() > starts)
         .await;
     h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
         .await;
 
     // A run that lasted: started again at once.
-    tokio::time::sleep(Duration::from_millis(1700)).await;
+    tokio::time::sleep(Duration::from_millis(2000)).await;
     let starts = crash(&rt);
     assert!(
         within(Duration::from_millis(700), || rt.starts() > starts).await,

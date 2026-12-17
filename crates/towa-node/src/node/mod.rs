@@ -22,6 +22,7 @@ mod egress;
 mod guests;
 mod operations;
 mod reconcile;
+mod run_watch;
 mod status;
 
 pub use crate::runtime::MIB;
