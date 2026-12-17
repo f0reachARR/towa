@@ -1,54 +1,38 @@
 //! Into a machine: the CLI gets a token from towa-api, then talks to the
 //! node's data plane directly (docs/design/machine-ops.md).
 
-use std::io::{IsTerminal, Read, Write};
-use std::os::fd::AsRawFd;
+use std::io::{IsTerminal, Write};
+use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use tokio::io::AsyncReadExt;
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::sync::{Notify, mpsc};
 use tonic::transport::Channel;
+use towa_client::data::{self as client, Header, Listed, WriteError, status_text};
 use towa_node_proto::v1::data_client::DataClient;
 use towa_node_proto::v1::{
-    CloseStdin, ErrorDetail, ExecAttach, ExecInfo, ExecRequest, ExecStart, ExecState,
-    ListExecsRequest, OutputStream, ReadFileRequest, Resize, StatFileRequest, Tty, WriteFileHeader,
-    WriteFileRequest, exec_exit, exec_request, exec_response, write_file_request,
+    CloseStdin, ExecRequest, ExecState, OutputStream, Resize, StatFileRequest, Tty, exec_exit,
+    exec_request, exec_response,
 };
 
-/// What `POST /v1/machines/{id}/connect` answered.
-pub struct Access {
-    pub machine: String,
-    pub endpoint: String,
-    pub token: String,
-}
+pub use towa_client::data::Access;
+
+use crate::term;
 
 fn fail(e: impl std::fmt::Display) -> ! {
     eprintln!("towa: {e}");
     std::process::exit(1);
 }
 
+/// A data plane refusal: its text is the guest's or node's, escaped for the terminal.
 fn status(s: tonic::Status) -> ! {
-    match ErrorDetail::from_status(&s) {
-        Some(d) => fail(format!("{:?}: {}", d.kind(), d.message)),
-        None => fail(s.message()),
-    }
+    fail(term::text(&status_text(&s)))
 }
 
-async fn client(a: &Access) -> DataClient<Channel> {
+async fn connect(a: &Access) -> DataClient<Channel> {
     DataClient::connect(a.endpoint.clone())
         .await
         .unwrap_or_else(|e| fail(format!("{}: {e}", a.endpoint)))
-}
-
-fn authorized<T>(a: &Access, msg: T) -> tonic::Request<T> {
-    let mut req = tonic::Request::new(msg);
-    req.metadata_mut().insert(
-        "authorization",
-        format!("Bearer {}", a.token).parse().expect("ASCII"),
-    );
-    req
 }
 
 /// The terminal in raw mode while this lives.
@@ -95,65 +79,82 @@ fn term_size() -> Tty {
 /// Ctrl-]: leaves a PTY session running and says how to come back.
 const DETACH: u8 = 0x1d;
 
+/// Where an exec's output has been read to, to come back to it.
+struct Position {
+    exec_id: String,
+    stdout: u64,
+    stderr: u64,
+}
+
+impl Position {
+    /// Writes an output message where it belongs and moves on past it (the offset is the
+    /// guest's: arithmetic on it saturates).
+    fn output(&mut self, stream: OutputStream, offset: u64, data: &[u8]) {
+        fn put(mut w: impl Write, data: &[u8]) {
+            let _ = w.write_all(data);
+            let _ = w.flush();
+        }
+        let end = offset.saturating_add(data.len() as u64);
+        if stream == OutputStream::Stderr {
+            self.stderr = end;
+            put(std::io::stderr(), data);
+        } else {
+            self.stdout = end;
+            put(std::io::stdout(), data);
+        }
+    }
+}
+
 /// Runs an exec (or comes back to one) and relays it until it exits. Exits
 /// the process with the exec's status.
 pub async fn run(a: Access, first: exec_request::Msg, tty: bool) -> ! {
     // An attach is not answered with a start: its exec is the one named.
-    let (mut exec_id, mut offset, mut err_offset) = match &first {
-        exec_request::Msg::Attach(at) => (at.exec_id.clone(), at.stdout_offset, at.stderr_offset),
-        _ => (String::new(), 0, 0),
+    let mut at = match &first {
+        exec_request::Msg::Attach(at) => Position {
+            exec_id: at.exec_id.clone(),
+            stdout: at.stdout_offset,
+            stderr: at.stderr_offset,
+        },
+        _ => Position {
+            exec_id: String::new(),
+            stdout: 0,
+            stderr: 0,
+        },
     };
-    let mut c = client(&a).await;
-    let (tx, rx) = mpsc::channel(16);
-    tx.send(ExecRequest { msg: Some(first) }).await.ok();
-    let mut out = c
-        .exec(authorized(&a, ReceiverStream::new(rx)))
+    let mut c = connect(&a).await;
+    let (tx, mut out) = client::open_exec(&mut c, &a.token, first, 16)
         .await
-        .unwrap_or_else(|s| status(s))
-        .into_inner();
+        .unwrap_or_else(|s| status(s));
     let raw = if tty { Raw::enter() } else { None };
-    let detached = Arc::new(AtomicBool::new(false));
+    let detached = Arc::new(Notify::new());
     // Input: stdin, and for a terminal its size changes.
     tokio::spawn(relay_stdin(tx.clone(), detached.clone(), tty));
     if tty {
         tokio::spawn(relay_resizes(tx.clone()));
     }
     drop(tx);
-    let mut stdout = std::io::stdout();
-    let mut stderr = std::io::stderr();
     loop {
-        if detached.load(std::sync::atomic::Ordering::SeqCst) {
-            drop(raw);
-            eprintln!(
-                "\r\ntowa: detached; come back with: towa attach {} {exec_id} --offset {offset} --tty",
-                a.machine
-            );
-            eprintln!("towa: {}", list_hint(&a.machine));
-            std::process::exit(0);
-        }
         let m = tokio::select! {
             m = out.message() => m,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => continue,
+            () = detached.notified() => {
+                drop(raw);
+                eprintln!(
+                    "\r\ntowa: detached; come back with: towa attach {} {} --offset {} --tty",
+                    a.machine, term::word(&at.exec_id), at.stdout
+                );
+                eprintln!("towa: {}", list_hint(&a.machine));
+                std::process::exit(0);
+            }
         };
         match m {
             Ok(Some(r)) => match r.msg {
                 Some(exec_response::Msg::Started(s)) => {
-                    exec_id = s.exec_id;
+                    at.exec_id = s.exec_id;
                     if !tty {
-                        eprintln!("towa: exec {exec_id}");
+                        eprintln!("towa: exec {}", term::word(&at.exec_id));
                     }
                 }
-                Some(exec_response::Msg::Output(o)) => {
-                    let w: &mut dyn Write = if o.stream() == OutputStream::Stderr {
-                        err_offset = o.offset + o.data.len() as u64;
-                        &mut stderr
-                    } else {
-                        offset = o.offset + o.data.len() as u64;
-                        &mut stdout
-                    };
-                    let _ = w.write_all(&o.data);
-                    let _ = w.flush();
-                }
+                Some(exec_response::Msg::Output(o)) => at.output(o.stream(), o.offset, &o.data),
                 Some(exec_response::Msg::Exit(e)) => {
                     drop(raw);
                     std::process::exit(match e.status {
@@ -170,22 +171,29 @@ pub async fn run(a: Access, first: exec_request::Msg, tty: bool) -> ! {
             }
             Err(s) => {
                 drop(raw);
-                if !exec_id.is_empty() {
-                    let rest = if tty {
-                        " --tty".to_owned()
-                    } else {
-                        format!(" --stderr-offset {err_offset}")
-                    };
-                    eprintln!(
-                        "towa: disconnected; come back with: towa attach {} {exec_id} --offset {offset}{rest}",
-                        a.machine
-                    );
-                    eprintln!("towa: {}", list_hint(&a.machine));
-                }
+                disconnected(&a.machine, &at, tty);
                 status(s);
             }
         }
     }
+}
+
+/// How to come back after the stream broke.
+fn disconnected(machine: &str, at: &Position, tty: bool) {
+    if at.exec_id.is_empty() {
+        return;
+    }
+    let rest = if tty {
+        " --tty".to_owned()
+    } else {
+        format!(" --stderr-offset {}", at.stderr)
+    };
+    eprintln!(
+        "towa: disconnected; come back with: towa attach {machine} {} --offset {}{rest}",
+        term::word(&at.exec_id),
+        at.stdout
+    );
+    eprintln!("towa: {}", list_hint(machine));
 }
 
 fn list_hint(machine: &str) -> String {
@@ -193,8 +201,8 @@ fn list_hint(machine: &str) -> String {
 }
 
 /// Stdin to the exec until it ends (then its stdin is closed), or for a terminal until Ctrl-]
-/// (then `detached` is set).
-async fn relay_stdin(tx: mpsc::Sender<ExecRequest>, detached: Arc<AtomicBool>, tty: bool) {
+/// (then `detached` is told).
+async fn relay_stdin(tx: mpsc::Sender<ExecRequest>, detached: Arc<Notify>, tty: bool) {
     let mut stdin = tokio::io::stdin();
     let mut buf = vec![0; 16 * 1024];
     loop {
@@ -212,9 +220,8 @@ async fn relay_stdin(tx: mpsc::Sender<ExecRequest>, detached: Arc<AtomicBool>, t
                         let m = exec_request::Msg::Stdin(data[..at].to_vec());
                         tx.send(ExecRequest { msg: Some(m) }).await.ok();
                     }
-                    detached.store(true, std::sync::atomic::Ordering::SeqCst);
-                    // Ending our side ends the stream; the session
-                    // runs on in the machine.
+                    // Ending our side ends the stream; the session runs on in the machine.
+                    detached.notify_one();
                     return;
                 }
                 let m = exec_request::Msg::Stdin(data.to_vec());
@@ -246,12 +253,14 @@ async fn relay_resizes(tx: mpsc::Sender<ExecRequest>) {
 }
 
 pub fn start(machine: &str, argv: Vec<String>, tty: bool) -> exec_request::Msg {
-    exec_request::Msg::Start(ExecStart {
-        machine_id: machine.into(),
-        argv,
-        tty: tty.then(term_size),
-        ..Default::default()
-    })
+    client::start(
+        machine,
+        client::Start {
+            argv,
+            tty: tty.then(term_size),
+            ..Default::default()
+        },
+    )
 }
 
 pub fn attach(
@@ -261,13 +270,7 @@ pub fn attach(
     stderr_offset: u64,
     tty: bool,
 ) -> exec_request::Msg {
-    exec_request::Msg::Attach(ExecAttach {
-        machine_id: machine.into(),
-        exec_id: exec_id.into(),
-        stdout_offset: offset,
-        stderr_offset,
-        tty: tty.then(term_size),
-    })
+    client::attach(machine, exec_id, offset, stderr_offset, tty.then(term_size))
 }
 
 pub fn stdin_is_terminal() -> bool {
@@ -275,58 +278,65 @@ pub fn stdin_is_terminal() -> bool {
 }
 
 pub async fn get(a: Access, path: String) {
-    let mut c = client(&a).await;
-    let req = ReadFileRequest {
-        machine_id: a.machine.clone(),
-        path,
-        offset: 0,
-        length: 0,
-    };
-    let mut s = c
-        .read_file(authorized(&a, req))
+    let mut c = connect(&a).await;
+    let mut s = client::read_file(&mut c, &a.token, &a.machine, &path, 0, 0)
         .await
-        .unwrap_or_else(|s| status(s))
-        .into_inner();
+        .unwrap_or_else(|s| status(s));
     let mut out = std::io::stdout();
     while let Some(chunk) = s.message().await.unwrap_or_else(|s| status(s)) {
         out.write_all(&chunk.data).unwrap_or_else(|e| fail(e));
     }
 }
 
-/// Writes stdin to `path` in the machine (whole: read first, then sent).
-pub async fn put(a: Access, path: String, mode: u32, user: String) -> u64 {
-    let mut content = vec![];
-    std::io::stdin()
-        .read_to_end(&mut content)
+/// Stdin as it is sent: a file redirected in is read as it goes, its size known; a pipe is
+/// read whole first (the size goes first), then sent in pieces.
+async fn stdin_content() -> (
+    u64,
+    std::pin::Pin<Box<dyn tokio_stream::Stream<Item = std::io::Result<Vec<u8>>> + Send>>,
+) {
+    let fd = std::io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
         .unwrap_or_else(|e| fail(e));
-    let mut msgs = vec![WriteFileRequest {
-        msg: Some(write_file_request::Msg::Header(WriteFileHeader {
-            machine_id: a.machine.clone(),
-            path,
-            mode,
-            user,
-            size: content.len() as u64,
-        })),
-    }];
-    msgs.extend(content.chunks(64 * 1024).map(|c| WriteFileRequest {
-        msg: Some(write_file_request::Msg::Data(c.to_vec())),
-    }));
-    let mut c = client(&a).await;
-    c.write_file(authorized(&a, tokio_stream::iter(msgs)))
+    let mut f = std::fs::File::from(fd);
+    if let Ok(m) = f.metadata()
+        && m.is_file()
+    {
+        use std::io::Seek;
+        let at = f.stream_position().unwrap_or(0);
+        let size = m.len().saturating_sub(at);
+        let f = tokio::fs::File::from_std(f);
+        return (size, Box::pin(client::read_chunks(f, size)));
+    }
+    let mut content = vec![];
+    tokio::io::stdin()
+        .read_to_end(&mut content)
         .await
-        .unwrap_or_else(|s| status(s))
-        .into_inner()
-        .size
+        .unwrap_or_else(|e| fail(e));
+    (content.len() as u64, Box::pin(client::chunks(content)))
+}
+
+/// Writes stdin to `path` in the machine.
+pub async fn put(a: Access, path: String, mode: u32, user: String) -> u64 {
+    let (size, content) = stdin_content().await;
+    let mut c = connect(&a).await;
+    let h = Header { path, mode, user };
+    match client::write_file(&mut c, &a.token, &a.machine, h, size, content).await {
+        Ok(n) => n,
+        Err(WriteError::Read(e)) => fail(format!("standard input: {e}")),
+        Err(WriteError::Status(s)) => status(s),
+    }
 }
 
 pub async fn stat(a: Access, path: String) -> serde_json::Value {
-    let mut c = client(&a).await;
+    let mut c = connect(&a).await;
     let req = StatFileRequest {
         machine_id: a.machine.clone(),
         path,
     };
+    let req = client::authorized(&a.token, req).unwrap_or_else(|s| status(s));
     let i = c
-        .stat_file(authorized(&a, req))
+        .stat_file(req)
         .await
         .unwrap_or_else(|s| status(s))
         .into_inner();
@@ -340,37 +350,11 @@ pub async fn stat(a: Access, path: String) -> serde_json::Value {
     })
 }
 
-fn exec_json(i: ExecInfo) -> serde_json::Value {
-    let mut v = serde_json::json!({
-        "exec_id": i.exec_id,
-        "argv": i.argv,
-        "tty": i.tty,
-        "user": i.user,
-        "cwd": i.cwd,
-        "state": i.state().name(),
-        "started_ms": i.started_ms,
-        "stdout_end": i.stdout_end,
-        "stderr_end": i.stderr_end,
-    });
-    if i.argv_truncated {
-        v["argv_truncated"] = true.into();
-    }
-    match i.exit.and_then(|e| e.status) {
-        Some(exec_exit::Status::Code(c)) => v["exit_code"] = c.into(),
-        Some(exec_exit::Status::Signal(s)) => v["signal"] = s.into(),
-        None => {}
-    }
-    v
-}
-
 /// The machine's execs, the newest first; with `running`, only those still running.
 pub async fn list(a: Access, running: bool) -> serde_json::Value {
-    let mut c = client(&a).await;
-    let req = ListExecsRequest {
-        machine_id: a.machine.clone(),
-    };
-    let execs = match c.list_execs(authorized(&a, req)).await {
-        Ok(r) => r.into_inner().execs,
+    let mut c = connect(&a).await;
+    let execs = match client::list_execs(&mut c, &a.token, &a.machine).await {
+        Ok(execs) => execs,
         Err(s) if s.code() == tonic::Code::Unimplemented => {
             fail("the machine's node cannot list execs (a towa-node older than ListExecs)")
         }
@@ -379,7 +363,7 @@ pub async fn list(a: Access, running: bool) -> serde_json::Value {
     let execs: Vec<_> = execs
         .into_iter()
         .filter(|i| !running || i.state() == ExecState::Running)
-        .map(exec_json)
+        .map(Listed::from)
         .collect();
     serde_json::json!({ "execs": execs })
 }
