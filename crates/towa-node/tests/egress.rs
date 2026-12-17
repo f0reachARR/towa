@@ -457,6 +457,44 @@ async fn put_egress_wakes_the_machines_waiting_for_it() {
         .await;
 }
 
+/// A machine with egress in a crash loop waits out its wait: a PutEgress, which wakes the
+/// machines with egress that do not run, does not start it again before.
+#[tokio::test]
+async fn a_crash_loop_is_not_started_again_at_every_put_egress() {
+    let kanata = Arc::new(FakeKanata::new());
+    let mut h = Harness::with_config(towa_node::node::Config {
+        resync: Duration::from_secs(3600),
+        max_backoff: Duration::from_secs(2),
+        ..egress_config(kanata.clone())
+    })
+    .await;
+    h.import("img").await;
+    put_egress(&mut h, config(1, &[("m1", web())])).await;
+    h.put(managed("m1", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    let rt = h.runtime.clone();
+    // A first early end is started again at once; the second waits (1 s).
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let starts = rt.starts();
+    rt.crash("m1");
+    h.wait_for("a restart", |_| rt.starts() > starts).await;
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let starts = rt.starts();
+    rt.crash("m1");
+    for v in 2..6 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        put_egress(&mut h, config(v, &[("m1", web())])).await;
+    }
+    assert_eq!(rt.starts(), starts, "not started again by the PutEgress");
+    h.wait_for("a restart after the wait", |_| rt.starts() > starts)
+        .await;
+}
+
 /// An unchanged configuration is not put again while kanata keeps it; a kanata that lost it
 /// (restarted) gets it again.
 #[tokio::test]

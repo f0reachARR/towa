@@ -64,7 +64,26 @@ impl Node {
                 set_condition(s, COND_RECONCILING, true, condition::Reason::Retrying, WHY);
             });
             tracing::info!(machine = %id, wait = ?w, "{WHY}");
-            let _ = tokio::time::timeout(w, notify.notified()).await;
+            self.crash_wait(record, w, notify).await;
+        }
+    }
+
+    /// Waits `w`, or less if the machine's declaration changes meanwhile: other wakes (an
+    /// egress configuration put, an image imported) do not cut a crash loop's wait short.
+    async fn crash_wait(&self, record: &MachineRecord, w: Duration, notify: &Notify) {
+        let until = tokio::time::Instant::now() + w;
+        while tokio::time::timeout_at(until, notify.notified())
+            .await
+            .is_ok()
+        {
+            let changed = self
+                .state()
+                .machines
+                .get(record.id())
+                .is_none_or(|r| r.deleted || r.generation() != record.generation());
+            if changed {
+                return;
+            }
         }
     }
 
