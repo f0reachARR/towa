@@ -558,8 +558,19 @@ async fn webhooks_are_capped_per_project() {
         }
         let hooks = format!("/v1/projects/{p}/webhooks");
         let body = json!({"url": "http://127.0.0.1:9/hook"});
-        let (st, v) = call(&api, &api.token, Method::POST, &hooks, Some(body.clone())).await;
-        assert_eq!(st, 201, "{name}: {v}");
+        // Room for one, asked for by eight at once: one is made.
+        let calls =
+            (0..8).map(|_| call(&api, &api.token, Method::POST, &hooks, Some(body.clone())));
+        let codes: Vec<u16> = futures_util::future::join_all(calls)
+            .await
+            .into_iter()
+            .map(|(st, _)| st)
+            .collect();
+        assert_eq!(
+            codes.iter().filter(|c| **c == 201).count(),
+            1,
+            "{name}: {codes:?}"
+        );
         let (st, v) = call(&api, &api.token, Method::POST, &hooks, Some(body)).await;
         assert_eq!(
             (st, v["error"]["kind"].as_str()),

@@ -56,7 +56,12 @@ where
     .bind(MAX_DEPTH)
     .fetch_all(conn)
     .await?;
-    if rows.is_empty() {
+    // No such machine, or an ancestor not there before the depth runs out: as no machine.
+    let ended_early = rows.len() as i64 <= MAX_DEPTH
+        && rows
+            .last()
+            .is_some_and(|r| r.get::<Option<String>, _>(1).is_some());
+    if rows.is_empty() || ended_early {
         return Ok(None);
     }
     Ok(Some(
