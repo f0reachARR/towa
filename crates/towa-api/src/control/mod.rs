@@ -242,6 +242,9 @@ struct View {
     node: Option<NodeStatus>,
     /// The egress version this session sent last.
     egress_sent: i64,
+    /// The egress version the node last refused, and when: not sent again before
+    /// `egress::RETRY`, unless a newer one is due.
+    egress_refused: Option<(i64, tokio::time::Instant)>,
     machines: HashMap<String, MachineStatus>,
     images: HashMap<String, Image>,
     operations: HashMap<String, Operation>,
@@ -253,6 +256,7 @@ impl View {
             revision: s.revision,
             node: s.node,
             egress_sent: 0,
+            egress_refused: None,
             machines: s.machines.into_iter().map(|m| (m.id.clone(), m)).collect(),
             images: s.images.into_iter().map(|i| (i.id.clone(), i)).collect(),
             operations: s
@@ -536,7 +540,10 @@ fn permanent(kind: ErrorKind) -> bool {
 }
 
 /// One step: everything the database wants of this node, against `view`. Egress first: a
-/// machine with egress waits on the node until its configuration names it.
+/// machine with egress waits on the node until its configuration names it. The machines and
+/// images go on when the egress configuration could not be sent (a node that refuses it, too
+/// big or not stored, still gets the deletions that may free what it lacks); the session ends
+/// for it only when the connection is gone (`lost`), after the rest was tried.
 async fn step(
     db: &Db,
     node: &str,
@@ -544,14 +551,32 @@ async fn step(
     view: &mut View,
 ) -> anyhow::Result<()> {
     let mut woke = Woke::default();
+    let egress = egress::sync(db, node, client, view, &mut woke).await;
     let r = async {
-        egress::sync(db, node, client, view, &mut woke).await?;
         machines::sync(db, node, client, view, &mut woke).await?;
         images::sync(db, node, client, view, &mut woke).await
     }
     .await;
     woke.wake(db);
-    r
+    match egress {
+        Err(e) if !lost(&e) => {
+            tracing::warn!(node, error = %e, "the egress configuration was not sent");
+            r
+        }
+        Err(e) => r.and(Err(e)),
+        Ok(()) => r,
+    }
+}
+
+/// Whether an error says the connection to the node is gone (the session starts again), not
+/// that the node answered with a refusal.
+fn lost(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<tonic::Status>().is_some_and(|s| {
+        matches!(
+            s.code(),
+            tonic::Code::Unavailable | tonic::Code::Cancelled | tonic::Code::Unknown
+        )
+    })
 }
 
 /// What a step's commits call for, woken once at its end.

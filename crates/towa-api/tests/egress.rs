@@ -439,3 +439,63 @@ async fn egress_from_the_api_to_kanata_and_back() {
         kanata_until(&kanata, "no client", |k| !k.clients().contains_key(&id)).await;
     }
 }
+
+/// A node that refuses its egress configuration (over its message limit, its store failing)
+/// still gets its machines and their deletions, which may free what it lacks; and the
+/// configuration once it takes it again.
+#[tokio::test]
+async fn a_node_refusing_its_egress_configuration_still_gets_its_machines() {
+    for (name, db, _d) in common::dbs().await {
+        let node = TestNode::with_egress().await;
+        node.refuse_egress
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        let (st, v) = put(
+            &api,
+            "/v1/egress/secret-sources/env",
+            json!({"type": "env"}),
+        )
+        .await;
+        assert_eq!(st, 200, "{name}: {v}");
+
+        let machines = format!("/v1/projects/{}/machines", s.project);
+        let m = api
+            .post(&machines, "m", json!({"name": "m", "template": "small"}))
+            .await;
+        let id = m["id"].as_str().unwrap().to_owned();
+        let path = format!("/v1/machines/{id}");
+        api.wait("running", &path, |m| observed(m, "running", 1))
+            .await;
+        let (st, v) = api
+            .call(&api.token, Method::DELETE, &path, None, None)
+            .await;
+        assert_eq!(st, 202, "{name}: {v}");
+        api.wait("deleted on the node", &path, |m| {
+            m["observed"]["phase"] == "deleted" || m["forgotten"] == true
+        })
+        .await;
+        let n = api.get(&format!("/v1/nodes/{}", s.node)).await;
+        assert_ne!(
+            n["egress"]["applied_version"], n["egress"]["latest_version"],
+            "{name}: {n}"
+        );
+
+        // Taken again: the next version reaches it at once.
+        node.refuse_egress
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let (st, v) = put(
+            &api,
+            "/v1/egress/secret-sources/env2",
+            json!({"type": "env"}),
+        )
+        .await;
+        assert_eq!(st, 200, "{name}: {v}");
+        api.wait(
+            "the node applied it",
+            &format!("/v1/nodes/{}", s.node),
+            |n| n["egress"]["applied_version"] == n["egress"]["latest_version"],
+        )
+        .await;
+    }
+}

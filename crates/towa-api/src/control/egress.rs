@@ -10,6 +10,10 @@ use super::{View, Woke};
 use crate::db::{Db, now_ms};
 use crate::events::{EventKind, Pending, emit_all};
 
+/// How long a configuration the node refused waits before it is sent again (a newer version
+/// is sent at once): every step would send it again otherwise, up to 16 MiB each time.
+pub(super) const RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn egress_status_json(e: &EgressStatus) -> Value {
     json!({"version": e.version, "applied_version": e.applied_version,
            "error": (!e.error.is_empty()).then_some(&e.error)})
@@ -51,8 +55,14 @@ pub(super) async fn sync(
         .await
         .map_err(|e| anyhow::anyhow!("{}", e.message))?;
     drop(conn);
+    if view
+        .egress_refused
+        .is_some_and(|(v, at)| v >= latest && at.elapsed() < RETRY)
+    {
+        return Ok(());
+    }
     let a = world.assemble(Some(node));
-    client
+    let sent = client
         .put_egress(PutEgressRequest {
             config: Some(EgressConfig {
                 version: latest as u64,
@@ -60,8 +70,13 @@ pub(super) async fn sync(
                 machines: a.machines.into_iter().collect(),
             }),
         })
-        .await?;
+        .await;
+    if let Err(e) = sent {
+        view.egress_refused = Some((latest, tokio::time::Instant::now()));
+        return Err(e.into());
+    }
     view.egress_sent = latest;
+    view.egress_refused = None;
     Ok(())
 }
 

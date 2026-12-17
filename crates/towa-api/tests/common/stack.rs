@@ -72,6 +72,9 @@ pub struct TestNode {
     pub operation_retention: Duration,
     /// kanata in memory, when the node has egress.
     pub kanata: Option<Arc<towa_node::egress::fake::FakeKanata>>,
+    /// While set, the node answers every PutEgress with RESOURCE_EXHAUSTED (as one over its
+    /// message limit), without looking at it.
+    pub refuse_egress: Arc<std::sync::atomic::AtomicBool>,
     rt: Option<tokio::runtime::Runtime>,
 }
 
@@ -97,6 +100,7 @@ impl TestNode {
             machines: 64,
             operation_retention: Duration::from_secs(3600),
             kanata,
+            refuse_egress: Default::default(),
             rt: None,
         };
         n.up().await;
@@ -127,6 +131,7 @@ impl TestNode {
             self.addr,
             self.kanata.clone(),
         );
+        let refuse = RefuseEgressLayer(self.refuse_egress.clone());
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -173,6 +178,7 @@ impl TestNode {
             let listener = listener.expect("the node's address is free again");
             let _ = ready_tx.send(());
             let _ = tonic::transport::Server::builder()
+                .layer(refuse)
                 .add_service(svc)
                 .add_service(data)
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
@@ -194,6 +200,54 @@ impl TestNode {
 
     pub fn endpoint(&self) -> String {
         format!("http://{}", self.addr)
+    }
+}
+
+/// Refuses PutEgress while its flag is set (`TestNode::refuse_egress`).
+#[derive(Clone)]
+struct RefuseEgressLayer(Arc<std::sync::atomic::AtomicBool>);
+
+impl<S> tower::Layer<S> for RefuseEgressLayer {
+    type Service = RefuseEgress<S>;
+    fn layer(&self, inner: S) -> RefuseEgress<S> {
+        RefuseEgress {
+            inner,
+            refuse: self.0.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RefuseEgress<S> {
+    inner: S,
+    refuse: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<S, B> tower::Service<axum::http::Request<B>> for RefuseEgress<S>
+where
+    S: tower::Service<axum::http::Request<B>, Response = axum::http::Response<tonic::body::Body>>,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<S::Response, S::Error>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), S::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: axum::http::Request<B>) -> Self::Future {
+        if self.refuse.load(std::sync::atomic::Ordering::SeqCst)
+            && req.uri().path() == "/towa.node.v1.Node/PutEgress"
+        {
+            let refused = tonic::Status::resource_exhausted("refused by the test").into_http();
+            return Box::pin(async move { Ok(refused) });
+        }
+        Box::pin(self.inner.call(req))
     }
 }
 
