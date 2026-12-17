@@ -626,7 +626,7 @@ async fn a_machine_makes_machines_within_its_own_reach() {
 
         // A machine's token lives as long as the machine, not as the token that made it.
         let (_, narrowed) = api.call(&api.token, Method::POST, "/v1/tokens", None,
-            Some(json!({"scopes": ["machines:read", "machines:write", "machines:exec", "tokens:write", "operator"], "expires_in_secs": 3600}))).await;
+            Some(json!({"scopes": ["machines:read", "machines:write", "machines:exec", "tokens:write", "egress:grant", "operator"], "expires_in_secs": 3600}))).await;
         let narrowed_token = narrowed["token"]
             .as_str()
             .map(str::to_owned)

@@ -127,7 +127,8 @@ async fn egress_resources(api: &TestApi, project: Option<&str>) {
         api,
         Method::PATCH,
         &format!("/v1/projects/{p}"),
-        Some(json!({"default_profile": "web"})),
+        // The members add the rulesets themselves (S47).
+        Some(json!({"default_profile": "web", "allowed_rulesets": ["claude", "other"]})),
     )
     .await;
     assert_eq!(st, 200, "{v}");
