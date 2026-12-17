@@ -1,6 +1,6 @@
 //! Retention (crate::retention): events older than the retention go once every webhook of
-//! their project has them, readers are told the first number kept (`oldest`, the stream's
-//! `gap`), and ended grants go. On SQLite and PostgreSQL.
+//! their project has them, readers are told the first number kept of what they read (`oldest`,
+//! the stream's `gap`), and ended grants go. On SQLite and PostgreSQL.
 #![allow(clippy::too_many_lines, clippy::cognitive_complexity)] // a test reads as one scenario
 
 mod common;
@@ -153,6 +153,8 @@ async fn old_events_go_once_every_webhook_of_their_project_has_them() {
             .await;
         assert_eq!(page["events"], json!([]), "{name}");
         assert_eq!(page["cursor"], s6, "{name}");
+        // Only its own creation went, before s1.
+        assert!(page["oldest"].as_i64().unwrap() <= s1, "{name}: {page}");
 
         // The stream from before `oldest` says so first (without an id), from after it does not.
         let gap = first_frame(&api, "after=0").await;
@@ -189,6 +191,155 @@ async fn old_events_go_once_every_webhook_of_their_project_has_them() {
             s5 + 1,
             "{name}"
         );
+    }
+}
+
+/// The seqs of a page of events.
+fn seqs_of(page: &Value) -> Vec<i64> {
+    page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_i64().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_webhook_stopped_in_one_project_is_no_gap_to_its_readers() {
+    for (name, db, _d) in common::dbs().await {
+        let api = TestApi::start(db.clone()).await;
+        let mut ids = vec![];
+        for p in ["held", "pruned"] {
+            ids.push(
+                api.post("/v1/projects", p, json!({"name": p})).await["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+        let (a, b) = (ids[0].clone(), ids[1].clone());
+        // A's webhook is stopped before any of A's events: it holds all of them.
+        webhook(&db, "wh_held", &a, 0).await;
+        let a1 = event(&db, Some(&a)).await;
+        let b1 = event(&db, Some(&b)).await;
+        let a2 = event(&db, Some(&a)).await;
+        let b2 = event(&db, Some(&b)).await;
+        let g = event(&db, None).await;
+        sqlx::query("UPDATE events SET time_ms = $1")
+            .bind(now_ms() - 91 * DAY_MS)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        prune(&db, RETENTION, 2).await.unwrap();
+        let left = seqs(&db).await;
+        assert!(left.contains(&a1) && left.contains(&a2), "{name}: {left:?}");
+        assert!(
+            !left.contains(&b1) && !left.contains(&b2),
+            "{name}: {left:?}"
+        );
+        let marks: Vec<(String, i64)> =
+            sqlx::query("SELECT project, last FROM event_prune_marks ORDER BY project")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| (r.get(0), r.get(1)))
+                .collect();
+        let mut want = vec![(String::new(), g), (b.clone(), b2)];
+        want.sort();
+        assert_eq!(marks, want, "{name}: none for the held project");
+
+        // A's reader: every event of A is there, nothing of it went, no gap; it reads to the
+        // head of the log.
+        let page = api.get(&format!("/v1/events?project={a}&after=0")).await;
+        assert_eq!(page["oldest"], 1, "{name}: {page}");
+        assert!(seqs_of(&page).ends_with(&[a1, a2]), "{name}: {page}");
+        assert_eq!(page["cursor"], g, "{name}");
+        let held = frames_for(
+            &api,
+            &format!("project={a}&after=0"),
+            Duration::from_millis(1500),
+        )
+        .await;
+        assert!(!held.contains("event: gap"), "{name}: {held}");
+        assert!(held.contains(&format!("id: {a2}")), "{name}: {held}");
+
+        // B's reader is told of B's deletions only.
+        let page = api.get(&format!("/v1/events?project={b}&after=0")).await;
+        assert_eq!(page["oldest"], b2 + 1, "{name}: {page}");
+        let gap = first_frame(&api, &format!("project={b}&after=0")).await;
+        assert!(
+            gap.contains(&format!(r#""oldest":{}"#, b2 + 1)),
+            "{name}: {gap}"
+        );
+        // An operator reads every project and the events of none: the highest.
+        assert_eq!(
+            api.get("/v1/events?after=0").await["oldest"],
+            g + 1,
+            "{name}"
+        );
+
+        // Delivered at last: A's events go, and A's readers past them are told nothing.
+        sqlx::query("UPDATE webhooks SET cursor = $1")
+            .bind(g)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        prune(&db, RETENTION, 2).await.unwrap();
+        let page = api.get(&format!("/v1/events?project={a}&after=0")).await;
+        assert_eq!(page["oldest"], a2 + 1, "{name}: {page}");
+        assert_eq!(seqs_of(&page), Vec::<i64>::new(), "{name}: {page}");
+        let fine = frames_for(
+            &api,
+            &format!("project={a}&after={g}"),
+            Duration::from_millis(1500),
+        )
+        .await;
+        assert!(!fine.contains("event: gap"), "{name}: {fine}");
+    }
+}
+
+/// What the one counter for all held is carried over to every project and to the events of no
+/// project.
+#[tokio::test]
+async fn the_migration_carries_the_pruned_number_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let urls = [
+        format!("sqlite://{}/towa.db?mode=rwc", dir.path().display()),
+        common::empty_pg().await,
+    ];
+    for url in urls {
+        // The schema before the marks by project: 20 migrations.
+        let db = Db::connect_at(&url, 20).await.unwrap();
+        sqlx::query("UPDATE counters SET n = 7 WHERE id = 'events_pruned'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO projects (id, name, created_ms) VALUES ('prj_a', 'a', 0)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.pool.close().await;
+        let db = Db::connect(&url).await.unwrap();
+        let marks: Vec<(String, i64)> =
+            sqlx::query("SELECT project, last FROM event_prune_marks ORDER BY project")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| (r.get(0), r.get(1)))
+                .collect();
+        assert_eq!(
+            marks,
+            vec![(String::new(), 7), ("prj_a".into(), 7)],
+            "{url}"
+        );
+        let gone: i64 = sqlx::query("SELECT COUNT(*) FROM counters WHERE id = 'events_pruned'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(gone, 0, "{url}");
     }
 }
 

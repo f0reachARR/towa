@@ -84,6 +84,11 @@ async fn filter(db: &Db, caller: &Caller, only: Option<&str>) -> ApiResult<Filte
 }
 
 impl Filter {
+    /// The first number from which every event of what the filter reaches is kept.
+    async fn oldest(&self, db: &Db) -> Result<i64, sqlx::Error> {
+        oldest_event(db, (!self.all).then_some(&self.projects), self.global).await
+    }
+
     /// What `allows` says from the event's columns, before its data is read: false if it
     /// would say false.
     fn may_allow(&self, project: Option<&str>, kind: &str, subject: &str) -> bool {
@@ -247,15 +252,15 @@ async fn list(
     let limit = q.limit.unwrap_or(100).clamp(1, 1000) as usize;
     if let Some(m) = &q.machine {
         // The machine as the caller reaches it (its project's events are then the caller's).
-        let id = super::access::owned(
+        let row = super::access::owned(
             &s,
             &caller,
             super::access::Table::Machines,
             m,
             Scope::MachinesRead,
         )
-        .await?
-        .get::<String, _>("id");
+        .await?;
+        let (id, project): (String, String) = (row.get("id"), row.get("project"));
         let top = head(&s.db.pool).await?;
         let rows =
             match q.after {
@@ -289,14 +294,15 @@ async fn list(
         if rows.len() < limit {
             cursor = cursor.max(top);
         }
-        let oldest = oldest_event(&s.db.pool).await?;
+        // The machine's events are of its project.
+        let oldest = oldest_event(&s.db, Some(&[project].into()), false).await?;
         return Ok(axum::Json(
             json!({"events": events, "cursor": cursor, "oldest": oldest}),
         ));
     }
     let (events, cursor, _) = page(&s.db, &mut f, q.after.unwrap_or(0), limit, None).await?;
     // After the page: a deletion it missed raises it.
-    let oldest = oldest_event(&s.db.pool).await?;
+    let oldest = f.oldest(&s.db).await?;
     Ok(axum::Json(
         json!({"events": events, "cursor": cursor, "oldest": oldest}),
     ))
@@ -313,8 +319,8 @@ crate::str_enum! {
 
 /// The `gap` notice when events after `cursor` may have been deleted unread, unless this
 /// `oldest` was told already (`told`, raised).
-async fn gap(db: &Db, cursor: i64, told: &mut i64) -> Option<SseEvent> {
-    let oldest = oldest_event(&db.pool).await.ok()?;
+async fn gap(db: &Db, f: &Filter, cursor: i64, told: &mut i64) -> Option<SseEvent> {
+    let oldest = f.oldest(db).await.ok()?;
     (cursor + 1 < oldest && oldest > *told).then(|| {
         *told = oldest;
         SseEvent::default()
@@ -373,7 +379,7 @@ async fn stream(
                 return;
             };
             // Read after the page, so that a deletion it missed is told (once for each `oldest`).
-            if let Some(notice) = gap(&db, cursor, &mut told).await
+            if let Some(notice) = gap(&db, &f, cursor, &mut told).await
                 && tx.send(notice).await.is_err()
             {
                 return;

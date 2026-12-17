@@ -342,6 +342,14 @@ async fn lookups_use_their_indexes() {
         ),
         ("events_time", "SELECT seq FROM events WHERE time_ms < 5"),
         (
+            "grants_revoked",
+            "SELECT id FROM grants WHERE revoked = 1 AND revoked_ms < 5 LIMIT 10",
+        ),
+        (
+            "grants_ended",
+            "SELECT id FROM grants WHERE revoked = 0 AND ended = 1 AND expires_ms < 5 LIMIT 10",
+        ),
+        (
             "machines_network",
             "SELECT * FROM machines WHERE network = 'egress' AND forgotten = 0",
         ),

@@ -530,6 +530,24 @@ CREATE TABLE project_egress_allowed (
 );
 CREATE INDEX project_egress_allowed_name ON project_egress_allowed (kind, name);
 "#,
+    // Retention by project (crate::retention): the highest event number deleted of each project
+    // (`''` for the events of no project; no project's ID is empty), in place of one for all.
+    // What that one held is carried over to every project and to `''`, as readers were told.
+    // And the grants that retention deletes, found by when they were revoked or expired (beside
+    // `grants_ending`, which has those not ended).
+    r#"
+CREATE TABLE event_prune_marks (
+    project TEXT PRIMARY KEY,
+    last BIGINT NOT NULL
+);
+INSERT INTO event_prune_marks (project, last)
+    SELECT p.id, c.n FROM projects p, counters c WHERE c.id = 'events_pruned' AND c.n > 0;
+INSERT INTO event_prune_marks (project, last)
+    SELECT '', n FROM counters WHERE id = 'events_pruned' AND n > 0;
+DELETE FROM counters WHERE id = 'events_pruned';
+CREATE INDEX grants_revoked ON grants (revoked_ms);
+CREATE INDEX grants_ended ON grants (expires_ms) WHERE ended = 1;
+"#,
 ];
 
 /// The PostgreSQL advisory lock that migrations hold (any number of its own: "towa" in ASCII).
