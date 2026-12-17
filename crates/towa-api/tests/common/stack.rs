@@ -77,6 +77,8 @@ pub struct TestNode {
     pub refuse_egress: Arc<std::sync::atomic::AtomicBool>,
     /// How many PutEgress were refused so.
     pub refused_egress: Arc<std::sync::atomic::AtomicUsize>,
+    /// How long each refusal takes to come, in milliseconds (a node that times out).
+    pub refuse_delay_ms: Arc<std::sync::atomic::AtomicU64>,
     rt: Option<tokio::runtime::Runtime>,
 }
 
@@ -104,6 +106,7 @@ impl TestNode {
             kanata,
             refuse_egress: Default::default(),
             refused_egress: Default::default(),
+            refuse_delay_ms: Default::default(),
             rt: None,
         };
         n.up().await;
@@ -134,7 +137,11 @@ impl TestNode {
             self.addr,
             self.kanata.clone(),
         );
-        let refuse = RefuseEgressLayer(self.refuse_egress.clone(), self.refused_egress.clone());
+        let refuse = RefuseEgressLayer(
+            self.refuse_egress.clone(),
+            self.refused_egress.clone(),
+            self.refuse_delay_ms.clone(),
+        );
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -212,6 +219,7 @@ impl TestNode {
 struct RefuseEgressLayer(
     Arc<std::sync::atomic::AtomicBool>,
     Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::atomic::AtomicU64>,
 );
 
 impl<S> tower::Layer<S> for RefuseEgressLayer {
@@ -221,6 +229,7 @@ impl<S> tower::Layer<S> for RefuseEgressLayer {
             inner,
             refuse: self.0.clone(),
             refused: self.1.clone(),
+            delay_ms: self.2.clone(),
         }
     }
 }
@@ -230,6 +239,7 @@ struct RefuseEgress<S> {
     inner: S,
     refuse: Arc<std::sync::atomic::AtomicBool>,
     refused: Arc<std::sync::atomic::AtomicUsize>,
+    delay_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl<S, B> tower::Service<axum::http::Request<B>> for RefuseEgress<S>
@@ -256,7 +266,12 @@ where
             self.refused
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let refused = tonic::Status::resource_exhausted("refused by the test").into_http();
-            return Box::pin(async move { Ok(refused) });
+            let delay =
+                Duration::from_millis(self.delay_ms.load(std::sync::atomic::Ordering::SeqCst));
+            return Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(refused)
+            });
         }
         Box::pin(self.inner.call(req))
     }

@@ -13,16 +13,17 @@ use super::{View, Woke};
 use crate::db::{Db, now_ms};
 use crate::events::{EventKind, Pending, emit_all};
 
-/// The egress version a node last refused, and when it was asked: not sent again before
-/// `retry` (`Config::egress_retry`), unless a newer one is due; every step would send it again
-/// otherwise, up to 16 MiB each time. The node's loop keeps it across sessions.
+/// The egress version a node last refused, and until when it is held back: not sent again
+/// for `retry` (`Config::egress_retry`), unless a newer one is due; every step would send it
+/// again otherwise, up to 16 MiB each time. The node's loop keeps it across sessions, so a push
+/// that timed out (which ends the session) is not sent again at once by the next one.
 pub(super) struct Gate {
     retry: Duration,
     refused: Option<(i64, Instant)>,
 }
 
-/// Steps come at the resync's ticks, and a refusal is timed from the start of its step: a
-/// step that comes `retry` after it, a little early, may send again.
+/// Steps come at the resync's ticks: a refusal answered at once is timed from the start of its
+/// step, and the step that comes `retry` after it, a little early, may send again.
 const SLACK: Duration = Duration::from_millis(500);
 
 impl Gate {
@@ -36,7 +37,21 @@ impl Gate {
     /// Whether version `latest` is held back now.
     fn holds(&self, latest: i64) -> bool {
         self.refused
-            .is_some_and(|(v, at)| v >= latest && at.elapsed() + SLACK < self.retry)
+            .is_some_and(|(v, until)| v >= latest && Instant::now() < until)
+    }
+
+    /// Version `version`, asked at `asked`, failed now with `e`. A push answered at once is
+    /// held from when it was asked (the next step `retry` later sends it again); one that took
+    /// long (a timeout) from when it failed. A connection that broke is not a refusal: the
+    /// node, once back, gets the version at once.
+    fn failed(&mut self, version: i64, asked: Instant, e: &tonic::Status) {
+        if matches!(e.code(), tonic::Code::Unavailable | tonic::Code::Unknown) {
+            self.refused = None;
+            return;
+        }
+        let now = Instant::now();
+        let from = if now - asked < SLACK { asked } else { now };
+        self.refused = Some((version, from + self.retry - SLACK));
     }
 }
 
@@ -97,7 +112,7 @@ pub(super) async fn sync(
         })
         .await;
     if let Err(e) = sent {
-        gate.refused = Some((latest, asked));
+        gate.failed(latest, asked, &e);
         return Err(e.into());
     }
     view.egress_sent = latest;

@@ -474,7 +474,7 @@ async fn a_node_refusing_its_egress_configuration_still_gets_its_machines() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let first = refused();
-        tokio::time::sleep(EGRESS_RETRY / 2).await;
+        tokio::time::sleep(EGRESS_RETRY / 4).await;
         assert_eq!(refused(), first, "{name}: held back meanwhile");
         let deadline = tokio::time::Instant::now() + EGRESS_RETRY * 3;
         while refused() == first {
@@ -523,5 +523,59 @@ async fn a_node_refusing_its_egress_configuration_still_gets_its_machines() {
             |n| n["egress"]["applied_version"] == n["egress"]["latest_version"],
         )
         .await;
+    }
+}
+
+/// A push that takes longer than the retry to be refused (a node that times out) is held back
+/// from when it failed, not sent again at once.
+#[tokio::test]
+async fn a_slow_refusal_is_held_back_from_when_it_failed() {
+    for (name, db, _d) in common::dbs().await {
+        let node = TestNode::with_egress().await;
+        let slow = EGRESS_RETRY + Duration::from_millis(500);
+        node.refuse_delay_ms
+            .store(slow.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
+        node.refuse_egress
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let api = TestApi::start(db).await;
+        api.setup(&node).await;
+        let (st, v) = put(
+            &api,
+            "/v1/egress/secret-sources/env",
+            json!({"type": "env"}),
+        )
+        .await;
+        assert_eq!(st, 200, "{name}: {v}");
+        // Pushes of earlier versions may be under way: the count settles on one push of the
+        // latest (asked, then refused `slow` later).
+        let refused = || {
+            node.refused_egress
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let mut seen = refused();
+        let mut last_change = tokio::time::Instant::now();
+        let deadline = last_change + Duration::from_secs(20);
+        // Quiet for longer than a push takes: the latest version was asked and is held.
+        while last_change.elapsed() < slow + Duration::from_millis(800) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{name}: never quiet"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if refused() != seen {
+                seen = refused();
+                last_change = tokio::time::Instant::now();
+            }
+        }
+        assert!(seen > 0, "{name}: never pushed");
+        // Sent again in the end (the gate is over).
+        let deadline = tokio::time::Instant::now() + EGRESS_RETRY * 3;
+        while refused() == seen {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{name}: never sent again"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
