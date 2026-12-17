@@ -118,7 +118,7 @@ async fn check_source(tx: &mut Tx<'_>, s: &AppState, source: &str) -> ApiResult<
 async fn generation(tx: &mut Tx<'_>) -> Result<i64, sqlx::Error> {
     Ok(
         sqlx::query("UPDATE counters SET n = n + 1 WHERE id = $1 RETURNING n")
-            .bind(crate::source_api::service::CLIENTS)
+            .bind(crate::db::Counter::SourceClients.as_str())
             .fetch_one(&mut **tx)
             .await?
             .get(0),

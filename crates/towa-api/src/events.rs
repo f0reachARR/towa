@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sqlx::Row;
 
-use crate::db::{Tx, now_ms};
+use crate::db::{Counter, Tx, now_ms};
 
 crate::str_enum! {
     /// What happened: an event's `kind`.
@@ -131,7 +131,8 @@ pub async fn emit(
     data: Value,
     actor: &Actor,
 ) -> Result<i64, sqlx::Error> {
-    let seq: i64 = sqlx::query("UPDATE counters SET n = n + 1 WHERE id = 'events' RETURNING n")
+    let seq: i64 = sqlx::query("UPDATE counters SET n = n + 1 WHERE id = $1 RETURNING n")
+        .bind(Counter::Events.as_str())
         .fetch_one(&mut **tx)
         .await?
         .get(0);

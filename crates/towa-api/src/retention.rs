@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use sqlx::Row;
 
-use crate::db::{Db, flag, now_ms};
+use crate::db::{Counter, Db, flag, now_ms};
 
 /// The row of `counters` that holds the highest event number deleted.
 pub const EVENTS_PRUNED: &str = "events_pruned";
@@ -136,7 +136,8 @@ pub async fn head<'e, E>(db: E) -> Result<i64, sqlx::Error>
 where
     E: sqlx::Executor<'e, Database = sqlx::Any>,
 {
-    Ok(sqlx::query("SELECT n FROM counters WHERE id = 'events'")
+    Ok(sqlx::query("SELECT n FROM counters WHERE id = $1")
+        .bind(Counter::Events.as_str())
         .fetch_one(db)
         .await?
         .get(0))

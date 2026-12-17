@@ -136,7 +136,7 @@ pub(super) async fn put_resource(
 /// counter's row first), so that none is made for it meanwhile.
 async fn stays_grpc(tx: &mut Tx<'_>, name: &str) -> ApiResult<()> {
     sqlx::query("UPDATE counters SET n = n + 1 WHERE id = $1")
-        .bind(crate::source_api::service::CLIENTS)
+        .bind(crate::db::Counter::SourceClients.as_str())
         .execute(&mut **tx)
         .await?;
     let registered = sqlx::query("SELECT 1 FROM source_clients WHERE source = $1")

@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use sqlx::Row;
 use towa_node_proto::v1::{EgressRulesetRef, MachineEgress};
 
-use crate::db::{Db, Tx, now_ms};
+use crate::db::{Counter, Db, Tx, now_ms};
 use crate::error::{ApiError, ApiResult};
 
 pub(crate) mod allowed;
@@ -193,7 +193,8 @@ pub struct Assembly {
 /// nothing assembled but must queue with the writers that do (one that deletes what it names,
 /// say), in the order every writer takes (the version first).
 pub(crate) async fn hold_version(tx: &mut Tx<'_>) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE counters SET n = n WHERE id = 'egress'")
+    sqlx::query("UPDATE counters SET n = n WHERE id = $1")
+        .bind(Counter::Egress.as_str())
         .execute(&mut **tx)
         .await?;
     Ok(())
@@ -202,7 +203,8 @@ pub(crate) async fn hold_version(tx: &mut Tx<'_>) -> Result<(), sqlx::Error> {
 /// Bumps the egress version: first in a transaction that changes what is assembled.
 pub async fn bump(tx: &mut Tx<'_>) -> Result<i64, sqlx::Error> {
     Ok(
-        sqlx::query("UPDATE counters SET n = n + 1 WHERE id = 'egress' RETURNING n")
+        sqlx::query("UPDATE counters SET n = n + 1 WHERE id = $1 RETURNING n")
+            .bind(Counter::Egress.as_str())
             .fetch_one(&mut **tx)
             .await?
             .get(0),
@@ -249,7 +251,8 @@ pub async fn bump_for_deletion(
 }
 
 pub async fn version(conn: &mut sqlx::AnyConnection) -> Result<i64, sqlx::Error> {
-    Ok(sqlx::query("SELECT n FROM counters WHERE id = 'egress'")
+    Ok(sqlx::query("SELECT n FROM counters WHERE id = $1")
+        .bind(Counter::Egress.as_str())
         .fetch_one(&mut *conn)
         .await?
         .get(0))

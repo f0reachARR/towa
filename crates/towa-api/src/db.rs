@@ -20,6 +20,19 @@ use std::time::Duration;
 use sqlx::any::{AnyPoolOptions, install_default_drivers};
 use sqlx::{AnyPool, Row};
 
+crate::str_enum! {
+    /// The rows of `counters`: each a number that only grows, its row also what the writers
+    /// that bump it queue on.
+    pub enum Counter {
+        /// The last event number given out (`crate::events::emit`).
+        Events = "events",
+        /// The egress version (`crate::egress::bump`).
+        Egress = "egress",
+        /// The generations of the source API's registrations.
+        SourceClients = "source_clients",
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Sqlite,

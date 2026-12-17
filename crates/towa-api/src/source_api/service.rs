@@ -16,7 +16,7 @@ use super::identity::{Identity, Transport, authorize};
 use super::proto::source_server::{Source, SourceServer};
 use super::proto::{CheckRequest, CheckResponse, ListRequest, ListResponse, Tick, WatchRequest};
 use super::unavailable;
-use crate::db::Db;
+use crate::db::{Counter, Db};
 use crate::vault::Vault;
 
 /// How often the counters are read for `Watch` (nothing tells towa-api of an egress change
@@ -85,13 +85,13 @@ impl Shared {
 async fn read_counters(db: &Db) -> Result<(i64, i64), sqlx::Error> {
     let (mut egress, mut clients) = (0, 0);
     for r in sqlx::query("SELECT id, n FROM counters WHERE id = $1 OR id = $2")
-        .bind(EGRESS)
-        .bind(CLIENTS)
+        .bind(Counter::Egress.as_str())
+        .bind(Counter::SourceClients.as_str())
         .fetch_all(&db.pool)
         .await?
     {
-        match r.get::<String, _>(0).as_str() {
-            EGRESS => egress = r.get(1),
+        match Counter::parse(&r.get::<String, _>(0)) {
+            Some(Counter::Egress) => egress = r.get(1),
             _ => clients = r.get(1),
         }
     }
@@ -106,10 +106,6 @@ async fn read_generations(db: &Db) -> Result<BTreeMap<String, i64>, sqlx::Error>
         .map(|r| (r.get(0), r.get(1)))
         .collect())
 }
-
-/// The counters' rows.
-const EGRESS: &str = "egress";
-pub(crate) const CLIENTS: &str = "source_clients";
 
 /// One reader for every `Watch`. What it cannot read stays as last read, and is read again at
 /// the next poll: no stream closes on a failure to read (only on a registration read to be
