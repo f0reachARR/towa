@@ -7,3 +7,8 @@ pub mod api;
 pub mod data;
 
 pub use reqwest;
+
+/// The name of the event stream's notice that events after the reader's position were deleted
+/// by retention before it read them (towa-api's `StreamNotice::Gap`; a test there checks they
+/// agree).
+pub const EVENTS_GAP: &str = "gap";

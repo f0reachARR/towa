@@ -111,13 +111,28 @@ impl Client {
             fail(format!("{}", resp.status()));
         }
         let mut pending = Vec::new();
+        // The SSE event's name: an event of the log's kind, or a notice of the stream.
+        let mut name = String::new();
         while let Ok(Some(chunk)) = resp.chunk().await {
             pending.extend_from_slice(&chunk);
             while let Some(at) = pending.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = pending.drain(..=at).collect();
                 let line = String::from_utf8_lossy(&line);
-                if let Some(data) = line.trim_end_matches(['\n', '\r']).strip_prefix("data:") {
-                    println!("{}", data.trim());
+                let line = line.trim_end_matches(['\n', '\r']);
+                if line.is_empty() {
+                    name.clear();
+                } else if let Some(n) = line.strip_prefix("event:") {
+                    name = n.trim().to_owned();
+                } else if let Some(data) = line.strip_prefix("data:") {
+                    if name == towa_client::EVENTS_GAP {
+                        // Not an event: told apart from the events on stdout.
+                        eprintln!(
+                            "towa: events were deleted unread (retention): {}",
+                            data.trim()
+                        );
+                    } else {
+                        println!("{}", data.trim());
+                    }
                 }
             }
         }

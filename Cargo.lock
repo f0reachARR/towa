@@ -3148,6 +3148,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "towa-client",
  "towa-mcp",
  "towa-node",
  "towa-node-proto",

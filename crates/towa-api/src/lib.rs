@@ -13,6 +13,7 @@ pub mod ids;
 pub(crate) mod lease;
 pub mod logins;
 pub mod names;
+pub mod retention;
 pub mod sharing;
 pub mod source_api;
 pub mod states;

@@ -18,6 +18,7 @@ use crate::auth::{Caller, Scope, still_valid};
 use crate::db::Db;
 use crate::error::{ApiError, ApiResult};
 use crate::events::{Event, EventKind, from_row};
+use crate::retention::{head, oldest_event};
 use sqlx::Row;
 
 pub fn routes() -> Router<AppState> {
@@ -188,6 +189,9 @@ async fn page(
 ) -> ApiResult<(Vec<Event>, i64, bool)> {
     let mut out = vec![];
     let mut cursor = after;
+    // Read first: at the end, the cursor goes there, past the events the filter left out (a
+    // reader of a quiet project is not left behind the events that retention deletes).
+    let top = head(&db.pool).await?;
     // Unreadable events are skipped; read on until enough or the end.
     loop {
         let (sql, binds) = select(f, member.map(|m| m.0));
@@ -228,7 +232,7 @@ async fn page(
             }
         }
         if end {
-            return Ok((out, cursor, false));
+            return Ok((out, cursor.max(top), false));
         }
     }
 }
@@ -251,6 +255,7 @@ async fn list(
         )
         .await?
         .get::<String, _>("id");
+        let top = head(&s.db.pool).await?;
         let rows =
             match q.after {
                 Some(after) => sqlx::query(
@@ -274,15 +279,47 @@ async fn list(
                 }
             };
         let events: Vec<Event> = rows.iter().map(from_row).filter(|e| f.allows(e)).collect();
-        let cursor = rows
+        let mut cursor = rows
             .last()
             .map(|r| r.get::<i64, _>("seq"))
             .or(q.after)
             .unwrap_or(0);
-        return Ok(axum::Json(json!({"events": events, "cursor": cursor})));
+        // All of the machine's events up to the head were read.
+        if rows.len() < limit {
+            cursor = cursor.max(top);
+        }
+        let oldest = oldest_event(&s.db.pool).await?;
+        return Ok(axum::Json(
+            json!({"events": events, "cursor": cursor, "oldest": oldest}),
+        ));
     }
     let (events, cursor, _) = page(&s.db, &mut f, q.after.unwrap_or(0), limit, None).await?;
-    Ok(axum::Json(json!({"events": events, "cursor": cursor})))
+    // After the page: a deletion it missed raises it.
+    let oldest = oldest_event(&s.db.pool).await?;
+    Ok(axum::Json(
+        json!({"events": events, "cursor": cursor, "oldest": oldest}),
+    ))
+}
+
+crate::str_enum! {
+    /// SSE events of the stream that are not events of the log.
+    pub enum StreamNotice {
+        /// Events after the stream's position were deleted by retention before it read them:
+        /// `{"after": <position>, "oldest": <first number every event from which is kept>}`.
+        Gap = "gap",
+    }
+}
+
+/// The `gap` notice when events after `cursor` may have been deleted unread, unless this
+/// `oldest` was told already (`told`, raised).
+async fn gap(db: &Db, cursor: i64, told: &mut i64) -> Option<SseEvent> {
+    let oldest = oldest_event(&db.pool).await.ok()?;
+    (cursor + 1 < oldest && oldest > *told).then(|| {
+        *told = oldest;
+        SseEvent::default()
+            .event(StreamNotice::Gap.as_str())
+            .data(json!({"after": cursor, "oldest": oldest}).to_string())
+    })
 }
 
 /// The events after `Last-Event-ID` (or `after`), then each new one as it
@@ -318,6 +355,7 @@ async fn stream(
         let _open = Open(open);
         let mut cursor = start;
         let mut refreshed = start;
+        let mut told = 0;
         let mut checked = tokio::time::Instant::now();
         loop {
             // Registered before reading, so a commit in between is not lost.
@@ -333,6 +371,12 @@ async fn stream(
             else {
                 return;
             };
+            // Read after the page, so that a deletion it missed is told (once for each `oldest`).
+            if let Some(notice) = gap(&db, cursor, &mut told).await
+                && tx.send(notice).await.is_err()
+            {
+                return;
+            }
             cursor = next;
             for e in events {
                 let ev = SseEvent::default()

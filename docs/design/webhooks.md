@@ -23,7 +23,7 @@
 - **形**：イベント一つにつき一つの `POST`。本文は `{"type": <種類>, "data": <イベント>}` で、`data` は `GET /v1/events` の一件と同じである。
 - **署名**：[Standard Webhooks](https://www.standardwebhooks.com/) のとおり、`webhook-id`、`webhook-timestamp`、`webhook-signature`（`v1,<HMAC-SHA256>`）のヘッダーを付ける。`webhook-id` はイベントの番号から作る（`evt_<seq>`）ので、同じイベントを送り直すときも変わらない。受け手は、これで二度目を捨てられる。時刻と署名は、送るたびに作り直す。
 - **順序と再試行**：Webhook ごとに、イベントの番号の順に一件ずつ送る。`2xx` の応答で次へ進み、それ以外の応答か、応答がないときは、同じイベントを、間隔を倍にしながら（上限 `max_backoff_secs`、既定 5 分）送り直す。届くまで後のイベントは送らないので、受け手は順に受け取る。少なくとも一度は届くが、二度届くことはある。
-- **止まるとき**：失敗が `disable_after_secs`（既定 3 日）続くと、`enabled` を偽にし、`webhook.disabled` を出す。`PATCH` で `enabled: true` にすると、止まった所から送り直す。
+- **止まるとき**：失敗が `disable_after_secs`（既定 3 日）続くと、`enabled` を偽にし、`webhook.disabled` を出す。`PATCH` で `enabled: true` にすると、止まった所から送り直す。止まっているあいだも、保持期間（[API](api.md#保持)）はその Webhook がまだ受け取っていないイベントを消さない。
 - **時間**：一回の送信は `timeout_secs`（既定 10 秒、上限 25 秒）まで。リダイレクトはたどらず、プロキシは使わない。
 - **複数の towa-api**：Webhook を送る一回の実行ごとに、60 秒の借用（`lease_until_ms` と `lease_owner`）を持ち、一件届けるたびに延ばす。ほかの実行は、借用が切れるまで同じ Webhook を送らない。カーソルを進めること、失敗を記録すること、借用を返すことは、借用を持つ実行だけができる。
 - **同時に送る数**：一つの towa-api が同時に送る Webhook は 16 まで。残りは次の周期に回し、借用も取らない。送る順は、次に送れる時刻（`next_ms`）の早い順で、待つ時間の長いものから送る。届けるたびに `next_ms` をその時刻にするので、送ったばかりの Webhook は待っているものの後ろに回る。

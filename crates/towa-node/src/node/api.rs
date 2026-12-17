@@ -27,6 +27,7 @@ impl Node {
                 capability::IMAGE_COMMIT,
                 capability::IMAGE_USER,
                 capability::MACHINE_HOSTNAME,
+                capability::MACHINE_EXECS,
                 capability::DATA_EXEC_TTY,
                 capability::DATA_FILES,
                 capability::DATA_EXEC_LIST,
@@ -195,6 +196,7 @@ impl Node {
             status.observed_generation = generation;
             status.error = None;
             status.conditions.clear();
+            status.running_execs = 0;
         }
         let revision = self
             .store()

@@ -10,6 +10,9 @@ database_url = "sqlite:///var/lib/towa-api/towa.db?mode=rwc"
 # `towa-api keygen /etc/towa-api/data.key`; put the printed public key in
 # each towa-node's data_public_keys.
 data_signing_key_file = "/etc/towa-api/data.key"
+# Events (the audit log too) and ended egress grants older than this are deleted, hourly; an
+# event only once every webhook of its project has it. 0: never (docs/design/api.md, "保持").
+# retention_days = 90
 
 # Egress (stage 1e): what kanata's validation needs to know of the nodes' kanata. Keep it the
 # same as the kanata settings on every node, or towa-api accepts what the nodes refuse.

@@ -155,12 +155,15 @@ pub(super) async fn revoke_grant(
     // The egress version's row first, the order every writer takes; the version goes up only
     // if the grant was in effect.
     super::hold_version(&mut tx).await?;
-    let n = sqlx::query("UPDATE grants SET revoked = $1 WHERE id = $2 AND revoked = 0")
-        .bind(flag(true))
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+    let n = sqlx::query(
+        "UPDATE grants SET revoked = $1, revoked_ms = $3 WHERE id = $2 AND revoked = 0",
+    )
+    .bind(flag(true))
+    .bind(&id)
+    .bind(now_ms())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
     if n > 0 {
         let version = bump(&mut tx).await?;
         emit(

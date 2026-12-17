@@ -17,6 +17,7 @@ pub struct Flaky {
     configure_fails: AtomicBool,
     crash_when_watched: AtomicBool,
     notify_fails: AtomicUsize,
+    guest_unreachable: AtomicBool,
 }
 
 impl Flaky {
@@ -26,6 +27,7 @@ impl Flaky {
             configure_fails: AtomicBool::new(false),
             crash_when_watched: AtomicBool::new(false),
             notify_fails: AtomicUsize::new(0),
+            guest_unreachable: AtomicBool::new(false),
         }
     }
 
@@ -43,6 +45,11 @@ impl Flaky {
     /// The next `n` attempts to set a guest's clock fail.
     pub fn fail_notify_restored(&self, n: usize) {
         self.notify_fails.store(n, Ordering::SeqCst);
+    }
+
+    /// New connections to guests fail (a guest agent that stopped answering).
+    pub fn set_guest_unreachable(&self, unreachable: bool) {
+        self.guest_unreachable.store(unreachable, Ordering::SeqCst);
     }
 }
 
@@ -112,6 +119,12 @@ impl Runtime for Flaky {
         self.inner.delete(id).await
     }
     async fn guest(&self, id: &str) -> Result<Channel> {
+        if self.guest_unreachable.load(Ordering::SeqCst) {
+            return Err(Failure::retry(
+                ErrorKind::GuestUnreachable,
+                "the guest does not answer",
+            ));
+        }
         self.inner.guest(id).await
     }
 }
