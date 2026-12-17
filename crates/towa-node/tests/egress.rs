@@ -351,3 +351,85 @@ async fn a_delete_kanata_did_not_take_is_finished_once_it_does() {
         .await;
     assert_eq!(h.runtime.net_of("m2").unwrap().index, 0);
 }
+
+#[tokio::test]
+async fn a_restart_while_kanata_cannot_be_asked_keeps_running_machines() {
+    let (mut h, _kanata) = egress_harness().await;
+    put_egress(&mut h, config(1, &[("m1", web())])).await;
+    h.put(managed("m1", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    let starts = h.runtime.starts();
+
+    // towa-node restarts while the guest cannot read kanata's whoami.
+    h.flaky.set_configure_fails(true);
+    h.restart().await;
+    h.wait_machine("m1", "the check failing", |m| {
+        m.error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("whoami"))
+            && m.conditions
+                .iter()
+                .any(|c| c.r#type == "Reconciling" && c.status && c.reason == "Retrying")
+    })
+    .await;
+    // Tried again a few times (the backoff is short here), never stopped.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(h.runtime.observed("m1"), Observed::Running);
+    assert_eq!(h.runtime.starts(), starts);
+    assert_eq!(
+        machine(&h.state().await, "m1").unwrap().phase(),
+        Phase::Running
+    );
+
+    // Once it answers, the machine is checked and reconciled, still without a restart.
+    h.flaky.set_configure_fails(false);
+    h.wait_machine("m1", "reconciled", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    assert_eq!(h.runtime.starts(), starts);
+}
+
+#[tokio::test]
+async fn a_restart_that_finds_the_machine_seen_as_another_client_stops_it() {
+    let (mut h, _kanata) = egress_harness().await;
+    put_egress(&mut h, config(1, &[("m1", web())])).await;
+    h.put(managed("m1", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    let starts = h.runtime.starts();
+    h.runtime.set_egress_client("m1", "someone-else");
+    h.restart().await;
+    h.wait_machine("m1", "an error", |m| {
+        m.error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("someone-else"))
+    })
+    .await;
+    // Stopped, then started again by the usual steps (which fail the same way).
+    let runtime = h.runtime.clone();
+    h.wait_for("a stop and a start", |_| runtime.starts() > starts)
+        .await;
+}
+
+#[tokio::test]
+async fn a_fresh_start_that_cannot_be_checked_is_stopped() {
+    let (mut h, _kanata) = egress_harness().await;
+    put_egress(&mut h, config(1, &[("m1", web())])).await;
+    h.flaky.set_configure_fails(true);
+    h.put(managed("m1", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    let st = h
+        .wait_machine("m1", "the check failing", |m| {
+            m.error
+                .as_ref()
+                .is_some_and(|e| e.message.contains("whoami"))
+        })
+        .await;
+    assert_ne!(st.phase(), Phase::Running);
+    assert_ne!(h.runtime.observed("m1"), Observed::Running);
+}

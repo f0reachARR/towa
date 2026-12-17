@@ -363,7 +363,7 @@ impl Node {
             // processes are not lost to a check that may pass later.
             if let Err(f) = self.egress_check(rt, e, id, n.addr).await {
                 self.suspend_again(rt, id).await;
-                return Err(f);
+                return Err(f.into_failure());
             }
         }
         self.update_status(id, |s| {

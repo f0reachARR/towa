@@ -4,6 +4,7 @@
 
 pub mod exec;
 pub mod exec_cases;
+pub mod flaky;
 pub mod port;
 
 pub use std::path::{Path, PathBuf};
@@ -32,11 +33,14 @@ pub use towa_node_proto::v1::{
 
 pub const CLASS: &str = "fake";
 pub use exec::{Data, public_key, token};
+pub use flaky::Flaky;
 
 pub struct Harness {
     pub config: Config,
     pub dir: tempfile::TempDir,
     pub runtime: Arc<FakeRuntime>,
+    /// The node's runtime: `runtime`, with failures a test may turn on.
+    pub flaky: Arc<Flaky>,
     pub images: Arc<FakeImages>,
     pub node: Node,
     pub server: JoinHandle<()>,
@@ -130,10 +134,11 @@ impl Harness {
     pub async fn with_config(config: Config) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let runtime = Arc::new(FakeRuntime::new(CLASS));
+        let flaky = Arc::new(Flaky::new(runtime.clone()));
         let images = Arc::new(FakeImages::new());
-        let (node, server, client, data) = serve(
+        let (node, server, client, data) = serve_any(
             &db(dir.path()),
-            runtime.clone(),
+            vec![flaky.clone()],
             images.clone(),
             config.clone(),
         )
@@ -142,6 +147,7 @@ impl Harness {
             config,
             dir,
             runtime,
+            flaky,
             images,
             node,
             server,
@@ -154,9 +160,9 @@ impl Harness {
     pub async fn restart(&mut self) {
         self.node.shutdown();
         self.server.abort();
-        let (node, server, client, data) = serve(
+        let (node, server, client, data) = serve_any(
             &db(self.dir.path()),
-            self.runtime.clone(),
+            vec![self.flaky.clone()],
             self.images.clone(),
             self.config.clone(),
         )
