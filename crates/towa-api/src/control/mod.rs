@@ -6,6 +6,7 @@
 //! calls nodes; API handlers write the database and wake the loop.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -55,38 +56,48 @@ pub fn spawn(db: Db, cfg: Config) -> tokio::task::JoinHandle<()> {
         // Aborting this task aborts the node loops too.
         let mut loops = Loops(HashMap::new());
         let loops = &mut loops.0;
+        // Each node's connection, as its session has it now: the denials share it.
+        let mut channels: HashMap<String, NodeChannel> = HashMap::new();
         loop {
-            match sqlx::query("SELECT id FROM nodes")
+            let rows = sqlx::query("SELECT id FROM nodes")
                 .fetch_all(&db.pool)
-                .await
-            {
-                Ok(rows) => {
-                    for r in rows {
-                        let id: String = r.get(0);
-                        let alive = loops.get(&id).is_some_and(|h| !h.is_finished());
-                        if !alive {
-                            let (db, cfg, node) = (db.clone(), cfg.clone(), id.clone());
-                            loops.insert(id.clone(), tokio::spawn(node_loop(db, cfg, node)));
-                        }
-                        // kanata's denials, read apart from the session (a long poll).
-                        let key = format!("{id}/denials");
-                        let alive = loops.get(&key).is_some_and(|h| !h.is_finished());
-                        if !alive {
-                            let (db, cfg) = (db.clone(), cfg.clone());
-                            loops.insert(key, tokio::spawn(denials::denials_loop(db, cfg, id)));
-                        }
-                    }
-                }
-                Err(e) => tracing::warn!(error = %e, "listing nodes"),
+                .await;
+            for r in logged("listing nodes", rows.map_err(Into::into)).unwrap_or_default() {
+                let id: String = r.get(0);
+                let ch = channels
+                    .entry(id.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::watch::channel(None).0))
+                    .clone();
+                let (d, c, n) = (db.clone(), cfg.clone(), id.clone());
+                let rx = ch.subscribe();
+                ensure(loops, id.clone(), || node_loop(d, c, n, ch));
+                // kanata's denials, read apart from the session (a long poll).
+                let (d, c) = (db.clone(), cfg.clone());
+                ensure(loops, format!("{id}/denials"), || {
+                    denials::denials_loop(d, c, id, rx)
+                });
             }
-            let idle_alive = loops.get("idle").is_some_and(|h| !h.is_finished());
-            if !idle_alive {
-                let (db, cfg) = (db.clone(), cfg.clone());
-                loops.insert("idle".into(), tokio::spawn(idle_loop(db, cfg)));
-            }
+            let (d, c) = (db.clone(), cfg.clone());
+            ensure(loops, "idle".into(), || idle_loop(d, c));
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     })
+}
+
+/// A node's connection while its session has one (none between sessions).
+type NodeChannel = Arc<tokio::sync::watch::Sender<Option<Channel>>>;
+
+/// Starts the loop under `key` unless it runs.
+fn ensure<F>(
+    loops: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+    key: String,
+    f: impl FnOnce() -> F,
+) where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if !loops.get(&key).is_some_and(|h| !h.is_finished()) {
+        loops.insert(key, tokio::spawn(f()));
+    }
 }
 
 /// Suspends machines left idle (ADR 3): running, with `idle_suspend_secs`, no lease running,
@@ -209,15 +220,16 @@ impl Drop for Loops {
     }
 }
 
-async fn node_loop(db: Db, cfg: Config, node: String) {
+async fn node_loop(db: Db, cfg: Config, node: String, channel: NodeChannel) {
     let mut backoff = Duration::from_millis(500);
     loop {
         let started = tokio::time::Instant::now();
         // Every end is logged the same way, a clean one included.
-        match session(&db, &cfg, &node).await {
+        match session(&db, &cfg, &node, &channel).await {
             Err(e) => tracing::warn!(node, error = %e, "node session ended"),
             Ok(()) => tracing::warn!(node, error = "the stream closed", "node session ended"),
         }
+        channel.send_replace(None);
         if started.elapsed() > Duration::from_secs(30) {
             backoff = Duration::from_millis(500);
         }
@@ -278,7 +290,7 @@ impl View {
     }
 }
 
-async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
+async fn session(db: &Db, cfg: &Config, node: &str, shared: &NodeChannel) -> anyhow::Result<()> {
     let row = sqlx::query("SELECT endpoint, node_id FROM nodes WHERE id = $1")
         .bind(node)
         .fetch_optional(&db.pool)
@@ -304,6 +316,8 @@ async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
         .into_inner();
     check_node(db, cfg, node, recorded.as_deref(), &hello).await?;
     record_hello(db, node, recorded.is_none(), &hello).await?;
+    // The right node: the denials may read from it now, on this connection.
+    shared.send_replace(Some(channel.clone()));
 
     let state = client.get_state(GetStateRequest {}).await?.into_inner();
     let mut view = View::from_state(state);
