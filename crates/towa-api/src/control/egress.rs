@@ -6,9 +6,9 @@ use tonic::transport::Channel;
 use towa_node_proto::v1::node_client::NodeClient;
 use towa_node_proto::v1::{EgressConfig, EgressStatus, PutEgressRequest};
 
-use super::View;
+use super::{View, Woke};
 use crate::db::{Db, now_ms};
-use crate::events::{Actor, EventKind, emit};
+use crate::events::{EventKind, Pending, emit_all};
 
 fn egress_status_json(e: &EgressStatus) -> Value {
     json!({"version": e.version, "applied_version": e.applied_version,
@@ -22,6 +22,7 @@ pub(super) async fn sync(
     node: &str,
     client: &mut NodeClient<Channel>,
     view: &mut View,
+    woke: &mut Woke,
 ) -> anyhow::Result<()> {
     let row = sqlx::query("SELECT hello, egress_status FROM nodes WHERE id = $1")
         .bind(node)
@@ -43,21 +44,16 @@ pub(super) async fn sync(
         .and_then(|n| n.egress.clone())
         .unwrap_or_default();
     let status_json = egress_status_json(&status).to_string();
-    if row.get::<Option<String>, _>(1).as_deref() != Some(status_json.as_str()) {
-        sqlx::query("UPDATE nodes SET egress_status = $1 WHERE id = $2")
-            .bind(&status_json)
-            .bind(node)
-            .execute(&db.pool)
-            .await?;
-    }
-    grants_applied(db, node, status.applied_version as i64).await?;
+    let changed = row.get::<Option<String>, _>(1).as_deref() != Some(status_json.as_str());
+    applied(db, node, changed.then_some(&status_json), &status, woke).await?;
     // The version before the rows (crate::egress).
     let mut conn = db.pool.acquire().await?;
     let latest = crate::egress::version(&mut conn).await?;
     if (status.version as i64) >= latest || view.egress_sent >= latest {
         return Ok(());
     }
-    let world = crate::egress::World::load(&mut conn)
+    // Shared by every node's loop at this version (and newer than `latest`, if it moved since).
+    let (latest, world) = crate::egress::World::current(db, &mut conn)
         .await
         .map_err(|e| anyhow::anyhow!("{}", e.message))?;
     drop(conn);
@@ -75,9 +71,18 @@ pub(super) async fn sync(
     Ok(())
 }
 
-/// The grants of this node's machines that the node's applied configuration has: each gets
-/// `machine.egress_grant_applied` once (a retry from the machine passes from then on).
-async fn grants_applied(db: &Db, node: &str, applied: i64) -> anyhow::Result<()> {
+/// What the node reports of applying its configuration, kept (`status`, when it changed), and
+/// the grants of this node's machines that its applied configuration has: each gets
+/// `machine.egress_grant_applied` once (a retry from the machine passes from then on). In one
+/// transaction.
+async fn applied(
+    db: &Db,
+    node: &str,
+    status_json: Option<&str>,
+    status: &EgressStatus,
+    woke: &mut Woke,
+) -> anyhow::Result<()> {
+    let applied = status.applied_version as i64;
     let due = sqlx::query(
         "SELECT g.id, g.machine, g.project, g.version FROM grants g JOIN machines m ON m.id = g.machine \
          WHERE g.applied = 0 AND g.revoked = 0 AND g.version <= $1 AND m.node = $2 \
@@ -88,10 +93,21 @@ async fn grants_applied(db: &Db, node: &str, applied: i64) -> anyhow::Result<()>
     .bind(now_ms())
     .fetch_all(&db.pool)
     .await?;
+    if status_json.is_none() && due.is_empty() {
+        return Ok(());
+    }
+    let mut tx = db.begin().await?;
+    if let Some(s) = status_json {
+        sqlx::query("UPDATE nodes SET egress_status = $1 WHERE id = $2")
+            .bind(s)
+            .bind(node)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let mut events = vec![];
     for g in due {
         let (id, machine, project, version): (String, String, String, i64) =
             (g.get(0), g.get(1), g.get(2), g.get(3));
-        let mut tx = db.begin().await?;
         // Once, whichever towa-api sees it first; never for one revoked or expired meanwhile
         // (the configuration the node applied left it out).
         let n = sqlx::query(
@@ -104,19 +120,17 @@ async fn grants_applied(db: &Db, node: &str, applied: i64) -> anyhow::Result<()>
         .await?
         .rows_affected();
         if n > 0 {
-            emit(
-                &mut tx,
+            events.push(Pending::new(
                 Some(&project),
                 EventKind::MachineEgressGrantApplied,
                 &machine,
                 json!({"grant": id, "version": version, "applied_version": applied}),
-                &Actor::default(),
-            )
-            .await?;
+            ));
         }
-        tx.commit().await?;
-        db.events.notify_waiters();
     }
+    woke.events |= !events.is_empty();
+    emit_all(&mut tx, events).await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -129,11 +143,15 @@ pub async fn grants_expired(db: &Db) -> anyhow::Result<usize> {
     .bind(now_ms())
     .fetch_all(&db.pool)
     .await?;
-    let mut n = 0;
+    if due.is_empty() {
+        return Ok(0);
+    }
+    // In one transaction, the events last.
+    let mut tx = db.begin().await?;
+    let mut events = vec![];
     for g in due {
         let (id, machine, project, expires): (String, String, String, i64) =
             (g.get(0), g.get(1), g.get(2), g.get(3));
-        let mut tx = db.begin().await?;
         let done =
             sqlx::query("UPDATE grants SET ended = 1 WHERE id = $1 AND ended = 0 AND revoked = 0")
                 .bind(&id)
@@ -141,19 +159,19 @@ pub async fn grants_expired(db: &Db) -> anyhow::Result<usize> {
                 .await?
                 .rows_affected();
         if done > 0 {
-            emit(
-                &mut tx,
+            events.push(Pending::new(
                 Some(&project),
                 EventKind::MachineEgressGrantExpired,
                 &machine,
                 json!({"grant": id, "expires_ms": expires}),
-                &Actor::default(),
-            )
-            .await?;
-            n += 1;
+            ));
         }
-        tx.commit().await?;
-        db.events.notify_waiters();
+    }
+    let n = events.len();
+    emit_all(&mut tx, events).await?;
+    tx.commit().await?;
+    if n > 0 {
+        db.events.appended();
     }
     Ok(n)
 }

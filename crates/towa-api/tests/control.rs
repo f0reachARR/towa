@@ -8,6 +8,7 @@ mod common;
 use common::stack::*;
 use reqwest::Method;
 use serde_json::{Value, json};
+use sqlx::Row;
 
 #[tokio::test]
 async fn a_machine_converges_across_restarts_of_either_side() {
@@ -475,6 +476,160 @@ async fn a_node_that_answers_as_another_gets_nothing() {
     }
 }
 
+/// One node registered twice: refused by its endpoint when spelled the same, and by its ID at
+/// the first hello when spelled otherwise (the second row gets nothing, the first goes on).
+#[tokio::test]
+async fn a_node_registered_twice_is_refused() {
+    for (name, db, _d) in common::dbs().await {
+        let node = TestNode::start().await;
+        let api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        let (st, v) = api
+            .call(
+                &api.token,
+                Method::POST,
+                "/v1/nodes",
+                Some("again"),
+                Some(json!({"name": "again", "endpoint": format!("{}/", node.endpoint())})),
+            )
+            .await;
+        assert_eq!(st, 409, "{name}: {v}");
+        let alias = node.endpoint().replace("127.0.0.1", "localhost");
+        let (st, v) = api
+            .call(
+                &api.token,
+                Method::POST,
+                "/v1/nodes",
+                Some("alias"),
+                Some(json!({"name": "alias", "endpoint": alias})),
+            )
+            .await;
+        assert_eq!(st, 201, "{name}: {v}");
+        let alias_id = v["id"].as_str().unwrap().to_owned();
+        let ev = api
+            .wait("the mismatch", "/v1/events?limit=1000", |v| {
+                v["events"].as_array().is_some_and(|e| {
+                    e.iter()
+                        .any(|e| e["kind"] == "node.mismatch" && e["subject"] == alias_id)
+                })
+            })
+            .await;
+        let e = ev["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "node.mismatch")
+            .unwrap()
+            .clone();
+        assert_eq!(e["data"]["registered_as"], s.node, "{name}: {e}");
+        let n = api.get(&format!("/v1/nodes/{alias_id}")).await;
+        assert_eq!(n["node_id"], Value::Null, "{name}: {n}");
+        let first = api.get(&format!("/v1/nodes/{}", s.node)).await;
+        assert!(first["node_id"].is_string(), "{name}: {first}");
+    }
+}
+
+/// A database from before with one node registered twice: the older row keeps the node's ID,
+/// the newer one learns it again (and is refused then).
+#[tokio::test]
+async fn the_migration_keeps_one_row_per_node_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let urls = [
+        format!("sqlite://{}/towa.db?mode=rwc", dir.path().display()),
+        common::empty_pg().await,
+    ];
+    for url in urls {
+        // The schema before nodes' IDs were unique: fifteen migrations.
+        let db = towa_api::db::Db::connect_at(&url, 15).await.unwrap();
+        sqlx::query(
+            "INSERT INTO nodes (id, name, endpoint, node_id, hello, created_ms) VALUES \
+             ('nod_old', 'old', 'http://a:1', 'n-1', NULL, 1), \
+             ('nod_new', 'new', 'http://b:1', 'n-1', NULL, 2), \
+             ('nod_other', 'other', 'http://c:1', 'n-2', NULL, 3)",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        drop(db);
+        let db = towa_api::db::Db::connect(&url).await.unwrap();
+        let rows: Vec<(String, Option<String>)> =
+            sqlx::query("SELECT id, node_id FROM nodes ORDER BY id")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| (r.get(0), r.get(1)))
+                .collect();
+        assert_eq!(
+            rows,
+            [
+                ("nod_new".to_owned(), None),
+                ("nod_old".to_owned(), Some("n-1".to_owned())),
+                ("nod_other".to_owned(), Some("n-2".to_owned())),
+            ],
+            "{url}"
+        );
+    }
+}
+
+/// Machines whose parent went but which the API's deletion did not get to (it is best effort,
+/// after its commit): the control loop deletes them, a grandchild too.
+#[tokio::test]
+async fn no_machine_outlives_its_parent() {
+    for (name, db, _d) in common::dbs().await {
+        let node = TestNode::start().await;
+        let api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        let machines = format!("/v1/projects/{}/machines", s.project);
+        let mut ids = vec![];
+        for key in ["p", "c", "g"] {
+            let m = api.post(&machines, key, json!({"template": "small"})).await;
+            ids.push(m["id"].as_str().unwrap().to_owned());
+        }
+        let (parent, child, grandchild) = (&ids[0], &ids[1], &ids[2]);
+        let (st, _) = api
+            .call(
+                &api.token,
+                Method::DELETE,
+                &format!("/v1/machines/{parent}"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(st, 202, "{name}");
+        // As if they were made by it and its deletion stopped before them.
+        for (id, p) in [(child, parent), (grandchild, child)] {
+            sqlx::query("UPDATE machines SET parent = $1 WHERE id = $2")
+                .bind(p)
+                .bind(id)
+                .execute(&api.db.pool)
+                .await
+                .unwrap();
+        }
+        // The loop may have got there first.
+        let _ = towa_api::control::delete_orphans(&api.db).await.unwrap();
+        for id in [parent, child, grandchild] {
+            api.wait("forgotten", &format!("/v1/machines/{id}"), |v| {
+                v["forgotten"] == true
+            })
+            .await;
+        }
+        assert_eq!(
+            towa_api::control::delete_orphans(&api.db).await.unwrap(),
+            0,
+            "{name}"
+        );
+        let ev = api.get("/v1/events?limit=1000").await;
+        let with: Vec<&Value> = ev["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "machine.desired" && !e["data"]["with_ancestor"].is_null())
+            .collect();
+        assert_eq!(with.len(), 2, "{name}: {with:?}");
+    }
+}
+
 /// towa-api forgot a machine on the node and died before writing it down.
 #[tokio::test]
 async fn a_forget_cut_short_finishes_without_making_the_machine_again() {
@@ -893,5 +1048,27 @@ async fn a_machine_is_declared_with_the_hostname_decided_at_creation() {
             "",
             "{name}"
         );
+
+        // The node went back to a version without hostnames: a machine with one is not
+        // declared stopped (the node would keep it without), but it is deleted all the same.
+        sqlx::query("UPDATE nodes SET hello = REPLACE(hello, $1, 'machine.nothing') WHERE id = $2")
+            .bind(towa_node_proto::capability::MACHINE_HOSTNAME)
+            .bind(&s.node)
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        let nid = named["id"].as_str().unwrap();
+        let npath = format!("/v1/machines/{nid}");
+        api.patch(&npath, json!({"desired_state": "stopped"})).await;
+        let m = api
+            .wait("refused", &npath, |v| !v["declaration_error"].is_null())
+            .await;
+        assert_eq!(m["observed"]["generation"], 1, "{name}: {m}");
+        let (st, _) = api
+            .call(&api.token, Method::DELETE, &npath, None, None)
+            .await;
+        assert_eq!(st, 202, "{name}");
+        api.wait("forgotten", &npath, |v| v["forgotten"] == true)
+            .await;
     }
 }

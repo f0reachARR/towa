@@ -244,3 +244,169 @@ async fn unique_violations_are_told_apart() {
         assert!(db.is_unique_violation(), "{name}: {e}");
     }
 }
+
+/// towa-api's SQLite: a write-ahead log (towa-broker reads while towa-api writes), each commit
+/// still waiting for the disk.
+#[tokio::test]
+async fn sqlite_has_a_write_ahead_log_and_full_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/t.db?mode=rwc", dir.path().display());
+    let db = towa_api::db::Db::connect(&url).await.unwrap();
+    let broker = towa_api::db::Db::connect_existing(&url).await.unwrap();
+    for db in [&db, &broker] {
+        let mode: String = sqlx::query("PRAGMA journal_mode")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(mode, "wal");
+        let sync: i64 = sqlx::query("PRAGMA synchronous")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(sync, 2, "FULL");
+    }
+    // A read in the other process while a write is under way.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("UPDATE counters SET n = n + 1 WHERE id = 'events'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let n: i64 = sqlx::query("SELECT n FROM counters WHERE id = 'events'")
+        .fetch_one(&broker.pool)
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 0);
+    tx.commit().await.unwrap();
+}
+
+/// The lookups the indexes are for use them, on SQLite and PostgreSQL (a partial index only
+/// where the query's condition implies the index's).
+#[tokio::test]
+async fn lookups_use_their_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite =
+        towa_api::db::Db::connect(&format!("sqlite://{}/t.db?mode=rwc", dir.path().display()))
+            .await
+            .unwrap();
+    let pg_url = {
+        let admin = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect(PG)
+            .await
+            .unwrap();
+        let db = format!("ti{}", std::process::id() as u64 * 1000 + rand_suffix());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        format!("postgres://towa:towa@127.0.0.1:55432/{db}")
+    };
+    let pg = towa_api::db::Db::connect(&pg_url).await.unwrap();
+    let lookups = [
+        (
+            "images_node",
+            "SELECT * FROM images WHERE node = 'n' AND state IN ('a', 'b')",
+        ),
+        (
+            "grants_unapplied",
+            "SELECT * FROM grants g WHERE g.machine = 'm' AND g.applied = 0 AND g.revoked = 0",
+        ),
+        (
+            "grants_ending",
+            "SELECT * FROM grants WHERE ended = 0 AND revoked = 0 AND expires_ms <= 5",
+        ),
+        (
+            "credentials_ref",
+            "SELECT * FROM credentials WHERE source = 's' AND ref = 'r'",
+        ),
+        (
+            "credentials_machine",
+            "SELECT * FROM credentials WHERE machine = 'm'",
+        ),
+        (
+            "members_principal",
+            "SELECT * FROM members WHERE principal = 'p'",
+        ),
+        ("tokens_holder", "SELECT * FROM tokens WHERE holder = 'h'"),
+        (
+            "operations_project",
+            "SELECT * FROM operations WHERE project = 'p' ORDER BY created_ms",
+        ),
+        (
+            "machines_idle",
+            "SELECT * FROM machines WHERE machines.desired = 'running' AND machines.phase = 'running' \
+             AND machines.forgotten = 0 AND machines.idle_suspend_ms IS NOT NULL",
+        ),
+        (
+            "machines_network",
+            "SELECT * FROM machines WHERE network = 'egress' AND forgotten = 0",
+        ),
+    ];
+    for (index, q) in lookups {
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {q}")))
+            .fetch_all(&sqlite.pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<String, _>(3))
+            .collect();
+        assert!(
+            plan.iter().any(|p| p.contains(index)),
+            "sqlite {index}: {plan:?}"
+        );
+        let mut conn = pg.pool.acquire().await.unwrap();
+        sqlx::query("SET enable_seqscan = off")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN {q}")))
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<String, _>(0))
+            .collect();
+        assert!(
+            plan.iter().any(|p| p.contains(index)),
+            "postgres {index}: {plan:?}"
+        );
+    }
+}
+
+/// Several towa-api starting at once on one new PostgreSQL database: one migrates, the others
+/// wait for it and find the schema done (none fails on the tables made under it).
+#[tokio::test]
+async fn migrations_run_once_when_towa_api_starts_twice_at_once() {
+    install_default_drivers();
+    let admin = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(PG)
+        .await
+        .unwrap();
+    let db = format!("tm{}", std::process::id() as u64 * 1000 + rand_suffix());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let url = format!("postgres://towa:towa@127.0.0.1:55432/{db}");
+    let starts: Vec<_> = (0..6)
+        .map(|_| {
+            let url = url.clone();
+            tokio::spawn(async move { towa_api::db::Db::connect(&url).await.map(|_| ()) })
+        })
+        .collect();
+    for s in starts {
+        s.await.unwrap().unwrap();
+    }
+    let db = towa_api::db::Db::connect(&url).await.unwrap();
+    let (rows, distinct): (i64, i64) =
+        sqlx::query("SELECT COUNT(*), COUNT(DISTINCT version) FROM schema_version")
+            .fetch_one(&db.pool)
+            .await
+            .map(|r| (r.get(0), r.get(1)))
+            .unwrap();
+    assert_eq!(rows, distinct);
+}

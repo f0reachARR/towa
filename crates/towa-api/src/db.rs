@@ -30,8 +30,67 @@ pub enum Backend {
 pub struct Db {
     pub pool: AnyPool,
     pub backend: Backend,
-    /// Woken after a transaction that wrote events commits.
-    pub events: Arc<tokio::sync::Notify>,
+    /// Woken after a transaction commits: what waits for events, and the node loops.
+    pub events: Arc<Wake>,
+    /// The egress World last read, by its version (`crate::egress::World::current`): shared by
+    /// the node loops, the source API and validation, read again once the version moved (in
+    /// this process or another on the database).
+    world: Arc<std::sync::Mutex<Option<crate::egress::Cached>>>,
+}
+
+impl Db {
+    /// The World kept, if it is the one at `version`.
+    pub fn world(&self, version: i64) -> Option<Arc<crate::egress::World>> {
+        self.world
+            .lock()
+            .expect("not poisoned")
+            .as_ref()
+            .and_then(|c| c.at(version))
+    }
+
+    /// Keeps a World read, unless one of a newer version is kept.
+    pub fn keep_world(&self, c: crate::egress::Cached) {
+        let mut kept = self.world.lock().expect("not poisoned");
+        if kept.as_ref().is_none_or(|k| k.version() <= c.version()) {
+            *kept = Some(c);
+        }
+    }
+}
+
+/// What a commit wakes, in this process (another towa-api on the database finds it at its next
+/// look: every waiter also looks again after a while). Two sets of waiters: what reads events
+/// (event streams, webhooks, logins), and the node loops, which have work only when what a node
+/// is to be told may have changed.
+#[derive(Default)]
+pub struct Wake {
+    events: tokio::sync::Notify,
+    nodes: tokio::sync::Notify,
+}
+
+impl Wake {
+    /// After a commit that may change what a node is to be told (a desired state, an image to
+    /// import or delete, the egress configuration), and may have written events: wakes both.
+    /// The API's writes call this.
+    pub fn notify_waiters(&self) {
+        self.events.notify_waiters();
+        self.nodes.notify_waiters();
+    }
+
+    /// After a commit that wrote events and nothing a node is to be told (what a node reported,
+    /// a delivery's end): wakes only what reads events.
+    pub fn appended(&self) {
+        self.events.notify_waiters();
+    }
+
+    /// Resolves at the next commit that wrote events (`notify_waiters` or `appended`).
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.events.notified()
+    }
+
+    /// Resolves at the next commit that may change what a node is to be told.
+    pub fn node_work(&self) -> tokio::sync::futures::Notified<'_> {
+        self.nodes.notified()
+    }
 }
 
 pub type Tx<'a> = sqlx::Transaction<'a, sqlx::Any>;
@@ -408,7 +467,35 @@ ALTER TABLE images ADD COLUMN user_override TEXT;
     r#"
 ALTER TABLE machines ADD COLUMN hostname TEXT;
 "#,
+    // One node, one row (docs/design/api.md, "ノード"): two rows on one node would each send it
+    // the egress configuration of their machines only. A database that has two already keeps
+    // the older row's node ID; the newer row learns it again at its next hello, and is refused.
+    r#"
+UPDATE nodes SET node_id = NULL WHERE node_id IS NOT NULL AND EXISTS (
+    SELECT 1 FROM nodes o WHERE o.node_id = nodes.node_id
+    AND (o.created_ms < nodes.created_ms OR (o.created_ms = nodes.created_ms AND o.id < nodes.id))
+);
+CREATE UNIQUE INDEX nodes_node_id ON nodes (node_id);
+"#,
+    // Indexes for what the control loop, the workers and towa-broker look up often. A partial
+    // index only where the queries write its condition as it is (a literal flag, IS NOT NULL):
+    // SQLite uses one only then, and not for a bound value.
+    r#"
+CREATE INDEX images_node ON images (node, state);
+CREATE INDEX grants_unapplied ON grants (machine) WHERE applied = 0;
+CREATE INDEX grants_ending ON grants (expires_ms) WHERE ended = 0;
+CREATE INDEX credentials_ref ON credentials (source, ref);
+CREATE INDEX credentials_machine ON credentials (machine);
+CREATE INDEX members_principal ON members (principal);
+CREATE INDEX tokens_holder ON tokens (holder);
+CREATE INDEX operations_project ON operations (project, created_ms);
+CREATE INDEX machines_idle ON machines (desired, phase) WHERE idle_suspend_ms IS NOT NULL;
+CREATE INDEX machines_network ON machines (network, forgotten);
+"#,
 ];
+
+/// The PostgreSQL advisory lock that migrations hold (any number of its own: "towa" in ASCII).
+const MIGRATE_LOCK: i64 = 0x746f_7761;
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -452,8 +539,18 @@ impl Db {
         opts = match backend {
             Backend::Sqlite => opts.max_connections(1).after_connect(|conn, _| {
                 Box::pin(async move {
-                    // Another process (towa-api bootstrap) may hold the file.
+                    // Another process (towa-api bootstrap, towa-broker) may hold the file.
                     sqlx::query("PRAGMA busy_timeout = 10000")
+                        .execute(&mut *conn)
+                        .await?;
+                    // towa-broker reads while towa-api writes: with a write-ahead log, neither
+                    // waits for the other. Kept in the file; the database must be on a local
+                    // filesystem (the log's index is shared memory). Each commit still waits
+                    // for the disk (FULL, not WAL's usual NORMAL): a commit told is kept.
+                    sqlx::query("PRAGMA journal_mode = WAL")
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("PRAGMA synchronous = FULL")
                         .execute(&mut *conn)
                         .await?;
                     Ok(())
@@ -465,7 +562,8 @@ impl Db {
         let db = Db {
             pool,
             backend,
-            events: Arc::new(tokio::sync::Notify::new()),
+            events: Arc::new(Wake::default()),
+            world: Arc::default(),
         };
         if let Some(version) = migrate {
             db.migrate(version).await?;
@@ -487,10 +585,19 @@ impl Db {
     }
 
     async fn migrate(&self, version: usize) -> anyhow::Result<()> {
-        sqlx::raw_sql("CREATE TABLE IF NOT EXISTS schema_version (version BIGINT NOT NULL)")
-            .execute(&self.pool)
-            .await?;
         let mut tx = self.pool.begin().await?;
+        if self.backend == Backend::Postgres {
+            // Of several towa-api starting at once on one database, one migrates and the others
+            // wait for its commit and find nothing left to do. Taken first: even CREATE TABLE IF
+            // NOT EXISTS fails when two run it at once. Released at the transaction's end.
+            sqlx::query("SELECT 1 FROM pg_advisory_xact_lock($1)")
+                .bind(MIGRATE_LOCK)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::raw_sql("CREATE TABLE IF NOT EXISTS schema_version (version BIGINT NOT NULL)")
+            .execute(&mut *tx)
+            .await?;
         let current: i64 = sqlx::query("SELECT COUNT(*) FROM schema_version")
             .fetch_one(&mut *tx)
             .await?

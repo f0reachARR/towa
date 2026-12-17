@@ -286,7 +286,10 @@ async fn hold(
     id: &str,
     change: &Change,
 ) -> ApiResult<Option<Current>> {
-    if change.desired == Some(Desired::Deleted) && holds_credentials(tx, id).await? {
+    // A deletion revokes the tokens of the machine and of every machine below it, and with
+    // them their Credentials: the egress version first, always (deletions are rare; a check
+    // of the whole line would cost more than the push it saves).
+    if change.desired == Some(Desired::Deleted) {
         crate::egress::bump(tx).await?;
     }
     hold_operated(tx, caller, id, change.by_delete).await?;
@@ -347,17 +350,6 @@ async fn not_changed(tx: &mut Tx<'_>, id: &str) -> ApiResult<ApiError> {
         Kind::GenerationMismatch,
         "the machine changed meanwhile; retry",
     ))
-}
-
-/// Whether Credentials of the machine (its own token's) are still in effect.
-async fn holds_credentials(tx: &mut Tx<'_>, id: &str) -> ApiResult<bool> {
-    Ok(
-        sqlx::query("SELECT 1 FROM credentials WHERE machine = $1 AND revoked = 0")
-            .bind(id)
-            .fetch_optional(&mut **tx)
-            .await?
-            .is_some(),
-    )
 }
 
 /// Its own token goes with it, and with the token what it could reach (ADR 6); so do the

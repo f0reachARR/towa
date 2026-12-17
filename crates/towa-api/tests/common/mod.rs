@@ -24,6 +24,11 @@ pub async fn dbs() -> Vec<(&'static str, Db, tempfile::TempDir)> {
 }
 
 pub async fn fresh_pg() -> Db {
+    Db::connect(&empty_pg().await).await.unwrap()
+}
+
+/// The URL of a new PostgreSQL database without any schema (for the tests of a migration).
+pub async fn empty_pg() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     sqlx::any::install_default_drivers();
@@ -45,6 +50,6 @@ pub async fn fresh_pg() -> Db {
         .execute(&admin)
         .await
         .unwrap();
-    Db::connect(&format!("{server}/{name}")).await.unwrap()
+    format!("{server}/{name}")
 }
 pub mod stack;

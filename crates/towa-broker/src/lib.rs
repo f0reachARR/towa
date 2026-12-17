@@ -73,7 +73,7 @@ impl BrokerService for Service {
             })?;
         let answer = match out {
             Resolved::Value { fields, expires_ms } => {
-                tracing::info!(credential = %t.r#ref, machine = %t.client, "resolved");
+                tracing::debug!(credential = %t.r#ref, machine = %t.client, "resolved");
                 Resolution {
                     value: Some(Value {
                         fields: fields.into_iter().collect(),

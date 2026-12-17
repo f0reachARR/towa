@@ -120,6 +120,18 @@ pub fn check(w: &World, id: &str, c: &Credential, client: &str, m: &Machine) -> 
 /// The columns `credential` reads, in its order.
 pub(crate) const CREDENTIAL_COLUMNS: &str = "owner, project, source, ref, slot, revoked, machine";
 
+/// The columns `egress_machine` reads, in its order.
+pub(crate) const MACHINE_COLUMNS: &str = "node, project, egress_principal, egress, shared_with";
+
+/// `columns` (one of the lists above), each of table `alias`.
+fn of(alias: &str, columns: &str) -> String {
+    columns
+        .split(", ")
+        .map(|c| format!("{alias}.{c}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// A Credential from a row of `CREDENTIAL_COLUMNS`, from column `at` on.
 pub(crate) fn credential(r: &sqlx::any::AnyRow, at: usize) -> Credential {
     Credential {
@@ -131,6 +143,28 @@ pub(crate) fn credential(r: &sqlx::any::AnyRow, at: usize) -> Credential {
         revoked: r.get::<i64, _>(at + 5) != 0,
         machine: r.get(at + 6),
     }
+}
+
+/// A machine with egress from a row of `MACHINE_COLUMNS`, from column `at` on; an error when
+/// its egress field does not read.
+pub(crate) fn egress_machine(
+    r: &sqlx::any::AnyRow,
+    at: usize,
+) -> Result<Machine, serde_json::Error> {
+    let fields: Option<String> = r.get(at + 3);
+    let fields: Fields = fields
+        .map(|f| serde_json::from_str(&f))
+        .transpose()?
+        .unwrap_or_default();
+    let shared_with: String = r.get(at + 4);
+    Ok(Machine {
+        node: r.get(at),
+        project: r.get(at + 1),
+        principal: r.get(at + 2),
+        shared: crate::sharing::shared(&shared_with),
+        shared_with: crate::sharing::canonical(&shared_with),
+        fields,
+    })
 }
 
 /// A machine with egress, not forgotten, as `check` reads it.
@@ -146,10 +180,9 @@ pub(crate) async fn machine(
     conn: &mut sqlx::AnyConnection,
     client: &str,
 ) -> Result<Found, sqlx::Error> {
-    let Some(m) = sqlx::query(
-        "SELECT node, project, egress_principal, egress, shared_with FROM machines \
-         WHERE id = $1 AND network = $2 AND forgotten = 0",
-    )
+    let Some(m) = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {MACHINE_COLUMNS} FROM machines WHERE id = $1 AND network = $2 AND forgotten = 0"
+    )))
     .bind(client)
     .bind(Network::Egress.as_str())
     .fetch_optional(&mut *conn)
@@ -157,24 +190,16 @@ pub(crate) async fn machine(
     else {
         return Ok(Found::Missing);
     };
-    let fields: Option<String> = m.get(3);
-    let fields: Fields = match fields.map(|f| serde_json::from_str(&f)).transpose() {
-        Ok(f) => f.unwrap_or_default(),
-        Err(_) => return Ok(Found::Unreadable),
-    };
-    Ok(Found::Machine(Machine {
-        node: m.get(0),
-        project: m.get(1),
-        principal: m.get(2),
-        shared: crate::sharing::shared(&m.get::<String, _>(4)),
-        shared_with: crate::sharing::canonical(&m.get::<String, _>(4)),
-        fields,
-    }))
+    Ok(match egress_machine(&m, 0) {
+        Ok(m) => Found::Machine(m),
+        Err(_) => Found::Unreadable,
+    })
 }
 
 /// The value of Credential `reference` for kanata's client `client` (a machine ID), if that
 /// machine may use it now: checked on every call, so that a wrong configuration on a node
-/// still gives no machine a value bound to another.
+/// still gives no machine a value bound to another. Two reads: the Credential with its owner's
+/// standing, its value and the machine, then the slot's ruleset.
 pub async fn resolve(
     db: &Db,
     broker: &Broker,
@@ -183,25 +208,42 @@ pub async fn resolve(
 ) -> Result<Resolved, sqlx::Error> {
     use Resolved::Refused;
     let mut conn = db.pool.acquire().await?;
-    let Some(c) = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT {CREDENTIAL_COLUMNS} FROM credentials WHERE id = $1"
+    // The value and its expiry in one read: a refresh writes both in one transaction.
+    let Some(r) = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {}, p.operator, p.disabled, v.sealed, l.access_expires_ms, {}, \
+         CAST(CASE WHEN EXISTS (SELECT 1 FROM members mb WHERE mb.project = m.project AND mb.principal = c.owner) \
+         THEN 1 ELSE 0 END AS BIGINT) \
+         FROM credentials c \
+         LEFT JOIN principals p ON p.id = c.owner \
+         LEFT JOIN credential_values v ON v.credential = c.id \
+         LEFT JOIN credential_logins l ON l.credential = c.id \
+         LEFT JOIN machines m ON m.id = $2 AND m.network = $3 AND m.forgotten = 0 \
+         WHERE c.id = $1",
+        of("c", CREDENTIAL_COLUMNS),
+        of("m", MACHINE_COLUMNS),
     )))
     .bind(reference)
+    .bind(client)
+    .bind(Network::Egress.as_str())
     .fetch_optional(&mut *conn)
     .await?
     else {
         return Ok(Refused(Refusal::NoSuchCredential));
     };
-    let c = credential(&c, 0);
+    let c = credential(&r, 0);
     if c.source != broker.source || c.reference != reference {
         return Ok(Refused(Refusal::NotHeldHere));
     }
-    let m = match machine(&mut conn, client).await? {
-        Found::Machine(m) => m,
-        Found::Missing => return Ok(Refused(Refusal::NoSuchMachine)),
-        Found::Unreadable => return Ok(Refused(Refusal::NotBound)),
+    if r.get::<Option<String>, _>(11).is_none() {
+        return Ok(Refused(Refusal::NoSuchMachine));
+    }
+    let Ok(m) = egress_machine(&r, 11) else {
+        return Ok(Refused(Refusal::NotBound));
     };
-    let w = owner_world(&mut conn, &c, &m).await?;
+    let standing = r
+        .get::<Option<i64>, _>(7)
+        .map(|op| (op != 0, r.get::<Option<i64>, _>(8).unwrap_or(0) != 0));
+    let w = standing_world(&c, &m, standing, r.get::<i64, _>(16) != 0);
     if let Err(d) = check(&w, reference, &c, client, &m) {
         return Ok(Refused(d.refusal()));
     }
@@ -211,22 +253,14 @@ pub async fn resolve(
         Some(f) if !f.is_empty() => f,
         _ => return Ok(Refused(Refusal::NotInjected)),
     };
-    // The value and its expiry in one read: a refresh writes both in one transaction.
-    let Some(sealed) = sqlx::query(
-        "SELECT v.sealed, l.access_expires_ms FROM credential_values v \
-         LEFT JOIN credential_logins l ON l.credential = v.credential WHERE v.credential = $1",
-    )
-    .bind(reference)
-    .fetch_optional(&mut *conn)
-    .await?
-    else {
+    let Some(sealed) = r.get::<Option<String>, _>(9) else {
         return Ok(Refused(Refusal::NoValue));
     };
-    let expires_ms: Option<i64> = sealed.get(1);
+    let expires_ms: Option<i64> = r.get(10);
     if expires_ms.is_some_and(|e| crate::db::now_ms() >= e) {
         return Ok(Refused(Refusal::LoginExpired));
     }
-    let Ok(plain) = broker.vault.open(reference, &sealed.get::<String, _>(0)) else {
+    let Ok(plain) = broker.vault.open(reference, &sealed) else {
         return Ok(Refused(Refusal::Unreadable));
     };
     let Ok(fields) = serde_json::from_slice::<BTreeMap<String, String>>(&plain) else {
@@ -248,31 +282,46 @@ pub(crate) async fn owner_world(
     c: &Credential,
     m: &Machine,
 ) -> Result<World, sqlx::Error> {
-    let mut w = World::default();
-    if let Some(p) = sqlx::query("SELECT operator, disabled FROM principals WHERE id = $1")
+    let standing = sqlx::query("SELECT operator, disabled FROM principals WHERE id = $1")
         .bind(&c.owner)
         .fetch_optional(&mut *conn)
         .await?
-    {
-        if p.get::<i64, _>(0) != 0 {
-            w.operators.insert(c.owner.clone());
-        }
-        if p.get::<i64, _>(1) != 0 {
-            w.disabled.insert(c.owner.clone());
-        }
-    } else {
-        w.disabled.insert(c.owner.clone());
-    }
-    if sqlx::query("SELECT 1 FROM members WHERE project = $1 AND principal = $2")
+        .map(|p| (p.get::<i64, _>(0) != 0, p.get::<i64, _>(1) != 0));
+    let member = sqlx::query("SELECT 1 FROM members WHERE project = $1 AND principal = $2")
         .bind(&m.project)
         .bind(&c.owner)
         .fetch_optional(&mut *conn)
         .await?
-        .is_some()
-    {
+        .is_some();
+    Ok(standing_world(c, m, standing, member))
+}
+
+/// The World `usable` needs of a Credential's owner: `standing` (operator, disabled), none
+/// when the owner is gone (as disabled), and whether they are in the machine's project.
+fn standing_world(
+    c: &Credential,
+    m: &Machine,
+    standing: Option<(bool, bool)>,
+    member: bool,
+) -> World {
+    let mut w = World::default();
+    match standing {
+        Some((operator, disabled)) => {
+            if operator {
+                w.operators.insert(c.owner.clone());
+            }
+            if disabled {
+                w.disabled.insert(c.owner.clone());
+            }
+        }
+        None => {
+            w.disabled.insert(c.owner.clone());
+        }
+    }
+    if member {
         w.members.insert((m.project.clone(), c.owner.clone()));
     }
-    Ok(w)
+    w
 }
 
 /// The fields of `<ruleset>.<slot>` that the ruleset's inject rules write (`value` for a

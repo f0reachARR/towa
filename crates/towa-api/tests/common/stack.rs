@@ -68,6 +68,8 @@ pub struct TestNode {
     pub addr: SocketAddr,
     /// The most machines it takes.
     pub machines: u32,
+    /// How long finished operations stay in its `GetState` (set before `up`).
+    pub operation_retention: Duration,
     /// kanata in memory, when the node has egress.
     pub kanata: Option<Arc<towa_node::egress::fake::FakeKanata>>,
     rt: Option<tokio::runtime::Runtime>,
@@ -93,6 +95,7 @@ impl TestNode {
             images: Arc::new(FakeImages::new()),
             addr,
             machines: 64,
+            operation_retention: Duration::from_secs(3600),
             kanata,
             rt: None,
         };
@@ -114,6 +117,7 @@ impl TestNode {
                 disk_bytes: 1024 * 1024 * MIB as u64,
                 machines: self.machines,
             },
+            operation_retention: self.operation_retention,
             ..NodeConfig::default()
         };
         let (runtime, images, dir, addr, kanata) = (

@@ -210,10 +210,54 @@ async fn post(http: &reqwest::Client, url: &str, form: &[(&str, &str)]) -> Answe
         Err(e) => return Answer::Transient(format!("{:#}", e.without_url())),
     };
     let status = r.status().as_u16();
-    match r.bytes().await {
+    match bounded_body(r).await {
         Ok(b) => classify(status, &b),
-        Err(e) => Answer::Transient(format!("{:#}", e.without_url())),
+        Err(e) => Answer::Transient(e),
     }
+}
+
+/// The longest answer read: an OAuth answer is a few hundred bytes.
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// The answer's body, read only up to `MAX_BODY_BYTES`: an endpoint (or what answers in its
+/// place) sending more is not read into memory.
+async fn bounded_body(mut r: reqwest::Response) -> Result<Vec<u8>, String> {
+    let too_large = || format!("an answer larger than {MAX_BODY_BYTES} bytes");
+    if r.content_length()
+        .is_some_and(|n| n > MAX_BODY_BYTES as u64)
+    {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = r
+        .chunk()
+        .await
+        .map_err(|e| format!("{:#}", e.without_url()))?
+    {
+        if body.len() + chunk.len() > MAX_BODY_BYTES {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Whether a `verification_uri` may be shown to the user, who opens it and types the code
+/// there: https, or http to this host's loopback only (a fake server in the tests).
+fn shown_uri(uri: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(uri) else {
+        return false;
+    };
+    let loopback = match u.host() {
+        Some(url::Host::Ipv4(a)) => a.is_loopback(),
+        Some(url::Host::Ipv6(a)) => a.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    u.host().is_some()
+        && u.username().is_empty()
+        && u.password().is_none()
+        && (u.scheme() == "https" || (u.scheme() == "http" && loopback))
 }
 
 fn tokens(v: &Value) -> Answer<Tokens> {
@@ -250,6 +294,10 @@ pub async fn device_code(http: &reqwest::Client, app: &App) -> Answer<DeviceCode
     ) else {
         return Answer::Transient("an answer without a device code".into());
     };
+    if !shown_uri(&verification_uri) {
+        // Shown to the user to open: not a page anyone on the way could change.
+        return Answer::Transient("a verification_uri that is not https".into());
+    }
     Answer::Ok(DeviceCode {
         device_code,
         user_code,
@@ -384,5 +432,48 @@ mod tests {
         };
         assert!(check_endpoint(&open, "http://127.0.0.1:9/login/device/code").is_ok());
         assert!(check_endpoint(&open, "file:///etc/passwd").is_err());
+    }
+
+    /// An endpoint that sends more than an answer is cut off at the bound, with or without a
+    /// length told first.
+    #[tokio::test]
+    async fn a_large_answer_is_not_read_whole() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            for told in [true, false] {
+                let (mut c, _) = l.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf).await;
+                let body = vec![b' '; MAX_BODY_BYTES * 4];
+                let head = if told {
+                    format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len())
+                } else {
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n".to_owned()
+                };
+                let _ = c.write_all(head.as_bytes()).await;
+                let _ = c.write_all(&body).await;
+            }
+        });
+        let http = client(&Settings::default());
+        for _ in 0..2 {
+            match post(&http, &url, &[("a", "b")]).await {
+                Answer::Transient(e) => assert!(e.contains("larger than"), "{e}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn verification_uris_are_https_or_loopback() {
+        assert!(shown_uri("https://github.com/login/device"));
+        assert!(shown_uri("http://127.0.0.1:9/login/device"));
+        assert!(shown_uri("http://[::1]:9/login/device"));
+        assert!(shown_uri("http://localhost:9/login/device"));
+        assert!(!shown_uri("http://github.com/login/device"));
+        assert!(!shown_uri("javascript:alert(1)"));
+        assert!(!shown_uri("https://u:p@github.com/"));
+        assert!(!shown_uri("not a url"));
     }
 }

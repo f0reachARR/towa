@@ -6,6 +6,7 @@
 //! calls nodes; API handlers write the database and wake the loop.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -24,9 +25,11 @@ use crate::states;
 mod denials;
 mod egress;
 mod images;
+mod lineage;
 mod machines;
 
 pub use egress::grants_expired;
+pub use lineage::delete_orphans;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -53,54 +56,75 @@ pub fn spawn(db: Db, cfg: Config) -> tokio::task::JoinHandle<()> {
         // Aborting this task aborts the node loops too.
         let mut loops = Loops(HashMap::new());
         let loops = &mut loops.0;
+        // Each node's connection, as its session has it now: the denials share it.
+        let mut channels: HashMap<String, NodeChannel> = HashMap::new();
         loop {
-            match sqlx::query("SELECT id FROM nodes")
+            let rows = sqlx::query("SELECT id FROM nodes")
                 .fetch_all(&db.pool)
-                .await
-            {
-                Ok(rows) => {
-                    for r in rows {
-                        let id: String = r.get(0);
-                        let alive = loops.get(&id).is_some_and(|h| !h.is_finished());
-                        if !alive {
-                            let (db, cfg, node) = (db.clone(), cfg.clone(), id.clone());
-                            loops.insert(id.clone(), tokio::spawn(node_loop(db, cfg, node)));
-                        }
-                        // kanata's denials, read apart from the session (a long poll).
-                        let key = format!("{id}/denials");
-                        let alive = loops.get(&key).is_some_and(|h| !h.is_finished());
-                        if !alive {
-                            let (db, cfg) = (db.clone(), cfg.clone());
-                            loops.insert(key, tokio::spawn(denials::denials_loop(db, cfg, id)));
-                        }
-                    }
-                }
-                Err(e) => tracing::warn!(error = %e, "listing nodes"),
+                .await;
+            for r in logged("listing nodes", rows.map_err(Into::into)).unwrap_or_default() {
+                let id: String = r.get(0);
+                let ch = channels
+                    .entry(id.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::watch::channel(None).0))
+                    .clone();
+                let (d, c, n) = (db.clone(), cfg.clone(), id.clone());
+                let rx = ch.subscribe();
+                ensure(loops, id.clone(), || node_loop(d, c, n, ch));
+                // kanata's denials, read apart from the session (a long poll).
+                let (d, c) = (db.clone(), cfg.clone());
+                ensure(loops, format!("{id}/denials"), || {
+                    denials::denials_loop(d, c, id, rx)
+                });
             }
-            let idle_alive = loops.get("idle").is_some_and(|h| !h.is_finished());
-            if !idle_alive {
-                let (db, cfg) = (db.clone(), cfg.clone());
-                loops.insert("idle".into(), tokio::spawn(idle_loop(db, cfg)));
-            }
+            let (d, c) = (db.clone(), cfg.clone());
+            ensure(loops, "idle".into(), || idle_loop(d, c));
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     })
 }
 
+/// A node's connection while its session has one (none between sessions).
+type NodeChannel = Arc<tokio::sync::watch::Sender<Option<Channel>>>;
+
+/// Starts the loop under `key` unless it runs.
+fn ensure<F>(
+    loops: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+    key: String,
+    f: impl FnOnce() -> F,
+) where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if !loops.get(&key).is_some_and(|h| !h.is_finished()) {
+        loops.insert(key, tokio::spawn(f()));
+    }
+}
+
 /// Suspends machines left idle (ADR 3): running, with `idle_suspend_secs`, no lease running,
 /// and nothing for that long since the later of the last start, connect or lease release
 /// (`active_ms`) and the last lease's end. Each in its own transaction, under the same
-/// conditions it was picked by: a lease taken or a change made meanwhile wins.
+/// conditions it was picked by: a lease taken or a change made meanwhile wins. Also tells the
+/// grants that expired, and deletes the machines whose parent was deleted (across nodes: a
+/// parent and its child may be on two).
 async fn idle_loop(db: Db, cfg: Config) {
     loop {
-        if let Err(e) = suspend_idle(&db).await {
-            tracing::warn!(error = %e, "suspending idle machines");
-        }
-        if let Err(e) = grants_expired(&db).await {
-            tracing::warn!(error = %e, "grants that expired");
+        logged("suspending idle machines", suspend_idle(&db).await);
+        logged("grants that expired", grants_expired(&db).await);
+        if logged(
+            "machines whose parent was deleted",
+            delete_orphans(&db).await,
+        )
+        .unwrap_or(0)
+            > 0
+        {
+            db.events.notify_waiters();
         }
         tokio::time::sleep(cfg.resync).await;
     }
+}
+
+fn logged<T>(what: &str, r: anyhow::Result<T>) -> Option<T> {
+    r.inspect_err(|e| tracing::warn!(error = %e, "{what}")).ok()
 }
 
 /// The idle condition on `machines` at `$1` (now), with `$2` the desired state and `$3` the
@@ -120,7 +144,8 @@ macro_rules! idle {
 pub async fn suspend_idle(db: &Db) -> anyhow::Result<usize> {
     let now = now_ms();
     let rows = sqlx::query(concat!(
-        "SELECT machines.id, machines.project, machines.generation, machines.idle_suspend_ms FROM machines WHERE ",
+        "SELECT machines.id, machines.project, machines.generation, machines.idle_suspend_ms, \
+         machines.runtime_class, nodes.hello FROM machines JOIN nodes ON nodes.id = machines.node WHERE ",
         idle!()
     ))
     .bind(now)
@@ -132,6 +157,13 @@ pub async fn suspend_idle(db: &Db) -> anyhow::Result<usize> {
     for r in rows {
         let (id, project, generation, idle): (String, String, i64, i64) =
             (r.get(0), r.get(1), r.get(2), r.get(3));
+        // As the API checks a suspend asked for: a node that went back to a version (or a class)
+        // without suspend would stop the machine and lose what ran in it. It runs on instead.
+        let hello = crate::hello::Hello::parse(r.get::<Option<String>, _>(5).as_deref());
+        if !hello.suspends(&r.get::<String, _>(4)) {
+            tracing::debug!(machine = %id, "idle, but its node no longer suspends its class");
+            continue;
+        }
         let mut tx = db.begin().await?;
         let n = sqlx::query(concat!(
             "UPDATE machines SET desired = $4, generation = generation + 1, updated_ms = $1 \
@@ -185,15 +217,16 @@ impl Drop for Loops {
     }
 }
 
-async fn node_loop(db: Db, cfg: Config, node: String) {
+async fn node_loop(db: Db, cfg: Config, node: String, channel: NodeChannel) {
     let mut backoff = Duration::from_millis(500);
     loop {
         let started = tokio::time::Instant::now();
         // Every end is logged the same way, a clean one included.
-        match session(&db, &cfg, &node).await {
+        match session(&db, &cfg, &node, &channel).await {
             Err(e) => tracing::warn!(node, error = %e, "node session ended"),
             Ok(()) => tracing::warn!(node, error = "the stream closed", "node session ended"),
         }
+        channel.send_replace(None);
         if started.elapsed() > Duration::from_secs(30) {
             backoff = Duration::from_millis(500);
         }
@@ -254,7 +287,7 @@ impl View {
     }
 }
 
-async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
+async fn session(db: &Db, cfg: &Config, node: &str, shared: &NodeChannel) -> anyhow::Result<()> {
     let row = sqlx::query("SELECT endpoint, node_id FROM nodes WHERE id = $1")
         .bind(node)
         .fetch_optional(&db.pool)
@@ -280,6 +313,8 @@ async fn session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
         .into_inner();
     check_node(db, cfg, node, recorded.as_deref(), &hello).await?;
     record_hello(db, node, recorded.is_none(), &hello).await?;
+    // The right node: the denials may read from it now, on this connection.
+    shared.send_replace(Some(channel.clone()));
 
     let state = client.get_state(GetStateRequest {}).await?.into_inner();
     let mut view = View::from_state(state);
@@ -297,26 +332,57 @@ async fn check_node(
     recorded: Option<&str>,
     hello: &HelloResponse,
 ) -> anyhow::Result<()> {
-    match recorded {
-        Some(id) if *id != hello.node_id => {
-            let mut tx = db.begin().await?;
-            emit(
-                &mut tx,
-                None,
-                EventKind::NodeMismatch,
-                node,
-                json!({"expected": id, "answered": hello.node_id}),
-                &Actor::default(),
-            )
-            .await?;
-            tx.commit().await?;
-            db.events.notify_waiters();
-            // Not again at once.
-            tokio::time::sleep(cfg.max_backoff).await;
-            anyhow::bail!("node {node} answered as {}, not {id}", hello.node_id);
-        }
-        _ => Ok(()),
+    if let Some(id) = recorded
+        && *id != hello.node_id
+    {
+        mismatch(
+            db,
+            cfg,
+            node,
+            json!({"expected": id, "answered": hello.node_id}),
+        )
+        .await?;
+        anyhow::bail!("node {node} answered as {}, not {id}", hello.node_id);
     }
+    // Registered twice (two addresses of one node): the other row has it, this one gets nothing.
+    let other: Option<String> = sqlx::query("SELECT id FROM nodes WHERE node_id = $1 AND id <> $2")
+        .bind(&hello.node_id)
+        .bind(node)
+        .fetch_optional(&db.pool)
+        .await?
+        .map(|r| r.get(0));
+    if let Some(other) = other {
+        mismatch(
+            db,
+            cfg,
+            node,
+            json!({"expected": recorded, "answered": hello.node_id, "registered_as": other}),
+        )
+        .await?;
+        anyhow::bail!(
+            "node {node} answered as {}, which is node {other}",
+            hello.node_id
+        );
+    }
+    Ok(())
+}
+
+/// `node.mismatch`, then a wait: not again at once.
+async fn mismatch(db: &Db, cfg: &Config, node: &str, data: Value) -> anyhow::Result<()> {
+    let mut tx = db.begin().await?;
+    emit(
+        &mut tx,
+        None,
+        EventKind::NodeMismatch,
+        node,
+        data,
+        &Actor::default(),
+    )
+    .await?;
+    tx.commit().await?;
+    db.events.appended();
+    tokio::time::sleep(cfg.max_backoff).await;
+    Ok(())
 }
 
 /// Keeps what the node said of itself; the node is registered at its first answer.
@@ -357,7 +423,7 @@ async fn record_hello(
         .await?;
     }
     tx.commit().await?;
-    db.events.notify_waiters();
+    db.events.appended();
     Ok(())
 }
 
@@ -379,8 +445,9 @@ async fn follow(
     let mut tick = tokio::time::interval(cfg.resync);
     tick.tick().await;
     // Registered before each step, so a commit during the step wakes the
-    // next one (notify_waiters keeps no permit).
-    let mut woken = std::pin::pin!(db.events.notified());
+    // next one (notify_waiters keeps no permit). Only commits that may change what a node is to
+    // be told: not the events of the loops' own writes.
+    let mut woken = std::pin::pin!(db.events.node_work());
     woken.as_mut().enable();
     loop {
         tokio::select! {
@@ -397,7 +464,7 @@ async fn follow(
             _ = tick.tick() => {}
             _ = woken.as_mut() => {}
         }
-        woken.set(db.events.notified());
+        woken.set(db.events.node_work());
         woken.as_mut().enable();
         step(db, node, client, &mut view).await?;
     }
@@ -432,7 +499,7 @@ async fn report_unknown(db: &Db, node: &str, view: &View) -> anyhow::Result<()> 
             .await?;
         }
         tx.commit().await?;
-        db.events.notify_waiters();
+        db.events.appended();
     }
     Ok(())
 }
@@ -482,7 +549,32 @@ async fn step(
     client: &mut NodeClient<Channel>,
     view: &mut View,
 ) -> anyhow::Result<()> {
-    egress::sync(db, node, client, view).await?;
-    machines::sync(db, node, client, view).await?;
-    images::sync(db, node, client, view).await
+    let mut woke = Woke::default();
+    let r = async {
+        egress::sync(db, node, client, view, &mut woke).await?;
+        machines::sync(db, node, client, view, &mut woke).await?;
+        images::sync(db, node, client, view, &mut woke).await
+    }
+    .await;
+    woke.wake(db);
+    r
+}
+
+/// What a step's commits call for, woken once at its end.
+#[derive(Default)]
+struct Woke {
+    /// Events were written.
+    events: bool,
+    /// What other nodes are to be told changed too (the egress configuration).
+    nodes: bool,
+}
+
+impl Woke {
+    fn wake(&self, db: &Db) {
+        if self.nodes {
+            db.events.notify_waiters();
+        } else if self.events {
+            db.events.appended();
+        }
+    }
 }

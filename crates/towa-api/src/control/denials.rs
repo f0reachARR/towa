@@ -1,17 +1,17 @@
 //! kanata's denials read from the nodes into events.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use sqlx::Row;
-use tonic::transport::Endpoint;
-use towa_node_proto::v1::ReadDenialsRequest;
+use tonic::transport::Channel;
 use towa_node_proto::v1::node_client::NodeClient;
+use towa_node_proto::v1::{HelloRequest, ReadDenialsRequest};
 
 use super::Config;
 use crate::db::{Db, Tx, now_ms};
-use crate::events::{Actor, EventKind, emit};
+use crate::events::{EventKind, Pending, emit_all};
 
 /// A denial is written as an event once per subject (a machine, or the node), destination,
 /// port and reason in this time; repeats in it are counted in `egress.denials_suppressed`, so
@@ -31,11 +31,21 @@ const GRANTABLE_REASON: &str = "not-allowed";
 const DENIALS_WAIT_SECS: u32 = 20;
 
 /// Reads kanata's denials from a node into events (docs/design/egress.md, "拒否のイベント"),
-/// apart from the session: a read waits for records.
-pub(super) async fn denials_loop(db: Db, cfg: Config, node: String) {
+/// apart from the session (a read waits for records), on the session's connection while it has
+/// one (`channel`): none between sessions, nor before the node is known to be the right one.
+pub(super) async fn denials_loop(
+    db: Db,
+    cfg: Config,
+    node: String,
+    mut channel: tokio::sync::watch::Receiver<Option<Channel>>,
+) {
     let mut backoff = Duration::from_millis(500);
     loop {
-        match denials_session(&db, &cfg, &node).await {
+        let Ok(ch) = channel.wait_for(Option::is_some).await.map(|c| c.clone()) else {
+            return;
+        };
+        let Some(ch) = ch else { continue };
+        match denials_session(&db, &cfg, &node, ch, &mut channel).await {
             Ok(()) => backoff = Duration::from_millis(500),
             Err(e) => {
                 tracing::debug!(node, error = %e, "reading denials");
@@ -56,22 +66,37 @@ fn node_has_egress(hello: Option<String>) -> bool {
         })
 }
 
-async fn denials_session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()> {
-    let row = sqlx::query("SELECT endpoint, hello FROM nodes WHERE id = $1")
+async fn denials_session(
+    db: &Db,
+    cfg: &Config,
+    node: &str,
+    channel: Channel,
+    session: &mut tokio::sync::watch::Receiver<Option<Channel>>,
+) -> anyhow::Result<()> {
+    let row = sqlx::query("SELECT hello, node_id FROM nodes WHERE id = $1")
         .bind(node)
         .fetch_optional(&db.pool)
         .await?
         .ok_or_else(|| anyhow::anyhow!("the node was removed"))?;
-    if !node_has_egress(row.get(1)) {
+    let (hello, recorded): (Option<String>, Option<String>) = (row.get(0), row.get(1));
+    if !node_has_egress(hello) {
         tokio::time::sleep(cfg.resync.max(Duration::from_secs(1))).await;
         return Ok(());
     }
-    let channel = Endpoint::from_shared(row.get::<String, _>(0))?
-        .connect_timeout(cfg.connect_timeout)
-        .timeout(Duration::from_secs(30))
-        .connect()
-        .await?;
     let mut client = NodeClient::new(channel);
+    // The connection reconnects by itself, to whatever answers at the address now: after an
+    // error, the session may not have noticed yet. The node checked again, as the session does,
+    // so that another node's store does not reset this one's cursor.
+    let answered = client
+        .hello(HelloRequest {
+            capabilities: vec![],
+        })
+        .await?
+        .into_inner()
+        .node_id;
+    if recorded.as_deref() != Some(answered.as_str()) {
+        anyhow::bail!("the node answered as {answered}");
+    }
     loop {
         let cur =
             sqlx::query("SELECT denials_store, denials_after, hello FROM nodes WHERE id = $1")
@@ -91,6 +116,11 @@ async fn denials_session(db: &Db, cfg: &Config, node: &str) -> anyhow::Result<()
             })
             .await?
             .into_inner();
+        // The session ended or began again meanwhile: the connection may lead to another node
+        // now (the session checks it is the right one; this does not). Its next connection.
+        if session.has_changed().unwrap_or(true) {
+            return Ok(());
+        }
         if page.store != store && after != 0 {
             // kanata's store was made again: its numbers start over.
             sqlx::query(
@@ -135,12 +165,7 @@ fn denial_data(seq: u64, at_ms: i64, record: &Value) -> Value {
 }
 
 /// A record of a page as an event to write: a machine's (with its project) or the node's.
-struct Denial {
-    project: Option<String>,
-    kind: EventKind,
-    subject: String,
-    data: Value,
-}
+type Denial = Pending;
 
 /// What a page's new records come to.
 struct Records {
@@ -175,6 +200,9 @@ async fn ingest_denials(
         }
         return Ok(());
     }
+    // Every write before every event: the events' counter row is taken last, by every
+    // transaction that writes events (crate::events), so that two pages (two nodes) never hold
+    // a mark the other waits for while waiting for the counter it holds.
     let mut tx = db.begin().await?;
     let records = read_records(&mut tx, node, after, page).await?;
     let n = sqlx::query(
@@ -193,20 +221,19 @@ async fn ingest_denials(
         // Another towa-api read them.
         return Ok(());
     }
+    let mut events = vec![];
     if records.lost > 0 {
-        emit(
-            &mut tx,
-            None,
-            EventKind::EgressDenialsLost,
-            node,
-            json!({"count": records.lost, "store": page.store}),
-            &Actor::default(),
-        )
-        .await?;
+        events.push(Denial {
+            project: None,
+            kind: EventKind::EgressDenialsLost,
+            subject: node.to_owned(),
+            data: json!({"count": records.lost, "store": page.store}),
+        });
     }
-    write_denials(&mut tx, &page.store, records.denials).await?;
+    events.extend(mark_denials(&mut tx, &page.store, records.denials).await?);
+    emit_all(&mut tx, events).await?;
     tx.commit().await?;
-    db.events.notify_waiters();
+    db.events.appended();
     Ok(())
 }
 
@@ -221,6 +248,8 @@ async fn read_records(
     let mut prev = after as u64;
     let mut lost = 0u64;
     let mut events = vec![];
+    // A client's project, read once per page.
+    let mut projects: HashMap<String, Option<String>> = HashMap::new();
     for r in &page.records {
         if r.seq <= prev {
             continue;
@@ -233,15 +262,20 @@ async fn read_records(
             continue;
         }
         let data = denial_data(r.seq, r.at_unix_ms, &record);
-        let project: Option<String> = if r.client.is_empty() {
+        let project = if r.client.is_empty() {
             None
+        } else if let Some(p) = projects.get(&r.client) {
+            p.clone()
         } else {
-            sqlx::query("SELECT project FROM machines WHERE id = $1 AND node = $2")
-                .bind(&r.client)
-                .bind(node)
-                .fetch_optional(&mut **tx)
-                .await?
-                .map(|p| p.get(0))
+            let p: Option<String> =
+                sqlx::query("SELECT project FROM machines WHERE id = $1 AND node = $2")
+                    .bind(&r.client)
+                    .bind(node)
+                    .fetch_optional(&mut **tx)
+                    .await?
+                    .map(|p| p.get(0));
+            projects.insert(r.client.clone(), p.clone());
+            p
         };
         events.push(match project {
             Some(p) => Denial {
@@ -270,9 +304,14 @@ async fn read_records(
     })
 }
 
-/// The denials as events, but once per subject and mark in `DENIAL_WINDOW_MS` and at most
-/// `DENIAL_EVENTS_PER_PAGE` per subject; the rest counted in `egress.denials_suppressed`.
-async fn write_denials(tx: &mut Tx<'_>, store: &str, denials: Vec<Denial>) -> anyhow::Result<()> {
+/// The denials to write as events, but once per subject and mark in `DENIAL_WINDOW_MS` and at
+/// most `DENIAL_EVENTS_PER_PAGE` per subject; the rest counted in `egress.denials_suppressed`.
+/// The marks are written here; the events are the caller's to emit, after every other write.
+async fn mark_denials(
+    tx: &mut Tx<'_>,
+    store: &str,
+    denials: Vec<Denial>,
+) -> anyhow::Result<Vec<Denial>> {
     let mut written: HashMap<String, usize> = HashMap::new();
     let mut suppressed: std::collections::BTreeMap<(Option<String>, String), u64> =
         Default::default();
@@ -281,52 +320,44 @@ async fn write_denials(tx: &mut Tx<'_>, store: &str, denials: Vec<Denial>) -> an
         .bind(now - DENIAL_WINDOW_MS)
         .execute(&mut **tx)
         .await?;
-    for Denial {
-        project,
-        kind,
-        subject,
-        data,
-    } in denials
-    {
-        let mark = denial_mark(&data);
-        let seen = sqlx::query("SELECT last_ms FROM denial_marks WHERE subject = $1 AND mark = $2")
-            .bind(&subject)
-            .bind(&mark)
-            .fetch_optional(&mut **tx)
-            .await?
-            .is_some();
-        let n = written.entry(subject.clone()).or_default();
-        if seen || *n >= DENIAL_EVENTS_PER_PAGE {
-            *suppressed.entry((project, subject)).or_default() += 1;
+    // Each subject's marks, read once per page (and kept up to date with those written).
+    let mut marks: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut out = vec![];
+    for d in denials {
+        let mark = denial_mark(&d.data);
+        if !marks.contains_key(&d.subject) {
+            let seen = sqlx::query("SELECT mark FROM denial_marks WHERE subject = $1")
+                .bind(&d.subject)
+                .fetch_all(&mut **tx)
+                .await?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            marks.insert(d.subject.clone(), seen);
+        }
+        let seen = marks.get_mut(&d.subject).expect("read above");
+        let n = written.entry(d.subject.clone()).or_default();
+        if seen.contains(&mark) || *n >= DENIAL_EVENTS_PER_PAGE {
+            *suppressed.entry((d.project, d.subject)).or_default() += 1;
             continue;
         }
         *n += 1;
         sqlx::query("INSERT INTO denial_marks (subject, mark, last_ms) VALUES ($1, $2, $3)")
-            .bind(&subject)
+            .bind(&d.subject)
             .bind(&mark)
             .bind(now)
             .execute(&mut **tx)
             .await?;
-        emit(
-            tx,
-            project.as_deref(),
-            kind,
-            &subject,
-            data,
-            &Actor::default(),
-        )
-        .await?;
+        seen.insert(mark);
+        out.push(d);
     }
     for ((project, subject), count) in suppressed {
-        emit(
-            tx,
-            project.as_deref(),
-            EventKind::EgressDenialsSuppressed,
-            &subject,
-            json!({"count": count, "store": store}),
-            &Actor::default(),
-        )
-        .await?;
+        out.push(Denial {
+            project,
+            kind: EventKind::EgressDenialsSuppressed,
+            subject,
+            data: json!({"count": count, "store": store}),
+        });
     }
-    Ok(())
+    Ok(out)
 }

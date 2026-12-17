@@ -486,7 +486,7 @@ async fn check_egress(
     new.machines.insert(id.to_owned(), m);
     check_fields(&new, &new.machines[id])?;
     check_machine_tokens(&new, id, &new.machines[id].fields)?;
-    crate::egress::validate(&old, &new, settings, false)?;
+    crate::egress::validate(&old, &new, settings, false).await?;
     Ok(())
 }
 

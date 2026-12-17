@@ -15,10 +15,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
-use sqlx::Row;
 
 use crate::broker::Broker;
 use crate::db::{Db, now_ms};
+use crate::lease::Leased;
 
 /// What the operator decides about logins (`[logins]` in towa-api's configuration).
 #[derive(Clone, Debug, Deserialize)]
@@ -130,8 +130,6 @@ crate::str_enum! {
     }
 }
 
-/// How long one towa-api holds a login or a refresh (docs/design/logins.md).
-const LEASE_MS: i64 = 60_000;
 /// How often the task looks for what is due when nothing wakes it.
 const TICK: Duration = Duration::from_millis(500);
 
@@ -265,7 +263,7 @@ async fn tick(base: &Run, running: &mut Running) {
         if room == 0 {
             continue;
         }
-        let ids = match take(&base.db, kind, &base.owner, room).await {
+        let ids = match kind.leased().take(&base.db, &base.owner, room).await {
             Ok(ids) => ids,
             Err(e) => {
                 tracing::warn!(error = %e, "logins due");
@@ -282,7 +280,7 @@ async fn tick(base: &Run, running: &mut Running) {
                 if let Err(e) = r {
                     tracing::warn!(id = %id, error = %e, "a login");
                 }
-                let _ = release(&run.db, kind, &id, &run.owner).await;
+                let _ = kind.leased().release(&run.db, &id, &run.owner).await;
             });
         }
     }
@@ -304,21 +302,7 @@ impl Run {
     /// that waited (for a pool connection, say) past its lease does not ask with what another
     /// run may have asked with already (a refresh token used twice expires the login).
     pub(crate) async fn renew(&self, due: Due, id: &str) -> anyhow::Result<Option<i64>> {
-        let (table, key, _) = due.query();
-        let now = now_ms();
-        let until = now + LEASE_MS;
-        let n = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE {table} SET lease_until_ms = $1 \
-             WHERE {key} = $2 AND lease_owner = $3 AND lease_until_ms > $4"
-        )))
-        .bind(until)
-        .bind(id)
-        .bind(&self.owner)
-        .bind(now)
-        .execute(&self.db.pool)
-        .await?
-        .rows_affected();
-        Ok((n > 0).then_some(until))
+        due.leased().renew(&self.db, id, &self.owner).await
     }
 
     /// Writes what an endpoint answered, tried again while the tokens are still here (a refresh
@@ -374,70 +358,26 @@ pub(crate) enum Due {
 }
 
 impl Due {
-    /// The table, its key, and the condition of a row due.
-    fn query(self) -> (&'static str, &'static str, &'static str) {
+    /// Its table, the condition of a row due, and the order rows due are taken in: the longest
+    /// waiting first, so that endpoints slow to answer do not keep the others waiting.
+    fn leased(self) -> Leased {
         match self {
-            Due::Login => ("logins", "id", "state = $2 AND next_ms <= $1"),
-            Due::Refresh => (
-                "credential_logins",
-                "credential",
-                "state = $2 AND refresh_ms IS NOT NULL AND refresh_ms <= $1",
-            ),
+            Due::Login => Leased {
+                table: "logins",
+                key: "id",
+                due: "state = $2 AND next_ms <= $1",
+                state: Some(LoginState::Pending.as_str()),
+                order: "next_ms",
+            },
+            Due::Refresh => Leased {
+                table: "credential_logins",
+                key: "credential",
+                due: "state = $2 AND refresh_ms IS NOT NULL AND refresh_ms <= $1",
+                state: Some(TokenState::Active.as_str()),
+                order: "refresh_ms",
+            },
         }
     }
-
-    fn state(self) -> &'static str {
-        match self {
-            Due::Login => LoginState::Pending.as_str(),
-            Due::Refresh => TokenState::Active.as_str(),
-        }
-    }
-}
-
-/// At most `room` rows due now, each held for one run. The lease is taken only if the row is
-/// still due: another towa-api may have run it (and set its next time) since it was read.
-async fn take(db: &Db, due: Due, owner: &str, room: usize) -> anyhow::Result<Vec<String>> {
-    let (table, key, cond) = due.query();
-    let now = now_ms();
-    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT {key} FROM {table} WHERE {cond} AND lease_until_ms <= $1 ORDER BY {key} LIMIT {room}"
-    )))
-    .bind(now)
-    .bind(due.state())
-    .fetch_all(&db.pool)
-    .await?;
-    let mut out = vec![];
-    for r in rows {
-        let id: String = r.get(0);
-        let n = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE {table} SET lease_until_ms = $3, lease_owner = $4 \
-             WHERE {key} = $5 AND {cond} AND lease_until_ms <= $1"
-        )))
-        .bind(now)
-        .bind(due.state())
-        .bind(now + LEASE_MS)
-        .bind(owner)
-        .bind(&id)
-        .execute(&db.pool)
-        .await?
-        .rows_affected();
-        if n > 0 {
-            out.push(id);
-        }
-    }
-    Ok(out)
-}
-
-async fn release(db: &Db, due: Due, id: &str, owner: &str) -> anyhow::Result<()> {
-    let (table, key, _) = due.query();
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "UPDATE {table} SET lease_until_ms = 0 WHERE {key} = $1 AND lease_owner = $2"
-    )))
-    .bind(id)
-    .bind(owner)
-    .execute(&db.pool)
-    .await?;
-    Ok(())
 }
 
 #[cfg(test)]
