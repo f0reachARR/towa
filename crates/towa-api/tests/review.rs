@@ -344,3 +344,72 @@ async fn a_failed_image_deletion_can_be_asked_for_again() {
         api.down().await;
     }
 }
+
+/// A deletion that failed on the node while no towa-api saw it, and whose operation is past the
+/// node's retention (no longer in its state): the node answers the same ID with the failed
+/// operation, and the image goes back to failed instead of staying deleting.
+#[tokio::test]
+async fn a_deletion_that_failed_unseen_ends_in_failed() {
+    use towa_node_proto::v1::node_client::NodeClient;
+    use towa_node_proto::v1::{
+        DeleteImage, OperationSpec, OperationState, StartOperationRequest, operation_spec,
+    };
+    for (name, db, _d) in common::dbs().await {
+        let mut node = TestNode::start().await;
+        node.operation_retention = Duration::ZERO;
+        node.down().await;
+        node.up().await;
+        let mut api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        let i = api
+            .post(
+                &format!("/v1/projects/{}/images", s.project),
+                "img",
+                json!({"name": "spare", "reference": "registry.example/spare:1"}),
+            )
+            .await;
+        let img = i["image"]["id"].as_str().unwrap().to_owned();
+        let path = format!("/v1/images/{img}");
+        api.wait("ready", &path, |v| v["state"] == "ready").await;
+        // Asked for while the node is away; towa-api goes away before it is back.
+        node.down().await;
+        let (st, _) = api
+            .call(&api.token, Method::DELETE, &path, Some("d1"), None)
+            .await;
+        assert_eq!(st, 202, "{name}");
+        api.down().await;
+        let op: String = sqlx::query_scalar("SELECT delete_op FROM images WHERE id = $1")
+            .bind(&img)
+            .fetch_one(&api.db.pool)
+            .await
+            .unwrap();
+        node.up().await;
+        node.images.fail_next_delete();
+        // What the loop would have started before dying.
+        let mut c = NodeClient::connect(node.endpoint()).await.unwrap();
+        let start = StartOperationRequest {
+            id: op.clone(),
+            spec: Some(OperationSpec {
+                kind: Some(operation_spec::Kind::DeleteImage(DeleteImage {
+                    image_id: img.clone(),
+                })),
+            }),
+        };
+        let mut failed = false;
+        for _ in 0..100 {
+            let o = c.start_operation(start.clone()).await.unwrap().into_inner();
+            if o.state() == OperationState::Failed {
+                failed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(failed, "{name}");
+        // Past the node's retention.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        api.up().await;
+        api.wait("failed", &path, |v| v["state"] == "failed").await;
+        assert!(node.images.has(&img), "{name}");
+        api.down().await;
+    }
+}

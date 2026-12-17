@@ -8,6 +8,7 @@ mod common;
 use common::stack::*;
 use reqwest::Method;
 use serde_json::{Value, json};
+use sqlx::Row;
 
 async fn events(api: &TestApi, kind: &str) -> Vec<Value> {
     let v = api.get("/v1/events?after=0&limit=1000").await;
@@ -190,6 +191,39 @@ async fn an_idle_machine_is_suspended_unless_a_lease_holds_it() {
             0,
             "{name}"
         );
+
+        // Idle for long enough, but the node went back to a version whose class does not
+        // suspend: it runs on (suspending it would stop it).
+        let hello: String = sqlx::query("SELECT hello FROM nodes")
+            .fetch_one(&api.db.pool)
+            .await
+            .unwrap()
+            .get(0);
+        let mut older: Value = serde_json::from_str(&hello).unwrap();
+        for c in older["runtime_classes"].as_array_mut().unwrap() {
+            c["capabilities"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|x| x != towa_node_proto::capability::CLASS_SUSPEND);
+        }
+        let set_hello = |h: String| {
+            let db = api.db.clone();
+            async move {
+                sqlx::query("UPDATE nodes SET hello = $1")
+                    .bind(h)
+                    .execute(&db.pool)
+                    .await
+                    .unwrap();
+            }
+        };
+        set_hello(older.to_string()).await;
+        set_active(120_000).await;
+        assert_eq!(
+            towa_api::control::suspend_idle(&api.db).await.unwrap(),
+            0,
+            "{name}"
+        );
+        set_hello(hello).await;
 
         // Idle for long enough with no lease: suspended, and told.
         set_active(120_000).await;

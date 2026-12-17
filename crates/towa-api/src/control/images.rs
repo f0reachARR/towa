@@ -182,29 +182,56 @@ async fn deleting(
     {
         return delete_failed(db, img, &op_id, op).await;
     }
-    if !view.operations.contains_key(&op_id) {
-        let spec = OperationSpec {
-            kind: Some(operation_spec::Kind::DeleteImage(DeleteImage {
-                image_id: img.id.clone(),
-            })),
-        };
-        client
-            .start_operation(StartOperationRequest {
-                id: op_id,
-                spec: Some(spec),
-            })
-            .await?;
+    if view.operations.contains_key(&op_id) {
+        return Ok(());
     }
-    Ok(())
+    let spec = OperationSpec {
+        kind: Some(operation_spec::Kind::DeleteImage(DeleteImage {
+            image_id: img.id.clone(),
+        })),
+    };
+    // The same ID again does not delete twice. The node answers with the operation as it has
+    // it: one that ended already (its event long past, or past the node's retention and run
+    // again) ends the deletion here too.
+    let op = match client
+        .start_operation(StartOperationRequest {
+            id: op_id.clone(),
+            spec: Some(spec),
+        })
+        .await
+    {
+        Ok(op) => op.into_inner(),
+        Err(status) => match ErrorDetail::from_status(&status) {
+            // Refused for good: a failed deletion, so that the image does not stay deleting.
+            Some(e) if permanent(e.kind()) => Operation {
+                id: op_id.clone(),
+                state: OperationState::Failed as i32,
+                error: Some(e),
+                ..Default::default()
+            },
+            _ => return Err(status.into()),
+        },
+    };
+    match op.state() {
+        OperationState::Failed => delete_failed(db, img, &op_id, &op).await,
+        OperationState::Succeeded => image_deleted(db, img, &op_id).await,
+        _ => Ok(()),
+    }
 }
 
 async fn image_deleted(db: &Db, img: &Pending<'_>, op_id: &str) -> anyhow::Result<()> {
     let mut tx = db.begin().await?;
-    sqlx::query("UPDATE images SET state = $2, name = NULL WHERE id = $1")
+    // Only from deleting: of two towa-api, one writes and tells.
+    let n = sqlx::query("UPDATE images SET state = $2, name = NULL WHERE id = $1 AND state = $3")
         .bind(&img.id)
         .bind(states::ImageState::Deleted.as_str())
+        .bind(states::ImageState::Deleting.as_str())
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Ok(());
+    }
     finish_op(&mut tx, op_id, None).await?;
     emit(
         &mut tx,

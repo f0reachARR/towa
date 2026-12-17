@@ -887,5 +887,27 @@ async fn a_machine_is_declared_with_the_hostname_decided_at_creation() {
             "",
             "{name}"
         );
+
+        // The node went back to a version without hostnames: a machine with one is not
+        // declared stopped (the node would keep it without), but it is deleted all the same.
+        sqlx::query("UPDATE nodes SET hello = REPLACE(hello, $1, 'machine.nothing') WHERE id = $2")
+            .bind(towa_node_proto::capability::MACHINE_HOSTNAME)
+            .bind(&s.node)
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        let nid = named["id"].as_str().unwrap();
+        let npath = format!("/v1/machines/{nid}");
+        api.patch(&npath, json!({"desired_state": "stopped"})).await;
+        let m = api
+            .wait("refused", &npath, |v| !v["declaration_error"].is_null())
+            .await;
+        assert_eq!(m["observed"]["generation"], 1, "{name}: {m}");
+        let (st, _) = api
+            .call(&api.token, Method::DELETE, &npath, None, None)
+            .await;
+        assert_eq!(st, 202, "{name}");
+        api.wait("forgotten", &npath, |v| v["forgotten"] == true)
+            .await;
     }
 }

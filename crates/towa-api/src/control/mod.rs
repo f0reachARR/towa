@@ -120,7 +120,8 @@ macro_rules! idle {
 pub async fn suspend_idle(db: &Db) -> anyhow::Result<usize> {
     let now = now_ms();
     let rows = sqlx::query(concat!(
-        "SELECT machines.id, machines.project, machines.generation, machines.idle_suspend_ms FROM machines WHERE ",
+        "SELECT machines.id, machines.project, machines.generation, machines.idle_suspend_ms, \
+         machines.runtime_class, nodes.hello FROM machines JOIN nodes ON nodes.id = machines.node WHERE ",
         idle!()
     ))
     .bind(now)
@@ -132,6 +133,16 @@ pub async fn suspend_idle(db: &Db) -> anyhow::Result<usize> {
     for r in rows {
         let (id, project, generation, idle): (String, String, i64, i64) =
             (r.get(0), r.get(1), r.get(2), r.get(3));
+        // As the API checks a suspend asked for: a node that went back to a version (or a class)
+        // without suspend would stop the machine and lose what ran in it. It runs on instead.
+        let hello: Value = r
+            .get::<Option<String>, _>(5)
+            .and_then(|h| serde_json::from_str(&h).ok())
+            .unwrap_or(Value::Null);
+        if !crate::api::machines::class_suspends(&hello, &r.get::<String, _>(4)) {
+            tracing::debug!(machine = %id, "idle, but its node no longer suspends its class");
+            continue;
+        }
         let mut tx = db.begin().await?;
         let n = sqlx::query(concat!(
             "UPDATE machines SET desired = $4, generation = generation + 1, updated_ms = $1 \

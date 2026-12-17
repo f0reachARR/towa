@@ -266,8 +266,10 @@ async fn declare(
     desired: states::Desired,
 ) -> anyhow::Result<()> {
     // A node that went back to an older version would keep the declaration without the
-    // hostname, and refuse it with one once upgraded again: not sent until it takes them.
-    if m.row.get::<Option<String>, _>("hostname").is_some()
+    // hostname, and refuse it with one once upgraded again: not sent until it takes them. A
+    // deletion is sent all the same: the machine goes, and its hostname with it.
+    if desired != states::Desired::Deleted
+        && m.row.get::<Option<String>, _>("hostname").is_some()
         && !super::node_reports(
             db,
             m.row.get("node"),
@@ -315,13 +317,22 @@ async fn declare(
 
 /// The node refused this generation for good.
 async fn rejected(tx: &mut Tx<'_>, m: &Machine<'_>, e: &ErrorDetail) -> anyhow::Result<()> {
-    sqlx::query("UPDATE machines SET rejected_generation = $1, declaration_error = $2, updated_ms = $3 WHERE id = $4")
-        .bind(m.generation)
-        .bind(error_json(e).to_string())
-        .bind(now_ms())
-        .bind(&m.id)
-        .execute(&mut **tx)
-        .await?;
+    // Only the generation sent, once: of two towa-api, one writes and tells, and a newer
+    // generation written meanwhile is not marked refused.
+    let n = sqlx::query(
+        "UPDATE machines SET rejected_generation = $1, declaration_error = $2, updated_ms = $3 \
+         WHERE id = $4 AND generation = $1 AND rejected_generation <> $1",
+    )
+    .bind(m.generation)
+    .bind(error_json(e).to_string())
+    .bind(now_ms())
+    .bind(&m.id)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Ok(());
+    }
     emit(
         tx,
         Some(&m.project),
