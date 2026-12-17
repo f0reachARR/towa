@@ -248,7 +248,84 @@ struct State {
     /// What the last successful change contained.
     applied_clients: BTreeSet<String>,
     applied_version: u64,
+    /// The last egress configuration kanata accepted and the clients it was applied with,
+    /// narrowed by every fallback since: what a refusal falls back to. Kept in memory only, so
+    /// a node that restarts has none until kanata accepts a configuration again.
+    accepted: Option<Accepted>,
+    /// Configurations kanata refused lately, with its reason and when: not put again before
+    /// [`RETRY`] has passed, however often the applier is woken (each detach of a machine
+    /// wakes it).
+    refused: Vec<(Value, String, std::time::Instant)>,
     error: String,
+}
+
+#[derive(Clone)]
+struct Accepted {
+    config: EgressConfig,
+    clients: BTreeMap<String, Address>,
+}
+
+/// What a refusal of the latest configuration puts instead: the last accepted configuration
+/// with the clients that are still clients of the latest (same address, still named by the
+/// latest configuration), its grants that expired by `now` left out. Grants are allow-only,
+/// so this only narrows what kanata had accepted.
+fn fallback(
+    accepted: &Accepted,
+    latest: &EgressConfig,
+    clients: &BTreeMap<String, Address>,
+    now: i64,
+) -> Result<(Value, Accepted), String> {
+    let kept: BTreeMap<String, Address> = accepted
+        .clients
+        .iter()
+        .filter(|(id, a)| clients.get(*id) == Some(*a) && latest.machines.contains_key(*id))
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    let (value, _) = kanata_config(&accepted.config, &kept, now)?;
+    let narrowed = Accepted {
+        config: accepted.config.clone(),
+        clients: kept,
+    };
+    Ok((value, narrowed))
+}
+
+/// Why an attempt to put a configuration failed.
+enum PutFailure {
+    Refused(String),
+    Other(String),
+}
+
+impl PutFailure {
+    fn message(&self) -> String {
+        match self {
+            PutFailure::Refused(r) => format!("kanata refused the configuration: {r}"),
+            PutFailure::Other(e) => e.clone(),
+        }
+    }
+}
+
+impl From<String> for PutFailure {
+    fn from(e: String) -> Self {
+        PutFailure::Other(e)
+    }
+}
+
+/// How an attempt ended.
+enum Attempt {
+    /// The latest configuration is what kanata has; when its next grant expires.
+    Latest {
+        generation: u64,
+        value: Value,
+        next: Option<i64>,
+    },
+    /// kanata refused it; the fallback is what kanata has now.
+    Fallback {
+        generation: u64,
+        value: Value,
+        accepted: Accepted,
+        refusal: String,
+    },
+    Failed(String),
 }
 
 /// The egress side of the node.
@@ -473,10 +550,143 @@ impl Egress {
         }
     }
 
-    /// One attempt. Returns when the next grant expires, or Err after a failure.
+    /// Makes `value` kanata's configuration, unless it is what kanata has already (`last`, put
+    /// at the generation `generation` holds, which kanata still has). `generation` is read from
+    /// kanata when unknown and left at kanata's generation. Returns the generation that holds
+    /// `value`.
+    async fn put_value(
+        &self,
+        generation: &mut Option<u64>,
+        last: Option<&Value>,
+        value: &Value,
+    ) -> Result<u64, PutFailure> {
+        let mut expected = match *generation {
+            Some(g) => g,
+            None => self.inner.kanata.generation().await?,
+        };
+        *generation = Some(expected);
+        // The same as kanata has: put only if kanata lost it (restarted, its store made
+        // again), which its generation shows.
+        if last == Some(value) {
+            let current = self.inner.kanata.generation().await?;
+            *generation = Some(current);
+            if current == expected {
+                return Ok(current);
+            }
+            expected = current;
+        }
+        let mut tried_again = false;
+        loop {
+            match self.inner.kanata.put_config(expected, value).await {
+                Ok(g) => return Ok(g),
+                // kanata restarted, its store was made again, or someone else wrote it: the
+                // node is the only writer, so it writes over it.
+                Err(PutError::Conflict) if !tried_again => {
+                    tried_again = true;
+                    expected = self.inner.kanata.generation().await?;
+                    *generation = Some(expected);
+                }
+                Err(PutError::Conflict) => {
+                    return Err("kanata's generation keeps changing".to_owned().into());
+                }
+                Err(PutError::Refused(r)) => return Err(PutFailure::Refused(r)),
+                Err(PutError::Other(e)) => return Err(PutFailure::Other(e)),
+            }
+        }
+    }
+
+    /// [`Egress::put_value`], but a configuration kanata refused less than [`RETRY`] ago is
+    /// taken as refused again without asking.
+    async fn put_unless_refused(
+        &self,
+        generation: &mut Option<u64>,
+        last: Option<&Value>,
+        value: &Value,
+    ) -> Result<u64, PutFailure> {
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            let now = std::time::Instant::now();
+            st.refused
+                .retain(|(_, _, at)| now.duration_since(*at) < RETRY);
+            if let Some((_, r, _)) = st.refused.iter().find(|(v, _, _)| v == value) {
+                return Err(PutFailure::Refused(r.clone()));
+            }
+        }
+        let result = self.put_value(generation, last, value).await;
+        if let Err(PutFailure::Refused(r)) = &result {
+            let mut st = self.inner.state.lock().unwrap();
+            st.refused
+                .push((value.clone(), r.clone(), std::time::Instant::now()));
+        }
+        result
+    }
+
+    /// Puts the latest configuration; if kanata refuses it, the fallback from the last
+    /// accepted one (once: a refused fallback is an error like any other).
+    async fn attempt(
+        &self,
+        config: &EgressConfig,
+        clients: &BTreeMap<String, Address>,
+        state: (Option<u64>, Option<Value>, Option<Accepted>),
+        now: i64,
+    ) -> Attempt {
+        let (mut generation, last, accepted) = state;
+        let (value, next) = match kanata_config(config, clients, now) {
+            Ok(v) => v,
+            Err(e) => return Attempt::Failed(e),
+        };
+        let before = generation;
+        let refusal = match self
+            .put_unless_refused(&mut generation, last.as_ref(), &value)
+            .await
+        {
+            Ok(g) => {
+                return Attempt::Latest {
+                    generation: g,
+                    value,
+                    next,
+                };
+            }
+            Err(e @ PutFailure::Refused(_)) => e.message(),
+            Err(PutFailure::Other(e)) => return Attempt::Failed(e),
+        };
+        let Some(accepted) = accepted else {
+            return Attempt::Failed(format!(
+                "{refusal}; nothing was accepted since the node started to fall back to"
+            ));
+        };
+        let (fb_value, narrowed) = match fallback(&accepted, config, clients, now) {
+            Ok(f) => f,
+            Err(e) => {
+                return Attempt::Failed(format!("{refusal}; the last accepted configuration: {e}"));
+            }
+        };
+        // What was put last is what kanata has only while its generation is the one it was
+        // put at (the put of the latest may have read another).
+        let last = if generation == before { last } else { None };
+        match self
+            .put_unless_refused(&mut generation, last.as_ref(), &fb_value)
+            .await
+        {
+            Ok(g) => Attempt::Fallback {
+                generation: g,
+                value: fb_value,
+                accepted: narrowed,
+                refusal,
+            },
+            Err(e) => Attempt::Failed(format!(
+                "{refusal}; the last accepted configuration failed too: {}",
+                e.message()
+            )),
+        }
+    }
+
+    /// One attempt. Returns when the next grant expires, or Err after a failure (a refusal
+    /// whose fallback kanata took included: the latest is tried again after a pause, and the
+    /// refusal stays in the status meanwhile).
     async fn apply_once(&self) -> Result<Option<i64>, ()> {
         let now = now_ms();
-        let (config, clients, version, generation, last) = {
+        let (config, clients, state) = {
             let st = self.inner.state.lock().unwrap();
             let clients: BTreeMap<String, Address> = st
                 .clients
@@ -485,62 +695,45 @@ impl Egress {
                 .map(|(k, v)| (k.clone(), *v))
                 .collect();
             let last = st.generation.and(st.applied_value.clone());
-            (
-                st.config.clone(),
-                clients,
-                st.config.version,
-                st.generation,
-                last,
-            )
+            let state = (st.generation, last, st.accepted.clone());
+            (st.config.clone(), clients, state)
         };
-        let result = async {
-            let (value, next) = kanata_config(&config, &clients, now)?;
-            let mut expected = match generation {
-                Some(g) => g,
-                None => self.inner.kanata.generation().await?,
-            };
-            // The same as kanata has: put only if kanata lost it (restarted, its store made
-            // again), which its generation shows.
-            if last.as_ref() == Some(&value) {
-                let current = self.inner.kanata.generation().await?;
-                if current == expected {
-                    return Ok((current, next, value));
-                }
-                expected = current;
-            }
-            let mut tried_again = false;
-            loop {
-                match self.inner.kanata.put_config(expected, &value).await {
-                    Ok(g) => return Ok((g, next, value)),
-                    // kanata restarted, its store was made again, or someone else wrote it:
-                    // the node is the only writer, so it writes over it.
-                    Err(PutError::Conflict) if !tried_again => {
-                        tried_again = true;
-                        expected = self.inner.kanata.generation().await?;
-                    }
-                    Err(PutError::Conflict) => {
-                        return Err("kanata's generation keeps changing".into());
-                    }
-                    Err(PutError::Refused(r)) => {
-                        return Err(format!("kanata refused the configuration: {r}"));
-                    }
-                    Err(PutError::Other(e)) => return Err(e),
-                }
-            }
-        }
-        .await;
+        let attempt = self.attempt(&config, &clients, state, now).await;
         let out = {
             let mut st = self.inner.state.lock().unwrap();
-            match result {
-                Ok((g, next, value)) => {
-                    st.generation = Some(g);
+            match attempt {
+                Attempt::Latest {
+                    generation,
+                    value,
+                    next,
+                } => {
+                    st.generation = Some(generation);
                     st.applied_value = Some(value);
                     st.applied_clients = clients.keys().cloned().collect();
-                    st.applied_version = version;
+                    st.applied_version = config.version;
+                    st.accepted = Some(Accepted { config, clients });
                     st.error.clear();
                     Ok(next)
                 }
-                Err(e) => {
+                Attempt::Fallback {
+                    generation,
+                    value,
+                    accepted,
+                    refusal,
+                } => {
+                    let e = format!(
+                        "{refusal}; kanata keeps the last accepted configuration (version {}) without its expired grants and the machines gone since",
+                        accepted.config.version
+                    );
+                    tracing::warn!("egress: {e}");
+                    st.generation = Some(generation);
+                    st.applied_value = Some(value);
+                    st.applied_clients = accepted.clients.keys().cloned().collect();
+                    st.accepted = Some(accepted);
+                    st.error = e;
+                    Err(())
+                }
+                Attempt::Failed(e) => {
                     tracing::warn!("egress: {e}");
                     // Read the generation again next time, and put whatever it is.
                     st.generation = None;
@@ -664,6 +857,10 @@ pub mod fake {
         pub configs: Vec<Value>,
         /// The next put fails with this.
         pub refuse: Option<String>,
+        /// Every put of a configuration this holds for is refused.
+        pub refuse_if: Option<fn(&Value) -> bool>,
+        /// The puts refused.
+        pub refused: u64,
         /// Every put fails, as when kanata is down.
         pub unreachable: bool,
         pub store: String,
@@ -735,7 +932,12 @@ pub mod fake {
         async fn put_config(&self, expected: u64, config: &Value) -> Result<u64, PutError> {
             let mut st = self.state.lock().unwrap();
             if let Some(r) = st.refuse.take() {
+                st.refused += 1;
                 return Err(PutError::Refused(r));
+            }
+            if st.refuse_if.is_some_and(|f| f(config)) {
+                st.refused += 1;
+                return Err(PutError::Refused("refused".into()));
             }
             if st.unreachable {
                 return Err(PutError::Other("kanata is down".into()));

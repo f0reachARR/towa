@@ -513,3 +513,168 @@ async fn get_state_and_put_egress_run_side_by_side() {
         .await
         .expect("no deadlock");
 }
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// The configuration kanata refuses in these tests: `c` with a mark in its shared part.
+fn refused(mut c: EgressConfig) -> EgressConfig {
+    let mut shared: serde_json::Value = serde_json::from_str(&c.shared_json).unwrap();
+    shared["refuse_me"] = json!(true);
+    c.shared_json = shared.to_string();
+    c
+}
+
+fn refuse_marked(c: &serde_json::Value) -> bool {
+    c.get("refuse_me").is_some()
+}
+
+fn egress_of(s: &NodeState) -> towa_node_proto::v1::EgressStatus {
+    s.node.as_ref().and_then(|n| n.egress.clone()).unwrap()
+}
+
+/// kanata refuses the latest configuration: the node falls back to the last one kanata took,
+/// without the grants that expired and the machines that went since, so a grant still ends on
+/// time and a deletion still finishes. The refusal stays in the status; the fallback is not put
+/// again and again; once kanata takes the latest, it is applied.
+#[tokio::test]
+async fn a_refused_configuration_falls_back_to_the_last_accepted_one_narrowed() {
+    let (mut h, kanata) = egress_harness().await;
+    let mut m = web();
+    m.rulesets = vec![EgressRulesetRef {
+        name: "grant-1".into(),
+        expires_unix_ms: now_ms() + 2500,
+    }];
+    let v1 = config(1, &[("m1", m), ("m2", web())]);
+    put_egress(&mut h, v1.clone()).await;
+    for id in ["m1", "m2"] {
+        h.put(managed(id, 1, DesiredState::Running)).await.unwrap();
+        h.wait_machine(id, "running", |m| reconciled(m, 1, Phase::Running))
+            .await;
+    }
+    assert_eq!(kanata.clients()["m1"]["rulesets"], json!(["grant-1"]));
+
+    kanata.state.lock().unwrap().refuse_if = Some(refuse_marked);
+    let mut v2 = refused(v1.clone());
+    v2.version = 2;
+    put_egress(&mut h, v2).await;
+    let st = h
+        .wait_for("the refusal", |s| !egress_of(s).error.is_empty())
+        .await;
+    let e = egress_of(&st);
+    assert_eq!(e.applied_version, 1, "{e:?}");
+    assert!(e.error.contains("refused"), "{e:?}");
+
+    // The grant ends on time though kanata takes nothing newer.
+    kanata_until(&kanata, "the grant gone", |k| {
+        k.clients()
+            .get("m1")
+            .is_some_and(|c| c.get("rulesets").is_none())
+    })
+    .await;
+    assert!(kanata.config().unwrap().get("refuse_me").is_none());
+
+    // A deletion finishes, and its address is let go.
+    h.put(managed("m2", 2, DesiredState::Deleted))
+        .await
+        .unwrap();
+    h.wait_machine("m2", "deleted", |m| m.phase() == Phase::Deleted)
+        .await;
+    assert!(!kanata.clients().contains_key("m2"));
+    assert!(kanata.clients().contains_key("m1"));
+
+    // Nothing new to fall back to: the fallback is not put again, and the latest is tried
+    // after a pause, not in a tight loop.
+    let (puts, refusals) = {
+        let k = kanata.state.lock().unwrap();
+        (k.configs.len(), k.refused)
+    };
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    {
+        let k = kanata.state.lock().unwrap();
+        assert_eq!(k.configs.len(), puts, "the fallback was put again");
+        assert!(
+            k.refused - refusals <= 3,
+            "{} refusals",
+            k.refused - refusals
+        );
+    }
+    let e = egress_of(&h.state().await);
+    assert!(e.error.contains("refused"), "{e:?}");
+
+    // kanata takes it again: the latest is applied.
+    kanata.state.lock().unwrap().refuse_if = None;
+    h.wait_for("version 2 applied", |s| {
+        let e = egress_of(s);
+        e.applied_version == 2 && e.error.is_empty()
+    })
+    .await;
+    assert!(kanata.config().unwrap().get("refuse_me").is_some());
+}
+
+/// A fallback kanata refuses too is an error, tried again after a pause. After a restart
+/// nothing accepted is known: a refusal has nothing to fall back to and kanata keeps what it
+/// has.
+#[tokio::test]
+async fn a_refusal_of_the_fallback_or_without_one_is_an_error() {
+    let (mut h, kanata) = egress_harness().await;
+    let v1 = config(1, &[("m1", web()), ("m2", web())]);
+    put_egress(&mut h, v1.clone()).await;
+    for id in ["m1", "m2"] {
+        h.put(managed(id, 1, DesiredState::Running)).await.unwrap();
+        h.wait_machine(id, "running", |m| reconciled(m, 1, Phase::Running))
+            .await;
+    }
+
+    // Everything refused. The fallback is what kanata has, so it is not put.
+    kanata.state.lock().unwrap().refuse_if = Some(|_| true);
+    let mut v2 = v1.clone();
+    v2.machines.get_mut("m1").unwrap().profile = "other".into();
+    v2.version = 2;
+    put_egress(&mut h, v2).await;
+    h.wait_for("the refusal", |s| egress_of(s).error.contains("keeps"))
+        .await;
+    // A deletion changes the fallback, which kanata refuses too: the deletion waits.
+    h.put(managed("m2", 2, DesiredState::Deleted))
+        .await
+        .unwrap();
+    let st = h
+        .wait_for("the fallback refused", |s| {
+            egress_of(s).error.contains("failed too")
+        })
+        .await;
+    assert_eq!(egress_of(&st).applied_version, 1);
+    assert_ne!(machine(&st, "m2").unwrap().phase(), Phase::Deleted);
+    assert!(kanata.clients().contains_key("m2"));
+    let refusals = kanata.state.lock().unwrap().refused;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // At most two puts (the latest and the fallback) every two seconds, however often the
+    // detach wakes the applier.
+    let more = kanata.state.lock().unwrap().refused - refusals;
+    assert!(more <= 4, "{more} refusals");
+
+    // Refused no more: the deletion finishes.
+    kanata.state.lock().unwrap().refuse_if = None;
+    h.wait_machine("m2", "deleted", |m| m.phase() == Phase::Deleted)
+        .await;
+
+    // A restart: nothing accepted is known any more.
+    kanata.state.lock().unwrap().refuse_if = Some(refuse_marked);
+    let puts = kanata.state.lock().unwrap().configs.len();
+    let mut v3 = refused(v1.clone());
+    v3.version = 3;
+    put_egress(&mut h, v3).await;
+    h.restart().await;
+    let st = h
+        .wait_for("nothing to fall back to", |s| {
+            egress_of(s).error.contains("nothing was accepted")
+        })
+        .await;
+    assert_eq!(egress_of(&st).applied_version, 0);
+    assert_eq!(kanata.state.lock().unwrap().configs.len(), puts);
+    assert_eq!(kanata.clients()["m1"]["profile"], "other");
+}
