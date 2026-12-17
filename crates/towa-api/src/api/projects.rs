@@ -61,7 +61,7 @@ async fn create(
         Ok(Reply(StatusCode::CREATED, json!({"id": id, "name": name})))
     }
     .await;
-    p.finish(result).await
+    p.finish_appended(result).await
 }
 
 async fn list(State(s): State<AppState>, caller: Caller) -> ApiResult<axum::Json<Value>> {
@@ -162,7 +162,7 @@ async fn change(
         .bind(&id)
         .fetch_one(&mut *tx)
         .await?;
-    crate::api::done(&s.db, tx).await?;
+    crate::api::appended(&s.db, tx).await?;
     Ok(axum::Json(project_json(&r)))
 }
 

@@ -123,7 +123,7 @@ async fn connect(
         &caller.actor(),
     )
     .await?;
-    crate::api::done(&s.db, tx).await?;
+    crate::api::appended(&s.db, tx).await?;
     Ok(Reply(
         StatusCode::OK,
         json!({"machine": id, "endpoint": endpoint, "token": token, "expires_ms": claims.exp, "ops": claims.ops}),
@@ -208,7 +208,7 @@ async fn create_lease(
         .bind(&lease)
         .fetch_one(&mut *tx)
         .await?;
-    crate::api::done(&s.db, tx).await?;
+    crate::api::appended(&s.db, tx).await?;
     Ok(Reply(StatusCode::CREATED, lease_json(&r)))
 }
 
@@ -298,7 +298,7 @@ async fn renew_lease(
         .await?
         // Released meanwhile: gone.
         .ok_or_else(|| ApiError::not_found("lease"))?;
-    crate::api::done(&s.db, tx).await?;
+    crate::api::appended(&s.db, tx).await?;
     Ok(axum::Json(lease_json(&r)))
 }
 
@@ -329,6 +329,6 @@ async fn release_lease(
         &caller.actor(),
     )
     .await?;
-    crate::api::done(&s.db, tx).await?;
+    crate::api::appended(&s.db, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

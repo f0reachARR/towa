@@ -321,7 +321,7 @@ async fn set_tag(
         Ok(Reply(StatusCode::OK, tag_json(&r)))
     }
     .await;
-    p.finish(result).await
+    p.finish_appended(result).await
 }
 
 async fn show_tag(
@@ -382,6 +382,6 @@ async fn delete_tag(
         &caller.actor(),
     )
     .await?;
-    crate::api::done(&s.db, tx).await?;
+    crate::api::appended(&s.db, tx).await?;
     Ok(Reply(StatusCode::OK, json!({"tag": tag, "image": image})))
 }

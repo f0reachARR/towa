@@ -76,7 +76,7 @@ async fn create_principal(
         &caller.actor(),
     )
     .await?;
-    crate::api::done(&s.db, tx).await?;
+    crate::api::appended(&s.db, tx).await?;
     Ok(Reply(
         StatusCode::CREATED,
         json!({"principal": {"id": id, "name": name, "kind": kind, "operator": operator}, "token": token}),
@@ -201,7 +201,7 @@ async fn create_token(
         &caller.actor(),
     )
     .await?;
-    crate::api::done(&s.db, tx).await?;
+    crate::api::appended(&s.db, tx).await?;
     Ok(Reply(StatusCode::CREATED, json!(t)))
 }
 
@@ -250,6 +250,6 @@ async fn revoke_token(
         &caller.actor(),
     )
     .await?;
-    crate::api::done(&s.db, tx).await?;
+    crate::api::appended(&s.db, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

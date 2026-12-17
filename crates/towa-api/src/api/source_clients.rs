@@ -181,7 +181,7 @@ async fn put(
         .bind(&source)
         .fetch_one(&mut *tx)
         .await?;
-    crate::api::done(&s.db, tx).await?;
+    crate::api::appended(&s.db, tx).await?;
     Ok(axum::Json(client_json(&r)))
 }
 
@@ -211,6 +211,6 @@ async fn remove(
         &caller.actor(),
     )
     .await?;
-    crate::api::done(&s.db, tx).await?;
+    crate::api::appended(&s.db, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

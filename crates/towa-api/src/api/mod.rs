@@ -286,6 +286,15 @@ impl Pending {
     /// answers as a concurrent request with the same key did (it may have
     /// made the resource this one failed on).
     pub async fn finish(self, result: ApiResult<Reply>) -> ApiResult<Reply> {
+        self.finish_waking(result, Wakes::Nodes).await
+    }
+
+    /// `finish` for work that changes nothing a node is told: wakes only what reads events.
+    pub async fn finish_appended(self, result: ApiResult<Reply>) -> ApiResult<Reply> {
+        self.finish_waking(result, Wakes::Events).await
+    }
+
+    async fn finish_waking(self, result: ApiResult<Reply>, wakes: Wakes) -> ApiResult<Reply> {
         let Pending {
             mut tx,
             db,
@@ -310,7 +319,7 @@ impl Pending {
                 match saved {
                     Ok(_) => {
                         tx.commit().await?;
-                        db.events.notify_waiters();
+                        wakes.wake(&db);
                         Ok(Reply(status, value))
                     }
                     // The same key, concurrently: the other one won.
@@ -405,10 +414,38 @@ pub async fn project(db: &Db, caller: &Caller, project: &str, scope: Scope) -> A
     Ok(id)
 }
 
-/// Commits a transaction that wrote events, and wakes the event streams.
+/// What a commit wakes (`crate::db::Wake`).
+#[derive(Clone, Copy)]
+enum Wakes {
+    /// The event streams and the node loops.
+    Nodes,
+    /// The event streams only.
+    Events,
+}
+
+impl Wakes {
+    fn wake(self, db: &Db) {
+        match self {
+            Wakes::Nodes => db.events.notify_waiters(),
+            Wakes::Events => db.events.appended(),
+        }
+    }
+}
+
+/// Commits a transaction that may change what a node is told (a desired state, an image to
+/// import or delete, the egress version, a node) and may have written events: wakes the event
+/// streams and the node loops. When unsure, this one.
 pub async fn done(db: &Db, tx: Tx<'_>) -> ApiResult<()> {
     tx.commit().await?;
-    db.events.notify_waiters();
+    Wakes::Nodes.wake(db);
+    Ok(())
+}
+
+/// Commits a transaction that wrote events and nothing a node is told (a session, a lease, a
+/// webhook, a tag, a token): wakes only the event streams, not every node loop.
+pub async fn appended(db: &Db, tx: Tx<'_>) -> ApiResult<()> {
+    tx.commit().await?;
+    Wakes::Events.wake(db);
     Ok(())
 }
 

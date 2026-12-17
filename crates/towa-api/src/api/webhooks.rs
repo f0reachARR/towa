@@ -169,7 +169,7 @@ async fn create(
         Ok(Reply(StatusCode::CREATED, webhook_json(&r)))
     }
     .await;
-    let mut r = p.finish(result).await?;
+    let mut r = p.finish_appended(result).await?;
     // Only for the webhook made here: a concurrent request with the same key may have made it.
     if r.1["id"] == id.as_str() {
         r.1["secret"] = json!(secret);
@@ -282,7 +282,7 @@ async fn change(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| ApiError::not_found("webhook"))?;
-    crate::api::done(&s.db, tx).await?;
+    crate::api::appended(&s.db, tx).await?;
     Ok(axum::Json(webhook_json(&r)))
 }
 
@@ -309,6 +309,6 @@ async fn remove(
         )
         .await?;
     }
-    crate::api::done(&s.db, tx).await?;
+    crate::api::appended(&s.db, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

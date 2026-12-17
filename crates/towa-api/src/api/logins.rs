@@ -251,7 +251,7 @@ async fn start(
         insert(&mut p.tx, &caller, &broker, &new).await
     }
     .await;
-    p.finish(result).await
+    p.finish_appended(result).await
 }
 
 /// Takes the authority's row until the transaction ends: logins started at once by one
