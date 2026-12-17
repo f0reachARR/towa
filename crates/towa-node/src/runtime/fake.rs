@@ -465,8 +465,13 @@ impl Runtime for FakeRuntime {
         // The count first: a run that ends after it resolves what is given.
         let mut ends = self.ends.subscribe();
         let seen = ends.borrow().get(id).copied().unwrap_or(0);
-        if self.observed(id) != Observed::Running {
-            return Ok(None);
+        match self.observed(id) {
+            Observed::Absent => return Ok(None),
+            Observed::Running => {}
+            // Ended already, as the real classes tell from an empty cgroup.
+            Observed::Stopped | Observed::Suspended => {
+                return Ok(Some(Box::pin(std::future::ready(()))));
+            }
         }
         let id = id.to_owned();
         Ok(Some(Box::pin(async move {

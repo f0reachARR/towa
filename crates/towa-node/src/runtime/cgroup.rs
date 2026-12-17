@@ -106,7 +106,7 @@ impl Cgroup {
             Ok(w) => Some(w),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(e) => {
-                tracing::debug!(cgroup = %self.path.display(), error = %e, "watching a cgroup; polling it instead");
+                no_watch(&self.path, &e);
                 None
             }
         };
@@ -136,6 +136,19 @@ impl Cgroup {
     /// [`Cgroup::emptied`], boxed for a caller to keep.
     pub(crate) fn ended(&self) -> Ended {
         Box::pin(self.clone().emptied())
+    }
+}
+
+/// Says once, at warn, that inotify ran out (`fs.inotify.max_user_instances` or
+/// `max_user_watches`): from then on, cgroups without a watch are read every 100 ms.
+fn no_watch(path: &Path, e: &std::io::Error) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    let exhausted = matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENOSPC));
+    if exhausted && !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(cgroup = %path.display(), error = %e, "inotify ran out (raise fs.inotify.max_user_instances or max_user_watches); machines' cgroups are read every 100 ms instead (said once)");
+    } else {
+        tracing::debug!(cgroup = %path.display(), error = %e, "watching a cgroup; polling it instead");
     }
 }
 

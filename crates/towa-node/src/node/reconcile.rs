@@ -85,15 +85,14 @@ impl Node {
         let mut backoff = Duration::from_millis(200);
         // The generation given up on, with why. Not retried until it changes.
         let mut given_up: Option<(u64, ErrorDetail)> = None;
-        // Resolves when the machine's run ends (it died, or was stopped or suspended): looked
-        // at then, not only at the next resync.
-        let mut ended: Option<Ended> = None;
+        let mut run = RunWatch::default();
         loop {
             let read = self.state().machines.get(id).cloned();
             let Some(record) = read.filter(|r| !r.deleted) else {
                 return;
             };
             let generation = record.generation();
+            let mut acted = false;
             let outcome = match &given_up {
                 Some((g, detail)) if *g == generation => {
                     // Keep the phase true without acting.
@@ -105,12 +104,19 @@ impl Node {
                 }
                 _ => {
                     given_up = None;
-                    self.reconcile_once(&record).await
+                    self.reconcile_once(&record, &mut acted).await
                 }
             };
+            if acted {
+                // What was watched was the run before this step's action (stopped, suspended
+                // or started here): its end is not a death, and the new run is watched anew.
+                run.ended = None;
+            }
             let wait = match outcome {
-                Ok(Step::Done) => {
-                    backoff = Duration::from_millis(200);
+                Ok(step @ (Step::Done | Step::Recheck)) => {
+                    if matches!(step, Step::Done) {
+                        backoff = Duration::from_millis(200);
+                    }
                     if record.spec.desired() == DesiredState::Deleted {
                         let deleted = record.clone();
                         match self.blocking(move |n| n.finish_deletion(&deleted)).await {
@@ -125,20 +131,14 @@ impl Node {
                             }
                         }
                     }
-                    self.update_status(id, |s| {
-                        s.observed_generation = s.observed_generation.max(generation);
-                        if s.generation == generation {
-                            s.error = None;
-                        }
-                        set_condition(
-                            s,
-                            COND_RECONCILING,
-                            false,
-                            condition::Reason::Reconciled,
-                            "",
-                        );
-                    });
-                    self.inner.config.resync
+                    self.reconciled(id, generation);
+                    if matches!(step, Step::Recheck) {
+                        let w = backoff;
+                        backoff = (backoff * 2).min(self.inner.config.max_backoff);
+                        w
+                    } else {
+                        self.inner.config.resync
+                    }
                 }
                 Ok(Step::Waiting(reason)) => {
                     self.update_status(id, |s| {
@@ -179,39 +179,81 @@ impl Node {
             };
             // A permanent failure is not retried until the declaration changes,
             // but the machine is still looked at so its phase stays true.
-            self.wait_or_end(&record, wait, notify, &mut ended).await;
+            self.wait_or_end(&record, wait, notify, &mut run).await;
         }
     }
 
-    /// Waits `wait` at most for a wake, or for the machine's run to end (watched from now if it
-    /// runs and was not watched yet). An end lets go of the machine's guest at once.
+    /// The step reached the declaration: the status says so.
+    fn reconciled(&self, id: &str, generation: u64) {
+        self.update_status(id, |s| {
+            s.observed_generation = s.observed_generation.max(generation);
+            if s.generation == generation {
+                s.error = None;
+            }
+            set_condition(
+                s,
+                COND_RECONCILING,
+                false,
+                condition::Reason::Reconciled,
+                "",
+            );
+        });
+    }
+
+    /// Waits `wait` at most for a wake, or for the machine's run to end (watched from now if
+    /// the last step saw it running and it was not watched yet). An end lets go of the
+    /// machine's guest at once; a run that ended soon after it was watched (a crash loop)
+    /// is looked at again only after a wait that grows with each such end.
     async fn wait_or_end(
         &self,
         record: &MachineRecord,
         wait: Duration,
         notify: &Notify,
-        ended: &mut Option<Ended>,
+        run: &mut RunWatch,
     ) {
-        if ended.is_none() {
-            *ended = self.ended_of(record).await;
+        let id = record.id();
+        if run.ended.is_none() && self.phase(id) == Some(Phase::Running) {
+            // Already resolved if the run ended since the step saw it: looked at at once.
+            run.ended = self.ended_of(record).await;
+            run.since = tokio::time::Instant::now();
         }
         let died = tokio::select! {
             _ = tokio::time::timeout(wait, notify.notified()) => false,
             () = async {
-                match ended.as_mut() {
+                match run.ended.as_mut() {
                     Some(e) => e.await,
                     None => std::future::pending().await,
                 }
             } => true,
         };
-        if died {
-            *ended = None;
-            // Its guest went with it: not kept until the phase is seen.
-            self.forget_guest(record.id());
+        if !died {
+            return;
+        }
+        run.ended = None;
+        // Its guest went with it: not kept until the phase is seen.
+        self.forget_guest(id);
+        let stable = self.inner.config.stable_run;
+        if run.since.elapsed() >= stable {
+            run.crash_wait = Duration::ZERO;
+            return;
+        }
+        let w = run.crash_wait;
+        run.crash_wait = (w * 2)
+            .max(Duration::from_secs(1))
+            .min(self.inner.config.max_backoff);
+        if !w.is_zero() {
+            self.refresh_phase(record).await;
+            tracing::info!(machine = %id, wait = ?w, "the machine's run ended soon after it started; starting it again after a wait");
+            let _ = tokio::time::timeout(w, notify.notified()).await;
         }
     }
 
-    /// What resolves when the machine's run ends, if it runs now and its class can tell.
+    fn phase(&self, id: &str) -> Option<Phase> {
+        self.state().statuses.get(id).map(|s| s.phase())
+    }
+
+    /// What resolves when the machine's run ends (at once if it no longer runs), if its class
+    /// can tell.
     async fn ended_of(&self, record: &MachineRecord) -> Option<Ended> {
         let rt = self.inner.runtimes.get(&record.spec.runtime_class)?.clone();
         match rt.ended(record.id()).await {
@@ -223,7 +265,12 @@ impl Node {
         }
     }
 
-    async fn reconcile_once(&self, record: &MachineRecord) -> Result<Step, Failure> {
+    /// One step towards the declaration; `acted` set once it acted on the machine.
+    async fn reconcile_once(
+        &self,
+        record: &MachineRecord,
+        acted: &mut bool,
+    ) -> Result<Step, Failure> {
         let id = record.id();
         let Some(rt) = self.inner.runtimes.get(&record.spec.runtime_class).cloned() else {
             return Err(Failure::permanent(
@@ -235,7 +282,7 @@ impl Node {
         self.update_status(id, |s| s.phase = phase_of(observed) as i32);
         for _ in 0..MAX_ACTIONS {
             let Some(action) = self.decide(&rt, record, observed).await? else {
-                return Ok(Step::Done);
+                return Ok(self.settled(record));
             };
             // The disk is being committed: nothing touches it until that is done.
             if self.state().committing.values().any(|m| m == id) {
@@ -245,6 +292,7 @@ impl Node {
                 self.inner.egress_checked.lock().unwrap().remove(id);
                 self.inner.clock_checked.lock().unwrap().remove(id);
             }
+            *acted = true;
             let result = match action {
                 Action::Create => {
                     if let Some(waiting) = self.reserve_create(&record.spec)? {
@@ -505,7 +553,7 @@ impl Node {
 
     /// Sets a running machine's clock to the host's once under this process, if its guest can:
     /// after a restore, and after a towa-node restart (which may have resumed a VM that a
-    /// restore left paused, before it was told). A failure is tried again at the next reconcile.
+    /// restore left paused, before it was told). A failure is tried again soon (`Step::Recheck`).
     async fn check_clock(&self, rt: &Arc<dyn Runtime>, id: &str) {
         if self.inner.clock_checked.lock().unwrap().contains(id) {
             return;
@@ -525,6 +573,19 @@ impl Node {
             .lock()
             .unwrap()
             .insert(id.to_owned());
+    }
+
+    /// Done, or a recheck while a running machine's clock is not set yet.
+    fn settled(&self, record: &MachineRecord) -> Step {
+        let id = record.id();
+        let clock_unset = record.spec.desired() == DesiredState::Running
+            && self.phase(id) == Some(Phase::Running)
+            && !self.inner.clock_checked.lock().unwrap().contains(id);
+        if clock_unset {
+            Step::Recheck
+        } else {
+            Step::Done
+        }
     }
 
     async fn refresh_phase(&self, record: &MachineRecord) {
@@ -676,7 +737,32 @@ enum Finished {
 
 enum Step {
     Done,
+    /// At the declaration, but something is tried again soon (with the backoff): a running
+    /// machine's clock that could not be set yet.
+    Recheck,
     Waiting(condition::Reason),
+}
+
+/// The run of a machine that a reconciler watches for its end.
+struct RunWatch {
+    /// Resolves when the run ends (it died, or was stopped or suspended): looked at then, not
+    /// only at the next resync.
+    ended: Option<Ended>,
+    /// Since when `ended` was watched (about when the run started, if the step started it).
+    since: tokio::time::Instant,
+    /// How long to wait before looking again after the next run that ends within
+    /// `Config::stable_run`.
+    crash_wait: Duration,
+}
+
+impl Default for RunWatch {
+    fn default() -> Self {
+        RunWatch {
+            ended: None,
+            since: tokio::time::Instant::now(),
+            crash_wait: Duration::ZERO,
+        }
+    }
 }
 
 enum Action {

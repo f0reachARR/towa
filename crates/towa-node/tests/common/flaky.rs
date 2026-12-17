@@ -1,8 +1,9 @@
 //! The fake runtime with failures the tests turn on: a guest that does not answer Configure
-//! (its agent, or kanata behind it, is down).
+//! (its agent, or kanata behind it, is down) or cannot have its clock set, and a machine that
+//! dies just before its end is watched.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use tonic::transport::Channel;
@@ -14,6 +15,8 @@ use towa_node_proto::v1::{ErrorKind, MachineSpec, RuntimeClass};
 pub struct Flaky {
     pub inner: Arc<FakeRuntime>,
     configure_fails: AtomicBool,
+    crash_when_watched: AtomicBool,
+    notify_fails: AtomicUsize,
 }
 
 impl Flaky {
@@ -21,12 +24,25 @@ impl Flaky {
         Flaky {
             inner,
             configure_fails: AtomicBool::new(false),
+            crash_when_watched: AtomicBool::new(false),
+            notify_fails: AtomicUsize::new(0),
         }
     }
 
     /// Configure fails as when the guest cannot read kanata's whoami.
     pub fn set_configure_fails(&self, fails: bool) {
         self.configure_fails.store(fails, Ordering::SeqCst);
+    }
+
+    /// The next machine whose end is watched dies just before (after its reconcile saw it
+    /// running).
+    pub fn crash_when_next_watched(&self) {
+        self.crash_when_watched.store(true, Ordering::SeqCst);
+    }
+
+    /// The next `n` attempts to set a guest's clock fail.
+    pub fn fail_notify_restored(&self, n: usize) {
+        self.notify_fails.store(n, Ordering::SeqCst);
     }
 }
 
@@ -39,6 +55,9 @@ impl Runtime for Flaky {
         self.inner.observe(id).await
     }
     async fn ended(&self, id: &str) -> Result<Option<towa_node::runtime::cgroup::Ended>> {
+        if self.crash_when_watched.swap(false, Ordering::SeqCst) {
+            self.inner.crash(id);
+        }
         self.inner.ended(id).await
     }
     async fn create(&self, spec: &MachineSpec) -> Result<()> {
@@ -75,6 +94,15 @@ impl Runtime for Flaky {
         self.inner.discard(id).await
     }
     async fn notify_restored(&self, id: &str) -> Result<()> {
+        let fails = self
+            .notify_fails
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if fails.is_ok() {
+            return Err(Failure::retry(
+                ErrorKind::GuestUnreachable,
+                "notify_restored: no answer",
+            ));
+        }
         self.inner.notify_restored(id).await
     }
     async fn stop(&self, id: &str) -> Result<()> {

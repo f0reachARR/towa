@@ -235,8 +235,9 @@ pub trait Runtime: Send + Sync + 'static {
 
     /// What resolves once the running machine `id` has no process left: it died, or was
     /// stopped, suspended or deleted. Taken while it runs, it lets the caller learn of a death
-    /// without asking `observe` again and again. `None`: nothing runs, or the class cannot
-    /// tell (the caller keeps observing).
+    /// without asking `observe` again and again; taken when it no longer runs (it ended since
+    /// it was seen running), it is already resolved. `None`: the machine is unknown, or the
+    /// class cannot tell (the caller keeps observing).
     async fn ended(&self, id: &str) -> Result<Option<cgroup::Ended>> {
         let _ = id;
         Ok(None)

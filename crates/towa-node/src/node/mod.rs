@@ -40,6 +40,10 @@ pub struct Config {
     /// is also looked at when its run ends, when its class can tell: `Runtime::ended`).
     pub resync: Duration,
     pub max_backoff: Duration,
+    /// A run that ends sooner than this after it started counts as a crash: the machine is
+    /// started again after a wait that grows (from 1 s, doubling, to `max_backoff`) with each
+    /// such end, and is reset by a run that lasts.
+    pub stable_run: Duration,
     /// How long finished operations stay in `GetState`.
     pub operation_retention: Duration,
     /// How long a finished operation stays in the store (at least `operation_retention`): a
@@ -97,6 +101,7 @@ impl Default for Config {
             storage_capabilities: vec![],
             resync: Duration::from_secs(60),
             max_backoff: Duration::from_secs(60),
+            stable_run: Duration::from_secs(30),
             operation_retention: Duration::from_secs(3600),
             operation_memory: Duration::from_secs(7 * 24 * 3600),
             event_history: 4096,

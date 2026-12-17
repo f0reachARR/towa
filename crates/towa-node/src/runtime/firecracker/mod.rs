@@ -457,6 +457,11 @@ impl Runtime for Firecracker {
             return Ok(None);
         };
         let cg = self.cgroup(&self.jail_id(slot));
-        Ok(cg.populated()?.then(|| cg.ended()))
+        Ok(Some(if cg.populated()? {
+            cg.ended()
+        } else {
+            // Ended already (the caller saw it running).
+            Box::pin(std::future::ready(()))
+        }))
     }
 }

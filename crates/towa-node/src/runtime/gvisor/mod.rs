@@ -459,6 +459,11 @@ impl Runtime for Gvisor {
             return Ok(None);
         };
         let cg = self.cgroup(&self.sandbox_id(slot));
-        Ok(cg.populated()?.then(|| cg.ended()))
+        Ok(Some(if cg.populated()? {
+            cg.ended()
+        } else {
+            // Ended already (the caller saw it running).
+            Box::pin(std::future::ready(()))
+        }))
     }
 }

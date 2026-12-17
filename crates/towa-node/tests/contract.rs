@@ -410,6 +410,91 @@ async fn a_machine_that_dies_is_seen_without_waiting_for_the_resync() {
         .await;
 }
 
+/// A machine that dies after its reconcile saw it running, before its end is watched, is
+/// looked at again at once (its end is already resolved), not at the resync.
+#[tokio::test]
+async fn a_machine_that_dies_before_its_end_is_watched_is_seen_at_once() {
+    let mut h = Harness::with_config(Config {
+        resync: Duration::from_secs(3600),
+        ..config()
+    })
+    .await;
+    h.import("img").await;
+    h.flaky.crash_when_next_watched();
+    h.put(spec("m1", 1, DesiredState::Running)).await.unwrap();
+    let rt = h.runtime.clone();
+    h.wait_for("started, died, and started again", |_| rt.starts() >= 2)
+        .await;
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+}
+
+/// Polls `f` for `within` at most.
+async fn within(within: Duration, f: impl Fn() -> bool) -> bool {
+    tokio::time::timeout(within, async {
+        while !f() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// A machine whose runs end soon after they start (a crash loop) is started again after a
+/// wait that grows with each such end; a run that lasts `stable_run` resets it.
+#[tokio::test]
+async fn a_crash_loop_is_started_again_after_a_growing_wait() {
+    let mut h = Harness::with_config(Config {
+        resync: Duration::from_secs(3600),
+        max_backoff: Duration::from_secs(2),
+        stable_run: Duration::from_millis(1500),
+        ..config()
+    })
+    .await;
+    h.import("img").await;
+    h.put(spec("m1", 1, DesiredState::Running)).await.unwrap();
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    let rt = h.runtime.clone();
+    let crash = |rt: &FakeRuntime| {
+        let starts = rt.starts();
+        rt.crash("m1");
+        starts
+    };
+
+    // A first early end: started again at once.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let starts = crash(&rt);
+    assert!(
+        within(Duration::from_millis(700), || rt.starts() > starts).await,
+        "a first crash is started again at once"
+    );
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+
+    // A second one: after a wait (1 s); the phase shows the end meanwhile.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let starts = crash(&rt);
+    assert!(
+        !within(Duration::from_millis(600), || rt.starts() > starts).await,
+        "a second early end is not started again at once"
+    );
+    let m = machine(&h.state().await, "m1").unwrap().clone();
+    assert_eq!(m.phase(), Phase::Stopped, "the phase is true while waiting");
+    h.wait_for("a restart after the wait", |_| rt.starts() > starts)
+        .await;
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+
+    // A run that lasted: started again at once.
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    let starts = crash(&rt);
+    assert!(
+        within(Duration::from_millis(700), || rt.starts() > starts).await,
+        "a run that lasted resets the wait"
+    );
+}
+
 #[tokio::test]
 async fn failures_are_retried_or_given_up_as_documented() {
     let mut h = Harness::new().await;

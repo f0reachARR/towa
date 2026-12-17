@@ -69,6 +69,33 @@ async fn a_suspended_machine_comes_back_as_it_was() {
     assert!(execs.get(&exec).is_some(), "the process lives on");
 }
 
+/// A guest whose clock cannot be set after a restore is tried again soon (with the backoff),
+/// not at the next resync, which is out of reach here.
+#[tokio::test]
+async fn a_clock_not_set_after_a_restore_is_tried_again_soon() {
+    let mut h = Harness::with_config(Config {
+        resync: Duration::from_secs(3600),
+        ..config()
+    })
+    .await;
+    h.import("img").await;
+    running(&mut h, "m1", 1).await;
+    h.put(spec("m1", 2, DesiredState::Suspended)).await.unwrap();
+    h.wait_machine("m1", "suspended", |m| reconciled(m, 2, Phase::Suspended))
+        .await;
+    let told = h.runtime.notified().len();
+
+    h.flaky.fail_notify_restored(3);
+    h.put(spec("m1", 3, DesiredState::Running)).await.unwrap();
+    h.wait_machine("m1", "restored", |m| reconciled(m, 3, Phase::Running))
+        .await;
+    let rt = h.runtime.clone();
+    h.wait_for("the clock set after the failures", |_| {
+        rt.notified().len() > told
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_machine_stays_suspended_across_a_towa_node_restart() {
     let mut h = Harness::new().await;
