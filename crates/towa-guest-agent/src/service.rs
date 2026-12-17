@@ -459,9 +459,19 @@ impl guest_server::Guest for GuestService {
         // and the exec and PTY pumps go on. Dropping `tx` ends it; a write that failed ends it
         // early, and its error is the call's.
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
+        let declared = h.size;
         let writer = tokio::task::spawn_blocking(move || {
             let mut w = w;
             while let Some(d) = rx.blocking_recv() {
+                // More than the header said: stop now, not when the disk is full.
+                if w.size().saturating_add(d.len() as u64) > declared {
+                    return Err(ErrorDetail::new(
+                        ErrorKind::InvalidArgument,
+                        format!(
+                            "more than the {declared} bytes declared came: the file is left as it was"
+                        ),
+                    ));
+                }
                 w.write(&d)?;
             }
             Ok::<_, ErrorDetail>(w)

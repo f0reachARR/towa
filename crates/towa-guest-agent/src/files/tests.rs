@@ -101,6 +101,27 @@ fn a_users_symlink_on_the_way_is_followed_only_for_that_user() {
     assert_eq!(std::fs::read(real.join("f")).unwrap(), b"x");
 }
 
+/// A link with a second name (root's, hard-linked into /tmp when fs.protected_hardlinks is 0)
+/// is not followed, whoever owns it.
+#[test]
+fn a_hard_linked_symlink_is_not_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::write(real.join("f"), b"s").unwrap();
+    symlink(&real, dir.path().join("link")).unwrap();
+    let mine = Trust::only(&[me()], None);
+    assert_eq!(
+        read_all(s(&dir.path().join("link/f")), &mine).unwrap(),
+        b"s"
+    );
+    // linkat without AT_SYMLINK_FOLLOW names the symlink itself.
+    std::fs::hard_link(dir.path().join("link"), dir.path().join("again")).unwrap();
+    let e = read_all(s(&dir.path().join("again/f")), &mine)
+        .expect_err("followed a hard-linked symlink");
+    assert!(e.message.contains("more than one name"), "{}", e.message);
+}
+
 /// The user's own link to a directory not theirs (`~/scripts -> /etc/profile.d`): a file of
 /// the user's is not put there.
 #[test]

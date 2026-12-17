@@ -192,6 +192,15 @@ pub(super) fn resolve(
             if !trust.follows(m.uid(), dir_uid) {
                 return Err(refused(m.uid(), dir_uid));
             }
+            // A link with a second name: someone hard-linked it here (PID 1 is the agent, not
+            // systemd, so fs.protected_hardlinks may be 0 and a guest user could hard-link
+            // root's link into a directory of root's that anyone may write, such as /tmp).
+            if m.nlink() > 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "a symlink with more than one name is not followed",
+                ));
+            }
             if !trust.is_full(m.uid()) {
                 via_user = Some(m.uid());
             }
