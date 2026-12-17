@@ -50,7 +50,7 @@ impl Node {
                 committing = Some((c.image_id.clone(), c.machine_id.clone()));
             }
             operation_spec::Kind::DeleteImage(del) => {
-                let Some(mut img) = st.store.image(&del.image_id).map_err(internal)? else {
+                let Some(mut img) = st.images.get(&del.image_id).cloned() else {
                     return Err(err(ErrorKind::ImageNotFound, "the node has no such image"));
                 };
                 img.state = ImageState::Deleting as i32;
@@ -72,6 +72,7 @@ impl Node {
             })
             .map_err(internal)?;
         if let (Some(r), Some(img)) = (r_img, deleting) {
+            st.images.insert(img.id.clone(), img.clone());
             Self::emit(&mut st, r, event::Object::Image(img));
         }
         match kind {
@@ -120,9 +121,11 @@ impl Node {
         };
         match (r_img, image) {
             (Some(r), Some(ImageChange::Put(img))) => {
+                st.images.insert(img.id.clone(), img.clone());
                 Self::emit(&mut st, r, event::Object::Image(img))
             }
             (Some(r), Some(ImageChange::Remove(id))) => {
+                st.images.remove(&id);
                 Self::emit(&mut st, r, event::Object::ImageRemoved(id))
             }
             _ => {}
@@ -202,11 +205,9 @@ impl Node {
     async fn commit_image(&self, mut op: Operation, c: &CommitImage) {
         let (parent, class) = {
             let st = self.state();
-            let record = st.store.machine(&c.machine_id).ok().flatten();
-            let parent = record
-                .as_ref()
-                .and_then(|r| st.store.image(&r.spec.image_id).ok().flatten());
-            (parent, record.map(|r| r.spec.runtime_class))
+            let record = st.machines.get(&c.machine_id);
+            let parent = record.and_then(|r| st.images.get(&r.spec.image_id).cloned());
+            (parent, record.map(|r| r.spec.runtime_class.clone()))
         };
         // Fails closed: a class or a parent the node cannot tell about (a class no longer
         // configured, a store that cannot be read) marks the image as a guest's.
@@ -276,7 +277,7 @@ impl Node {
             }
             changed.await;
         }
-        let image = self.state().store.image(&del.image_id).ok().flatten();
+        let image = self.state().images.get(&del.image_id).cloned();
         let result = match &image {
             Some(img) => self.inner.images.delete(img).await,
             None => Ok(()),
@@ -317,11 +318,10 @@ impl Node {
     }
 
     fn image_in_use(&self, image_id: &str) -> bool {
-        let st = self.state();
-        st.store
-            .machines()
-            .map(|ms| ms.iter().any(|m| !m.deleted && m.spec.image_id == image_id))
-            .unwrap_or(true)
+        self.state()
+            .machines
+            .values()
+            .any(|m| !m.deleted && m.spec.image_id == image_id)
     }
 }
 
@@ -366,9 +366,7 @@ fn check_import(st: &State, imp: &ImportImage) -> Result<(), ErrorDetail> {
             "the image reference is missing",
         ));
     }
-    if st.store.image(&imp.image_id).map_err(internal)?.is_some()
-        || st.importing.contains(&imp.image_id)
-    {
+    if st.images.contains_key(&imp.image_id) || st.importing.contains(&imp.image_id) {
         return Err(err(
             ErrorKind::AlreadyExists,
             "the node already has this image id",
@@ -386,18 +384,15 @@ fn check_commit(st: &State, c: &CommitImage) -> Result<(), ErrorDetail> {
         ));
     }
     check_user(&c.user)?;
-    if st.store.image(&c.image_id).map_err(internal)?.is_some()
-        || st.importing.contains(&c.image_id)
-    {
+    if st.images.contains_key(&c.image_id) || st.importing.contains(&c.image_id) {
         return Err(err(
             ErrorKind::AlreadyExists,
             "the node already has this image id",
         ));
     }
     let record = st
-        .store
-        .machine(&c.machine_id)
-        .map_err(internal)?
+        .machines
+        .get(&c.machine_id)
         .filter(|r| !r.deleted)
         .ok_or_else(|| err(ErrorKind::MachineNotFound, "the node has no such machine"))?;
     let status = st.statuses.get(&c.machine_id);

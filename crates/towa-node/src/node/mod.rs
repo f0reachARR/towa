@@ -1,7 +1,7 @@
 //! The core of towa-node: takes declarations, keeps them, reconciles machines
 //! to them and reports what it sees. The gRPC server is a thin layer on top.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
@@ -9,12 +9,13 @@ use prost_types::Timestamp;
 use tokio::sync::{Notify, watch};
 use towa_node_proto::condition;
 use towa_node_proto::v1::{
-    Capacity, ErrorDetail, ErrorKind, Event, MachineStatus, Operation, Phase, event, operation_spec,
+    Capacity, ErrorDetail, ErrorKind, Event, Image, MachineStatus, Operation, Phase, event,
+    operation_spec,
 };
 
 use crate::events::EventLog;
 use crate::runtime::{ImageBackend, Observed, Runtime};
-use crate::store::{Store, StoreError};
+use crate::store::{MachineRecord, Store, StoreError};
 
 mod api;
 mod egress;
@@ -133,6 +134,10 @@ struct State {
     store: Store,
     log: EventLog,
     statuses: HashMap<String, MachineStatus>,
+    /// The store's machines and images, kept in memory too: written to the store first, then
+    /// here, under this lock.
+    machines: HashMap<String, MachineRecord>,
+    images: BTreeMap<String, Image>,
     /// Images being imported or committed by an unfinished operation.
     importing: HashSet<String>,
     /// Images being committed by an unfinished operation, and the machine each is from.
@@ -209,7 +214,7 @@ impl Node {
     pub async fn start(
         mut store: Store,
         runtimes: Vec<Arc<dyn Runtime>>,
-        images: Arc<dyn ImageBackend>,
+        backend: Arc<dyn ImageBackend>,
         config: Config,
     ) -> Result<Node, StoreError> {
         let node_id = store.node_id()?;
@@ -244,6 +249,11 @@ impl Node {
                 },
             );
         }
+        let images: BTreeMap<_, _> = store
+            .images()?
+            .into_iter()
+            .map(|i| (i.id.clone(), i))
+            .collect();
         let unfinished = store.unfinished_operations()?;
         let (importing, committing, deleting) = images_in_progress(&unfinished);
         // Statuses rebuilt at start are reported under a fresh revision.
@@ -251,16 +261,22 @@ impl Node {
         let log = EventLog::new(revision, config.event_history);
         let config_limits = (config.max_suspends, config.max_restores);
 
+        let machines = records
+            .iter()
+            .map(|r| (r.id().to_owned(), r.clone()))
+            .collect();
         let node = Node {
             inner: Arc::new(Inner {
                 node_id,
                 config,
                 runtimes,
-                images,
+                images: backend,
                 state: Mutex::new(State {
                     store,
                     log,
                     statuses,
+                    machines,
+                    images,
                     importing,
                     committing,
                     reserved: HashMap::new(),

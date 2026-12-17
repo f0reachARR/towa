@@ -66,17 +66,9 @@ impl Node {
         // The generation given up on, with why. Not retried until it changes.
         let mut given_up: Option<(u64, ErrorDetail)> = None;
         loop {
-            let read = self.state().store.machine(id);
-            let record = match read {
-                Ok(Some(r)) if !r.deleted => r,
-                Ok(_) => return,
-                Err(e) => {
-                    // The machine is still declared: its reconciler stays, and tries again.
-                    internal(e);
-                    let _ = tokio::time::timeout(backoff, notify.notified()).await;
-                    backoff = (backoff * 2).min(self.inner.config.max_backoff);
-                    continue;
-                }
+            let read = self.state().machines.get(id).cloned();
+            let Some(record) = read.filter(|r| !r.deleted) else {
+                return;
             };
             let generation = record.generation();
             let outcome = match &given_up {
@@ -482,10 +474,7 @@ impl Node {
     /// Reserves room for the machine's disk, if it can be made now.
     fn reserve_create(&self, spec: &MachineSpec) -> Result<Option<Step>, Failure> {
         let mut st = self.state();
-        let image = st.store.image(&spec.image_id).map_err(|e| Failure {
-            detail: internal(e),
-            permanent: false,
-        })?;
+        let image = st.images.get(&spec.image_id).cloned();
         match image {
             Some(img) if img.state() == ImageState::Ready => {
                 // A machine that waited for its image (being committed) learns only now.
@@ -577,13 +566,9 @@ impl Node {
     fn finish_deletion(&self, record: &MachineRecord) -> Finished {
         let mut st = self.state();
         let id = record.id().to_owned();
-        match st.store.machine(&id) {
-            Ok(Some(cur)) if cur.generation() == record.generation() => {}
-            Ok(_) => return Finished::Newer,
-            Err(e) => {
-                internal(e);
-                return Finished::Failed;
-            }
+        match st.machines.get(&id) {
+            Some(cur) if cur.generation() == record.generation() => {}
+            _ => return Finished::Newer,
         }
         let tomb = MachineRecord {
             spec: record.spec.clone(),
@@ -606,6 +591,7 @@ impl Node {
                 return Finished::Failed;
             }
         };
+        st.machines.insert(id.clone(), tomb);
         st.statuses.insert(id, status.clone());
         Self::emit(&mut st, revision, event::Object::Machine(status));
         drop(st);

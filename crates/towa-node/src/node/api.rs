@@ -160,7 +160,7 @@ impl Node {
     pub fn put_machine(&self, spec: MachineSpec) -> Result<u64, ErrorDetail> {
         self.validate_shape(&spec)?;
         let mut st = self.state();
-        let existing = st.store.machine(&spec.id).map_err(internal)?;
+        let existing = st.machines.get(&spec.id).cloned();
         let deleted = match &existing {
             None => self.declared_new(&st, &spec)?,
             Some(r) => match declared_again(&st, r, &spec)? {
@@ -203,6 +203,7 @@ impl Node {
                 Ok(tx.bump())
             })
             .map_err(internal)?;
+        st.machines.insert(id.clone(), record);
         st.statuses.insert(id.clone(), status.clone());
         st.log.push(Event {
             revision,
@@ -230,7 +231,7 @@ impl Node {
 
     pub fn forget_machine(&self, id: &str) -> Result<(), ErrorDetail> {
         let mut st = self.state();
-        let Some(r) = st.store.machine(id).map_err(internal)? else {
+        let Some(r) = st.machines.get(id) else {
             return Ok(());
         };
         if !r.deleted {
@@ -246,6 +247,7 @@ impl Node {
                 Ok(tx.bump())
             })
             .map_err(internal)?;
+        st.machines.remove(id);
         st.statuses.remove(id);
         Self::emit(
             &mut st,
@@ -260,8 +262,7 @@ impl Node {
     /// change what is declared.
     pub fn running(&self, id: &str) -> Result<(Arc<dyn Runtime>, String), ErrorDetail> {
         let st = self.state();
-        let record = st.store.machine(id).map_err(internal)?;
-        let Some(record) = record.filter(|r| !r.deleted) else {
+        let Some(record) = st.machines.get(id).filter(|r| !r.deleted) else {
             return Err(err(ErrorKind::MachineNotFound, format!("no machine {id}")));
         };
         let phase = st.statuses.get(id).map(|s| s.phase());
@@ -272,10 +273,9 @@ impl Node {
             ));
         }
         let user = st
-            .store
-            .image(&record.spec.image_id)
-            .map_err(internal)?
-            .map(|i| i.user)
+            .images
+            .get(&record.spec.image_id)
+            .map(|i| i.user.clone())
             .unwrap_or_default();
         let rt = self
             .inner
@@ -304,7 +304,7 @@ impl Node {
             revision: st.store.revision().map_err(internal)?,
             node: Some(node_status(&st, &self.inner.config)),
             machines,
-            images: st.store.images().map_err(internal)?,
+            images: st.images.values().cloned().collect(),
             operations,
         })
     }
@@ -334,9 +334,8 @@ impl Node {
         spec: &MachineSpec,
     ) -> Result<(), ErrorDetail> {
         let guest_written = st
-            .store
-            .image(&spec.image_id)
-            .map_err(internal)?
+            .images
+            .get(&spec.image_id)
             .is_some_and(|i| i.guest_written);
         let takes = self
             .inner
@@ -360,7 +359,7 @@ impl Node {
 }
 
 fn check_image(st: &State, spec: &MachineSpec) -> Result<(), ErrorDetail> {
-    match st.store.image(&spec.image_id).map_err(internal)? {
+    match st.images.get(&spec.image_id) {
         Some(img) if img.state() == ImageState::Ready => Ok(()),
         None if st.importing.contains(&spec.image_id) => Ok(()),
         _ => Err(err(ErrorKind::ImageNotFound, "the node has no such image")
