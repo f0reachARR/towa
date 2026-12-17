@@ -28,7 +28,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tonic::transport::Channel;
 use towa_guest_proto::v1::ShutdownRequest;
 use towa_guest_proto::v1::guest_client::GuestClient;
@@ -97,12 +96,6 @@ const IMAGE_NEW: &str = "image.new";
 /// runsc runs this in the sandbox before a checkpoint and after a restore (see the agent).
 const SAVE_RESTORE_ARGV: &str = "/run/towa/agent --save-restore";
 
-/// The SHA-256 of the file at `path`, in hex: the name of the directory the
-/// guest agent is installed in.
-fn sha256_file(path: &Path) -> std::io::Result<String> {
-    Ok(hex::encode(Sha256::digest(std::fs::read(path)?)))
-}
-
 impl Gvisor {
     pub fn new(cfg: Config, pool: Arc<ThinPool>, db: &Path) -> Result<Self> {
         let store = Store::open(db).map_err(store_failure)?;
@@ -117,7 +110,8 @@ impl Gvisor {
         for d in ["agents", "runsc", "m"] {
             std::fs::create_dir_all(cfg.base_dir.join(d)).map_err(|e| io(d, e))?;
         }
-        let agent_hash = sha256_file(&cfg.agent).map_err(|e| io("the guest agent", e))?;
+        // The name of the directory the guest agent is installed in.
+        let agent_hash = suspend::file_hash(&cfg.agent)?;
         // A checkpoint restores with the same runsc, host kernel and CPU.
         let fingerprint = suspend::fingerprint(
             CLASS,

@@ -178,6 +178,43 @@ pub(crate) fn ensure_parent_cgroup(prefix: &str) -> Result<()> {
     Ok(())
 }
 
+/// Mounts `src` (a device, or a name for a tmpfs) of `fstype` at `target` with `flags` and
+/// the filesystem's `data`, by the system call: no process.
+pub(crate) fn mount(
+    src: &str,
+    target: &Path,
+    fstype: &str,
+    flags: libc::c_ulong,
+    data: &str,
+) -> Result<()> {
+    let c = |s: &[u8]| {
+        std::ffi::CString::new(s).map_err(|_| internal(format!("mount: a NUL in {s:?}")))
+    };
+    let (src_c, target_c) = (
+        c(src.as_bytes())?,
+        c(target.as_os_str().as_encoded_bytes())?,
+    );
+    let (fstype_c, data_c) = (c(fstype.as_bytes())?, c(data.as_bytes())?);
+    // SAFETY: NUL-terminated strings that outlive the call.
+    let rc = unsafe {
+        libc::mount(
+            src_c.as_ptr(),
+            target_c.as_ptr(),
+            fstype_c.as_ptr(),
+            flags,
+            data_c.as_ptr().cast(),
+        )
+    };
+    if rc != 0 {
+        return Err(internal(format!(
+            "mounting {src} ({fstype}) at {}: {}",
+            target.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
 /// Whether something is mounted at `path` (another device than its parent).
 pub(crate) fn is_mounted(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;

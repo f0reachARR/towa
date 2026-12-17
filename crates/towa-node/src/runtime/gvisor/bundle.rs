@@ -8,7 +8,7 @@ use towa_node_proto::v1::MachineSpec;
 
 use super::Gvisor;
 use crate::runtime::Result;
-use crate::runtime::disk::{self, internal, is_mounted, run};
+use crate::runtime::disk::{self, internal, is_mounted};
 
 /// Every capability, for the sandbox's root: in gVisor they act on the
 /// Sentry's kernel, not the host's (and gVisor leaves out what it lacks,
@@ -158,33 +158,23 @@ impl Gvisor {
         // the sandbox cannot fill the host's disk through it.
         let io_dir = dir.join("io");
         if !is_mounted(&io_dir) {
-            run(
-                "mount",
-                &[
-                    "-t",
-                    "tmpfs",
-                    "-o",
-                    "size=64k,nr_inodes=16,mode=700,nosuid,nodev,noexec",
-                    "towa-io",
-                    &io_dir.to_string_lossy(),
-                ],
-            )
-            .await?;
+            disk::mount(
+                "towa-io",
+                &io_dir,
+                "tmpfs",
+                libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                "size=64k,nr_inodes=16,mode=700",
+            )?;
         }
         let rootfs = dir.join("rootfs");
         if !is_mounted(&rootfs) {
-            run(
-                "mount",
-                &[
-                    "-t",
-                    "ext4",
-                    "-o",
-                    "nosuid,nodev,discard",
-                    &disk.to_string_lossy(),
-                    &rootfs.to_string_lossy(),
-                ],
-            )
-            .await?;
+            disk::mount(
+                &disk.to_string_lossy(),
+                &rootfs,
+                "ext4",
+                libc::MS_NOSUID | libc::MS_NODEV,
+                "discard",
+            )?;
         }
         let config =
             serde_json::to_vec_pretty(&self.bundle(sandbox, spec, net, agent)).expect("JSON");
