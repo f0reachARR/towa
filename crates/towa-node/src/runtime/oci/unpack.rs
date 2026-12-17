@@ -114,11 +114,14 @@ fn xattrs<R: Read>(entry: &mut tar::Entry<'_, R>) -> IoResult<Vec<(String, Vec<u
 ///
 /// What a layer deletes it deletes from the layers under it, in no particular
 /// order among its own entries, so deletions wait for the end of the layer
-/// and skip what the layer itself wrote.
+/// and skip what the layer itself wrote. They are kept as the layer names them
+/// and resolved at the end: a link the layer wrote meanwhile on their way is
+/// followed inside the root then, as any other path.
 fn apply_layer<R: Read>(archive: R, root: &Path, budget: &mut Budget) -> IoResult<()> {
     let mut archive = tar::Archive::new(archive);
     let mut written: HashSet<PathBuf> = HashSet::new();
-    let mut gone: Vec<PathBuf> = Vec::new();
+    // As named in the layer: (directory, name) whited out, and directories made opaque.
+    let mut gone: Vec<(PathBuf, String)> = Vec::new();
     let mut emptied: Vec<PathBuf> = Vec::new();
     for entry in archive.entries()? {
         let mut entry = entry.map_err(bad)?;
@@ -131,7 +134,7 @@ fn apply_layer<R: Read>(archive: R, root: &Path, budget: &mut Budget) -> IoResul
         let parent = path.parent().unwrap_or(Path::new(""));
         match name.as_deref() {
             Some(OPAQUE) => {
-                emptied.push(inside(root, parent, true)?);
+                emptied.push(parent.to_owned());
                 continue;
             }
             Some(n) if n.starts_with(WHITEOUT) => {
@@ -139,8 +142,7 @@ fn apply_layer<R: Read>(archive: R, root: &Path, budget: &mut Budget) -> IoResul
                 if victim.is_empty() || victim == "." || victim == ".." {
                     return Err(bad(format!("a whiteout of {victim:?}")));
                 }
-                let target = inside(root, parent, true)?.join(victim);
-                gone.push(target);
+                gone.push((parent.to_owned(), victim.to_owned()));
                 continue;
             }
             _ => {}
@@ -158,7 +160,7 @@ fn apply_layer<R: Read>(archive: R, root: &Path, budget: &mut Budget) -> IoResul
             written.insert(dest);
         }
     }
-    delete_after(emptied, gone, &written)
+    delete_after(root, emptied, gone, &written)
 }
 
 /// Writes one entry of a layer at `dest`, with its owner, mode and extended attributes.
@@ -236,21 +238,37 @@ fn write_entry<R: Read>(
 }
 
 /// What a layer deleted, at its end: the contents of the directories it made opaque and the
-/// paths it whited out, except what it wrote itself.
+/// paths it whited out, except what it wrote itself. Each path is resolved inside `root` now,
+/// so a link written by the layer after the deletion was named is followed inside the root.
 fn delete_after(
+    root: &Path,
     emptied: Vec<PathBuf>,
-    gone: Vec<PathBuf>,
+    gone: Vec<(PathBuf, String)>,
     written: &HashSet<PathBuf>,
 ) -> IoResult<()> {
-    for dir in emptied {
-        for child in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let p = child.path();
-            if !written.iter().any(|w| w == &p || w.starts_with(&p)) {
-                remove(&p)?;
+    if !emptied.is_empty() {
+        // What was written and every directory on its way: a child of an opaque directory
+        // stays if it is one of them.
+        let mut kept: HashSet<&Path> = HashSet::new();
+        for w in written {
+            for a in w.ancestors() {
+                if !kept.insert(a) {
+                    break;
+                }
+            }
+        }
+        for dir in emptied {
+            let dir = inside(root, &dir, true)?;
+            for child in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let p = child.path();
+                if !kept.contains(p.as_path()) {
+                    remove(&p)?;
+                }
             }
         }
     }
-    for path in gone {
+    for (dir, name) in gone {
+        let path = inside(root, &dir, true)?.join(name);
         if !written.contains(&path) {
             remove(&path)?;
         }
@@ -386,6 +404,39 @@ mod tests {
         assert!(!root.join("b").exists());
         assert!(!root.join("a/1").exists());
         assert!(root.join("a/3").exists());
+    }
+
+    #[test]
+    fn a_link_written_after_a_whiteout_cannot_lead_its_deletion_out() {
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let outside = host.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep"), b"host").unwrap();
+        std::fs::write(outside.join("passwd"), b"host").unwrap();
+        let to = outside.to_str().unwrap();
+        // The deletions of a layer come at its end, after the links it wrote to the paths
+        // they name: an opaque directory, and a whiteout, each then replaced by a link out.
+        apply_layer(
+            &layer(|b| {
+                file(b, "a/.wh..wh..opq", b"");
+                symlink(b, "a", to);
+                file(b, "b/.wh.passwd", b"");
+                symlink(b, "b", "../outside");
+            })[..],
+            &root,
+            &mut Budget::default(),
+        )
+        .unwrap();
+        assert!(
+            outside.join("keep").exists(),
+            "emptied a directory outside the root"
+        );
+        assert!(
+            outside.join("passwd").exists(),
+            "deleted a file outside the root"
+        );
     }
 
     #[test]
