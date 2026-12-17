@@ -426,7 +426,7 @@ async fn insert_held(
 }
 
 /// Whether the caller may see a Credential: an operator, its owner (a token with
-/// credentials:write that reaches its project, if any), or one who sees the project it is
+/// credentials:read, or write, that reaches its project, if any), or one who sees the project it is
 /// shared with. What `list_credentials` picks in SQL.
 pub(super) async fn may_see(
     s: &AppState,
@@ -440,7 +440,7 @@ pub(super) async fn may_see(
     if caller.owns(
         &r.get::<String, _>("owner"),
         project.as_deref(),
-        Scope::CredentialsWrite,
+        Scope::CredentialsRead,
     ) {
         return Ok(true);
     }
@@ -469,7 +469,7 @@ pub(super) async fn list_credentials(
             format!("${}", binds.len())
         };
         let mut any: Vec<String> = vec![];
-        if caller.has_scope(Scope::CredentialsWrite) {
+        if caller.has_scope(Scope::CredentialsRead) {
             let owner = mark(&caller.authority);
             any.push(match &caller.projects {
                 None => format!("c.owner = {owner}"),

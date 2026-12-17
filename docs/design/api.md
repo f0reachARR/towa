@@ -105,6 +105,7 @@ egress の Principal（[ADR 5](../adr/0005-principal-egress.md)）は、作成�
 | `images:write` | Image の取り込みと削除、Template の作成と削除 | member |
 | `projects:admin` | Project のメンバーの変更 | admin |
 | `tokens:write` | 自分のトークンから狭めたトークンを作る、取り消す | （役割は問わない） |
+| `credentials:read` | 自分の Credential を読む、一覧する。`credentials:write` はこれを含む | （役割は問わない） |
 | `credentials:write` | 自分の Credential を取り消す（段階 1e）。自分の値を送って、自分の Credential を登録する（段階 2a）。マシンの外でのログインを始める（段階 2g。Project で共有するには、その Project の `projects:admin` も要る） | （役割は問わない） |
 | `egress:grant` | マシンへの期限つきの許可の作成と取り消し（段階 1e） | admin |
 | `operator` | Node、Principal、Project の作成。egress の資源（secret source、ruleset、profile）の変更と、Credential の登録（段階 1e）。OAuth App の変更（段階 2g） | 運用者 |
@@ -116,6 +117,7 @@ exec を許された人は exec で中継を動かせるので、`machines:exec`
 段階 2f から、Machine を操作するスコープ（`machines:write`、`machines:exec`、`machines:port`、commit の `images:write`）は、役割に加えて、マシンの共有の一覧に入っていることも求める（[マシンを操作できる人](sharing.md)）。
 
 段階 1e より前に作ったトークンは、作ったときの全スコープしか持たないので、`credentials:write` と `egress:grant` を持たない。
+`credentials:read` は、取り消しや登録をさせずに自分の Credential を見せるトークンのためにある。`credentials:write` を持つトークンは `credentials:read` も持つものとして扱い、そこから `credentials:read` だけのトークンを作れる。
 スコープ、エラーの種類、イベントの種類は、コードでは列挙型で定義している（`towa-api` の `auth::Scope`、`error::Kind`、`events::EventKind`）。egress の資源と API は [egress](egress.md#api-の資源) に書いた。
 
 最初の運用者とそのトークンは、`towa-api bootstrap` で DB に直接作る。

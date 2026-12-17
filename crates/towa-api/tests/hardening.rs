@@ -677,6 +677,22 @@ async fn own_credentials_and_logins_follow_the_token() {
         )
         .await;
         assert_eq!(listed(in_none).await, vec![id(&mine)], "{name}");
+        // credentials:read (decided): her own listed and read, but not revoked.
+        let only_read = token(&api, &alice.token, json!({"scopes": ["credentials:read"]})).await;
+        assert_eq!(listed(only_read.clone()).await, both, "{name}");
+        let path = format!("/v1/credentials/{}", id(&mine));
+        let (st, v) = call(&api, &only_read, Method::GET, &path, None).await;
+        assert_eq!(st, 200, "{name}: {v}");
+        let (st, v) = call(&api, &only_read, Method::DELETE, &path, None).await;
+        assert_eq!(st, 403, "{name}: {v}");
+        // A token with credentials:write makes one with credentials:read (it implies it).
+        let writer = token(
+            &api,
+            &alice.token,
+            json!({"scopes": ["credentials:write", "tokens:write"]}),
+        )
+        .await;
+        token(&api, &writer, json!({"scopes": ["credentials:read"]})).await;
         // A token narrowed to q tells p apart from a project that is not there in nothing.
         let tok_q = token(
             &api,

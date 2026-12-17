@@ -96,7 +96,7 @@ paths:
       x-towa-scope: none
       description: 'scope は求めない。取り消されたものも含め作成順に、呼び手が見てよいものだけを DB で選んで返す：
 
-        運用者はすべて、ほかは自分が owner のもの（トークンが credentials:write を持ち、共有先の project があれば
+        運用者はすべて、ほかは自分が owner のもの（トークンが credentials:read か credentials:write を持ち、共有先の project があれば
 
         それに届くもの）と、共有先の project で machines:read を持つもの。
 
@@ -126,7 +126,7 @@ paths:
       - credentials
       summary: Credential を一つ見る
       x-towa-scope: none
-      description: scope は求めない。見てよくない Credential（運用者でもなく、credentials:write を持ち共有先の project に届く owner のトークンでもなく、共有先の project で machines:read もない）は NOT_FOUND。
+      description: scope は求めない。見てよくない Credential（運用者でもなく、credentials:read か credentials:write を持ち共有先の project に届く owner のトークンでもなく、共有先の project で machines:read もない）は NOT_FOUND。
       responses:
         '200':
           description: Credential（ログインがあればその状態を `login` に）。
@@ -2526,6 +2526,7 @@ components:
       - images:write
       - projects:admin
       - tokens:write
+      - credentials:read
       - credentials:write
       - egress:grant
       - operator

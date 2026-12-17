@@ -532,6 +532,9 @@ pub enum Scope {
     ProjectsAdmin,
     #[value(name = "tokens:write")]
     TokensWrite,
+    /// Reading one's own Credentials (credentials:write implies it).
+    #[value(name = "credentials:read")]
+    CredentialsRead,
     #[value(name = "credentials:write")]
     CredentialsWrite,
     #[value(name = "egress:grant")]

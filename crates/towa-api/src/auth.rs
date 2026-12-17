@@ -38,6 +38,8 @@ crate::str_enum! {
         ImagesWrite = "images:write",
         ProjectsAdmin = "projects:admin",
         TokensWrite = "tokens:write",
+        /// Reading and listing one's own Credentials. credentials:write implies it.
+        CredentialsRead = "credentials:read",
         /// Revoking one's own Credentials (stage 1e). Registering them, and the egress
         /// resources, are an operator's (docs/design/egress.md).
         CredentialsWrite = "credentials:write",
@@ -78,6 +80,7 @@ pub fn role_for(scope: Scope) -> Role {
         | Scope::MachinesPort
         | Scope::ImagesWrite
         | Scope::TokensWrite
+        | Scope::CredentialsRead
         | Scope::CredentialsWrite
         | Scope::Operator => Role::Member,
     }
@@ -114,10 +117,15 @@ impl Caller {
         }
     }
 
-    /// The token has `scope`, or one that implies it (machines:exec implies machines:port).
+    /// The token has `scope`, or one that implies it (machines:exec implies machines:port,
+    /// credentials:write credentials:read).
     pub fn has_scope(&self, scope: Scope) -> bool {
-        self.scopes.contains(&scope)
-            || (scope == Scope::MachinesPort && self.scopes.contains(&Scope::MachinesExec))
+        let implied = match scope {
+            Scope::MachinesPort => Some(Scope::MachinesExec),
+            Scope::CredentialsRead => Some(Scope::CredentialsWrite),
+            _ => None,
+        };
+        self.scopes.contains(&scope) || implied.is_some_and(|s| self.scopes.contains(&s))
     }
 
     /// Whether the token reaches `project` (None: something of no project, which it does).
