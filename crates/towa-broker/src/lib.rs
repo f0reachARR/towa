@@ -73,7 +73,9 @@ impl BrokerService for Service {
             })?;
         let answer = match out {
             Resolved::Value { fields, expires_ms } => {
-                tracing::debug!(credential = %t.r#ref, machine = %t.client, "resolved");
+                // At info: a record of which machine got which Credential, and rare (kanata
+                // keeps the answer for its TTL). The e2e checks it.
+                tracing::info!(credential = %t.r#ref, machine = %t.client, "resolved");
                 Resolution {
                     value: Some(Value {
                         fields: fields.into_iter().collect(),
