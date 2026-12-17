@@ -59,14 +59,23 @@ message HelloResponse {
 }
 
 message ConfigureRequest {
-  string hostname = 1;               // 使わない。ホスト名は HelloRequest.hostname で渡す。
+  // 非推奨（v1 では消さない）。towa-node は設定せず、towa-guest-agent も読まない。ホスト名は
+  // HelloRequest.hostname で渡す。
+  string hostname = 1;
   Network network = 2;
   Dns dns = 3;
+  // 非推奨（v1 では消さない）。towa-node は設定せず、towa-guest-agent も読まない。時計は
+  // NotifyRestoredRequest.wall_clock_unix_nanos で合わせる。
   int64 wall_clock_unix_nanos = 4;
   // egress を通すマシン（段階 1e）で、プロキシの CA と、プレースホルダーを渡す。
   CaBundle ca = 5;
-  map<string, string> env = 6;       // 以後の exec に足す環境変数（プレースホルダーを含む）。
-  repeated File files = 7;           // ファイルの形のプレースホルダーなど。/run の下だけ。
+  // 以後の exec に足す環境変数。towa-guest-agent は読むが、towa-node はまだ設定しない（Image の
+  // Env を渡す経路として残す。docs/design/protocols.md）。egress のプレースホルダーは、ゲストが
+  // egress_proxy から自分で読む。
+  map<string, string> env = 6;
+  // ファイルの形のプレースホルダーなど。/run の下だけ。towa-guest-agent は書くが、towa-node は
+  // まだ設定しない。
+  repeated File files = 7;
   // egress を通すマシンで、kanata の内部の名前（例："proxy.internal"）。ゲストはここから
   // whoami とプレースホルダーを読み、プレースホルダーを slot の hints.env の名前で exec の環境変数に足す。
   string egress_proxy = 8;
@@ -100,6 +109,7 @@ message ConfigureResponse {
 }
 
 message NotifyRestoredRequest {
+  // towa-node は RESUME を設定するが、towa-guest-agent はまだ読まない（FORK を足すときに使う）。
   RestoreReason reason = 1;
   int64 wall_clock_unix_nanos = 2;
 }
