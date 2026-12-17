@@ -19,11 +19,13 @@ use crate::store::{MachineRecord, SharedStore, Store, StoreError};
 
 mod api;
 mod egress;
+mod guests;
 mod operations;
 mod reconcile;
 mod status;
 
 pub use crate::runtime::MIB;
+pub use guests::Guest;
 
 pub const COND_RECONCILING: condition::Type = condition::Type::Reconciling;
 
@@ -152,6 +154,8 @@ struct State {
     /// Unfinished operations' progress since they were last written: reported, not kept (an
     /// operation that resumes after a restart reports it again).
     progress: HashMap<String, Operation>,
+    /// Running machines' guest agents, for the data plane.
+    guests: guests::Guests,
 }
 
 enum Reservation {
@@ -307,6 +311,7 @@ impl Node {
                     reserved: HashMap::new(),
                     deleting,
                     progress: HashMap::new(),
+                    guests: guests::Guests::default(),
                 }),
                 wakers: Mutex::new(HashMap::new()),
                 machines_changed: Notify::new(),
@@ -396,6 +401,7 @@ impl Node {
                 return;
             }
         };
+        st.guests.phase_changed(id, old.phase(), new.phase());
         st.statuses.insert(id.to_owned(), new.clone());
         st.log.push(Event {
             revision,

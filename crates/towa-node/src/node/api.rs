@@ -204,6 +204,9 @@ impl Node {
             })
             .map_err(internal)?;
         st.machines.insert(id.clone(), record);
+        if deleted {
+            st.guests.phase_changed(&id, Phase::Running, Phase::Deleted);
+        }
         st.statuses.insert(id.clone(), status.clone());
         st.log.push(Event {
             revision,

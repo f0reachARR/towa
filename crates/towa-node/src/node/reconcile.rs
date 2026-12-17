@@ -612,6 +612,7 @@ impl Node {
             }
         };
         st.machines.insert(id.clone(), tomb);
+        st.guests.phase_changed(&id, Phase::Running, Phase::Deleted);
         st.statuses.insert(id, status.clone());
         Self::emit(&mut st, revision, event::Object::Machine(status));
         drop(st);
