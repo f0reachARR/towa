@@ -13,6 +13,7 @@
 - **本文**：`url`（http か https）、`kinds`（イベントの種類か、`*` で終わる前置き。省くとすべて）、`description`。`PATCH` では、これらと `enabled` を変えられる。
 - **始まり**：作った時点より後のイベントから送る。過去のイベントは送らない（要るなら `GET /v1/events` で読む）。
 - **秘密**：署名の鍵（`whsec_` で始まる）は、作ったときの応答にだけ載る。同じ冪等キーで送り直したときの応答と、読むときの応答には載らない。towa-api に towa-broker の鍵（`[broker]`）があれば、それで封じて DB に置く。なければ、そのまま置く。
+- **数**：Webhook は Project ごとに 20 まで（超えると `409`）。同時に作っても、Project の行を押さえて一つずつ数える。
 - **マシンのトークン**：呼べない（`403`）。
 - **イベント**：`webhook.created`、`webhook.changed`、`webhook.deleted`、`webhook.disabled`。URL はホスト名だけを載せ、誤りの文からも URL を除く。チャットの Webhook のように URL そのものが鍵になることがあり、イベントは Project の viewer も読むためである。
 - **持ち主**：Webhook は Project のもので、作った人のものではない。作った人が admin でなくなっても、Project から抜けても、送り続ける。

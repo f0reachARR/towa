@@ -7,6 +7,7 @@ use axum::routing::{get, post};
 use serde_json::{Value, json};
 use sqlx::Row;
 
+use super::access::{Table, owned};
 use super::{AppState, Begun, Reply, check_name, field, idempotent, opt_field, project};
 use crate::auth::{Caller, Scope};
 use crate::db::{Tx, now_ms};
@@ -270,126 +271,6 @@ async fn list_images(
     Ok(axum::Json(
         json!({"images": rows.iter().map(image_json).collect::<Vec<_>>()}),
     ))
-}
-
-/// A row of a project-owned table by ID, if the caller may use it with
-/// `scope`; NOT_FOUND otherwise.
-/// The tables of resources that belong to a project.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Table {
-    Images,
-    Templates,
-    Machines,
-    Operations,
-}
-
-impl Table {
-    fn select(self) -> &'static str {
-        match self {
-            Table::Images => "SELECT * FROM images WHERE id = $1",
-            Table::Templates => "SELECT * FROM templates WHERE id = $1",
-            Table::Machines => "SELECT * FROM machines WHERE id = $1",
-            Table::Operations => "SELECT * FROM operations WHERE id = $1",
-        }
-    }
-
-    fn noun(self) -> &'static str {
-        match self {
-            Table::Images => "image",
-            Table::Templates => "template",
-            Table::Machines => "machine",
-            Table::Operations => "operation",
-        }
-    }
-}
-
-/// A row of a project's resource, NOT_FOUND unless the caller may use its project with
-/// `scope`. A machine, to operate (any scope but reading and grants), also NOT_FOUND unless
-/// its list lets the caller in (docs/design/sharing.md).
-pub(crate) async fn owned(
-    s: &AppState,
-    caller: &Caller,
-    table: Table,
-    id: &str,
-    scope: Scope,
-) -> ApiResult<sqlx::any::AnyRow> {
-    let r = reach(s, caller, table, id, scope).await?;
-    let unlisted = matches!(table, Table::Machines)
-        && !matches!(scope, Scope::MachinesRead | Scope::EgressGrant)
-        && !crate::sharing::operates_row(caller, &r);
-    if unlisted {
-        return Err(not_listed(s, caller, &r).await);
-    }
-    Ok(r)
-}
-
-/// The refusal of a caller a machine's list leaves out: 403 to one who may read the machine
-/// (they know it is there), 404 to anyone else (docs/design/sharing.md).
-async fn not_listed(s: &AppState, caller: &Caller, r: &sqlx::any::AnyRow) -> ApiError {
-    let project: String = r.get("project");
-    if caller
-        .require(&s.db, &project, Scope::MachinesRead)
-        .await
-        .is_ok()
-    {
-        ApiError::denied("the machine is not shared with the caller (shared_with)")
-    } else {
-        ApiError::not_found(Table::Machines.noun())
-    }
-}
-
-/// A machine to delete: as to operate, or by an admin of its project whether its list lets
-/// them in or not (to clean up: deleting it reaches no Credential).
-pub(crate) async fn deletable(
-    s: &AppState,
-    caller: &Caller,
-    id: &str,
-) -> ApiResult<sqlx::any::AnyRow> {
-    let r = reach(s, caller, Table::Machines, id, Scope::MachinesWrite).await?;
-    let admin = || caller.require(&s.db, r.get::<&str, _>("project"), Scope::ProjectsAdmin);
-    if !crate::sharing::operates_row(caller, &r) && admin().await.is_err() {
-        return Err(not_listed(s, caller, &r).await);
-    }
-    Ok(r)
-}
-
-/// `owned` without the machine's list.
-async fn reach(
-    s: &AppState,
-    caller: &Caller,
-    table: Table,
-    id: &str,
-    scope: Scope,
-) -> ApiResult<sqlx::any::AnyRow> {
-    let what = table.noun();
-    let r = sqlx::query(table.select())
-        .bind(id)
-        .fetch_optional(&s.db.pool)
-        .await?
-        .ok_or_else(|| ApiError::not_found(what))?;
-    let project: String = r.get("project");
-    caller.require(&s.db, &project, scope).await.map_err(|e| {
-        if e.kind == Kind::NotFound {
-            ApiError::not_found(what)
-        } else {
-            e
-        }
-    })?;
-    // A machine's token: the machines it made and theirs, and itself to read (ADR 6). Any
-    // other machine is answered as one that is not there.
-    if let Some(me) = &caller.machine {
-        let reaches = match table {
-            Table::Machines => {
-                (id == me && scope == Scope::MachinesRead)
-                    || super::machines::descends(&s.db, me, id).await?
-            }
-            _ => scope == Scope::MachinesRead,
-        };
-        if !reaches {
-            return Err(ApiError::not_found(what));
-        }
-    }
-    Ok(r)
 }
 
 async fn show_image(

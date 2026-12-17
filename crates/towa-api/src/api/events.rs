@@ -184,10 +184,10 @@ async fn list(
     let limit = q.limit.unwrap_or(100).clamp(1, 1000) as usize;
     if let Some(m) = &q.machine {
         // The machine as the caller reaches it (its project's events are then the caller's).
-        let id = super::images::owned(
+        let id = super::access::owned(
             &s,
             &caller,
-            super::images::Table::Machines,
+            super::access::Table::Machines,
             m,
             Scope::MachinesRead,
         )
@@ -287,7 +287,7 @@ async fn stream(
             }
             if member_changed {
                 // Projects joined or left: judged from the change on.
-                match filter(&db, &caller, only.as_deref()).await {
+                match filter(&db, &caller.fresh(), only.as_deref()).await {
                     Ok(nf) => f = nf,
                     Err(_) => return,
                 }
@@ -301,7 +301,7 @@ async fn stream(
                 }
                 // Membership may have changed (a project joined shows within
                 // this period).
-                match filter(&db, &caller, only.as_deref()).await {
+                match filter(&db, &caller.fresh(), only.as_deref()).await {
                     Ok(nf) => f = nf,
                     Err(_) => return,
                 }

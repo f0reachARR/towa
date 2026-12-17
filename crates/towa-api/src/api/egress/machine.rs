@@ -8,7 +8,7 @@ use sqlx::Row;
 
 use super::grants::grant_json;
 use crate::api::AppState;
-use crate::api::images::{Table, owned};
+use crate::api::access::{Table, owned};
 use crate::auth::{Caller, Scope};
 use crate::db::now_ms;
 use crate::egress::fields::{check_fields, check_machine_tokens, fields_from};

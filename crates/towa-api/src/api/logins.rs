@@ -175,7 +175,9 @@ async fn device_code(s: &AppState, app: &App) -> ApiResult<DeviceCode> {
 pub const MAX_PENDING_LOGINS: i64 = 5;
 
 /// `409` if the authority has `MAX_PENDING_LOGINS` pending already (an expired code not yet
-/// swept does not count). On PostgreSQL two requests at once may both pass: the cap is soft.
+/// swept does not count). Asked before the OAuth App is, and again in the transaction that
+/// writes the login, with the authority's row held (`hold_authority`): two requests at once are
+/// counted one after the other.
 async fn under_cap<'c, E>(db: E, authority: &str) -> ApiResult<()>
 where
     E: sqlx::Executor<'c, Database = sqlx::Any>,
@@ -241,6 +243,7 @@ async fn start(
         Begun::Fresh(p) => p,
     };
     let result = async {
+        hold_authority(&mut p.tx, &caller.authority).await?;
         under_cap(&mut *p.tx, &caller.authority).await?;
         let new = New {
             app: &app,
@@ -252,6 +255,16 @@ async fn start(
     }
     .await;
     p.finish(result).await
+}
+
+/// Takes the authority's row until the transaction ends: logins started at once by one
+/// authority are counted one after the other.
+async fn hold_authority(tx: &mut crate::db::Tx<'_>, authority: &str) -> ApiResult<()> {
+    sqlx::query("UPDATE principals SET disabled = disabled WHERE id = $1")
+        .bind(authority)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 /// A login to keep, as `start` checked it.
@@ -314,18 +327,28 @@ async fn insert(
     Ok(Reply(StatusCode::CREATED, login_json(&r)))
 }
 
-/// A login, for its starter (the authority that started it) and operators; `404` to others.
+/// A login, for its starter (the authority that started it, with a token that may start one:
+/// credentials:write, and reaching the project it shares with, if any) and operators; `404`
+/// to others. The scope first: a token without it learns nothing of which IDs exist.
 async fn show(
     State(s): State<AppState>,
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
+    if !caller.is_operator() {
+        caller.require_scope(Scope::CredentialsWrite)?;
+    }
     let r = sqlx::query("SELECT * FROM logins WHERE id = $1")
         .bind(&id)
         .fetch_optional(&s.db.pool)
         .await?
         .ok_or_else(|| ApiError::not_found("login"))?;
-    if !caller.is_operator() && r.get::<String, _>("authority") != caller.authority {
+    let starter = caller.owns(
+        &r.get::<String, _>("authority"),
+        r.get::<Option<String>, _>("project").as_deref(),
+        Scope::CredentialsWrite,
+    );
+    if !caller.is_operator() && !starter {
         return Err(ApiError::not_found("login"));
     }
     Ok(axum::Json(login_json(&r)))

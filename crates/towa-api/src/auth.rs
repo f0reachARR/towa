@@ -9,7 +9,8 @@
 //! Revoking a token ends every token made from it: the chain is walked at
 //! every use.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use sqlx::Row;
@@ -56,30 +57,12 @@ crate::str_enum! {
     }
 }
 
-/// A role in a project; each includes the ones before it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    Viewer,
-    Member,
-    Admin,
-}
-
-impl Role {
-    pub fn parse(s: &str) -> Option<Role> {
-        match s {
-            "viewer" => Some(Role::Viewer),
-            "member" => Some(Role::Member),
-            "admin" => Some(Role::Admin),
-            _ => None,
-        }
-    }
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Role::Viewer => "viewer",
-            Role::Member => "member",
-            Role::Admin => "admin",
-        }
+crate::str_enum! {
+    /// A role in a project; each includes the ones before it (the order of the variants).
+    pub enum Role {
+        Viewer = "viewer",
+        Member = "member",
+        Admin = "admin",
     }
 }
 
@@ -115,6 +98,9 @@ pub struct Caller {
     /// The authority is an operator, who has every role in every project: what a machine's
     /// token, which never acts as an operator, still counts as its role.
     pub authority_operator: bool,
+    /// The authority's role in each project looked up so far: once per project for the
+    /// request this caller is made for (a long stream takes a `fresh` copy to look again).
+    roles: Arc<Mutex<HashMap<String, Option<Role>>>>,
 }
 
 impl Caller {
@@ -130,6 +116,21 @@ impl Caller {
     pub fn has_scope(&self, scope: Scope) -> bool {
         self.scopes.contains(&scope)
             || (scope == Scope::MachinesPort && self.scopes.contains(&Scope::MachinesExec))
+    }
+
+    /// Whether the token reaches `project` (None: something of no project, which it does).
+    pub fn reaches(&self, project: Option<&str>) -> bool {
+        match (project, &self.projects) {
+            (Some(p), Some(mine)) => mine.contains(p),
+            _ => true,
+        }
+    }
+
+    /// Whether the caller acts on its authority's own `owner`'s resource (a Credential, a
+    /// login) with `scope`: the authority is the owner, the token has the scope and reaches
+    /// the project the resource is shared with, if any.
+    pub fn owns(&self, owner: &str, project: Option<&str>, scope: Scope) -> bool {
+        self.authority == owner && self.has_scope(scope) && self.reaches(project)
     }
 
     /// An operator acting as one: the scope, and an operator as the authority.
@@ -172,6 +173,14 @@ impl Caller {
     /// `scope` in `project`: the token's scope and project restriction, and
     /// the authority's role there (operators have every role).
     pub async fn require(&self, db: &Db, project: &str, scope: Scope) -> ApiResult<()> {
+        self.require_in(&db.pool, project, scope).await
+    }
+
+    /// `require`, looking the role up on `conn` (a transaction's, say).
+    pub async fn require_in<'c, E>(&self, conn: E, project: &str, scope: Scope) -> ApiResult<()>
+    where
+        E: sqlx::Executor<'c, Database = sqlx::Any>,
+    {
         self.require_scope(scope)?;
         if let Some(p) = &self.projects
             && !p.contains(project)
@@ -180,41 +189,68 @@ impl Caller {
             // which names exist beyond its reach.
             return Err(ApiError::not_found("project"));
         }
-        if self.is_operator() || (self.machine.is_some() && self.authority_operator) {
+        if self.has_every_role() {
             return Ok(());
         }
-        let role = sqlx::query("SELECT role FROM members WHERE project = $1 AND principal = $2")
-            .bind(project)
-            .bind(&self.authority)
-            .fetch_optional(&db.pool)
-            .await?
-            .and_then(|r| Role::parse(&r.get::<String, _>(0)));
-        match role {
+        match self.role(conn, project).await? {
             Some(r) if r >= role_for(scope) => Ok(()),
             // Not telling apart "no such project" and "not yours".
             _ => Err(ApiError::not_found("project")),
         }
     }
 
+    /// An operator, or a machine's token whose authority is one: every role in every project.
+    fn has_every_role(&self) -> bool {
+        self.is_operator() || (self.machine.is_some() && self.authority_operator)
+    }
+
+    /// The authority's role in `project`, looked up once per caller.
+    async fn role<'c, E>(&self, conn: E, project: &str) -> ApiResult<Option<Role>>
+    where
+        E: sqlx::Executor<'c, Database = sqlx::Any>,
+    {
+        if let Some(r) = self.roles.lock().expect("not poisoned").get(project) {
+            return Ok(*r);
+        }
+        let role = sqlx::query("SELECT role FROM members WHERE project = $1 AND principal = $2")
+            .bind(project)
+            .bind(&self.authority)
+            .fetch_optional(conn)
+            .await?
+            .and_then(|r| Role::parse(&r.get::<String, _>(0)));
+        self.roles
+            .lock()
+            .expect("not poisoned")
+            .insert(project.to_owned(), role);
+        Ok(role)
+    }
+
+    /// This caller with no role looked up yet: for what outlives a request (a stream).
+    pub fn fresh(&self) -> Caller {
+        Caller {
+            roles: Default::default(),
+            ..self.clone()
+        }
+    }
+
     /// The projects this caller can see.
     pub async fn visible_projects(&self, db: &Db) -> ApiResult<Vec<String>> {
-        let all: Vec<String> =
-            if self.is_operator() || (self.machine.is_some() && self.authority_operator) {
-                sqlx::query("SELECT id FROM projects")
-                    .fetch_all(&db.pool)
-                    .await?
-                    .iter()
-                    .map(|r| r.get(0))
-                    .collect()
-            } else {
-                sqlx::query("SELECT project FROM members WHERE principal = $1")
-                    .bind(&self.authority)
-                    .fetch_all(&db.pool)
-                    .await?
-                    .iter()
-                    .map(|r| r.get(0))
-                    .collect()
-            };
+        let all: Vec<String> = if self.has_every_role() {
+            sqlx::query("SELECT id FROM projects")
+                .fetch_all(&db.pool)
+                .await?
+                .iter()
+                .map(|r| r.get(0))
+                .collect()
+        } else {
+            sqlx::query("SELECT project FROM members WHERE principal = $1")
+                .bind(&self.authority)
+                .fetch_all(&db.pool)
+                .await?
+                .iter()
+                .map(|r| r.get(0))
+                .collect()
+        };
         Ok(all
             .into_iter()
             .filter(|p| self.projects.as_ref().is_none_or(|s| s.contains(p)))
@@ -298,6 +334,7 @@ pub async fn authenticate(db: &Db, bearer: &str) -> ApiResult<Caller> {
                 projects,
                 expires_ms: expires,
                 machine,
+                roles: Default::default(),
             });
         }
         next = r.get("parent");

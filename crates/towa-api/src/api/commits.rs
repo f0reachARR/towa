@@ -8,7 +8,8 @@ use axum::routing::{get, post, put};
 use serde_json::{Value, json};
 use sqlx::Row;
 
-use super::images::{Table, claim_image, image_json, new_operation, operation_json, owned};
+use super::access::{Table, hold_operated, owned};
+use super::images::{claim_image, image_json, new_operation, operation_json};
 use super::{AppState, Begun, Reply, check_name, field, idempotent, opt_field, project};
 use crate::auth::{Caller, Scope};
 use crate::db::{Tx, now_ms};
@@ -98,6 +99,8 @@ async fn commit(
     let tx = &mut p.tx;
     let result: ApiResult<Reply> = async move {
         hold_machine(tx, &id).await?;
+        // The list again, with the row held: it may have changed since `owned`.
+        hold_operated(tx, &caller, &id, false).await?;
         let m = source(tx, &id).await?;
         super::images::user_supported(&m.hello, user.as_deref())?;
         let image = new_id("img");

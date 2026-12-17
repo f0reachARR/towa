@@ -6,7 +6,7 @@ use sqlx::Row;
 
 use super::machine_json;
 use crate::api::AppState;
-use crate::api::images::{Table, owned};
+use crate::api::access::{Table, owned};
 use crate::auth::{Caller, Scope};
 use crate::db::{Tx, now_ms};
 use crate::egress::Fields;

@@ -139,6 +139,8 @@ Principal とトークンの作成は、冪等キーの対象にしない。
 - 宣言の誤り（`declaration_error`）は、観測した誤りとは別の欄に置く。宣言がノードに届かない一時的な誤り（送り直す）と、ノードが断った永続の誤り（送り直さない）がここに入り、次に宣言が受け付けられたら消す。同じ欄にすると、ノードの報告と宣言の誤りが交互に書き換わり、そのたびにイベントが出てしまう。
 
 `deleted` にしたマシンは、ノードで消え終えたら制御ループが `ForgetMachine` を送り、API の上でも消し終えた印を付ける。
+`deleted` にしたマシンと消し終えたマシンは、もう何も変えられない。`PATCH` は何も変えずに `409`（`FAILED_PRECONDITION`）で断り、`DELETE` をもう一度送ると、何も変えずに今のマシンを返す。
+変更は、マシンの行を押さえてから、共有の一覧を読み直して判断する（[マシンを操作できる人](sharing.md)）。最初の確認のあとで一覧が変わっていれば、変わった一覧で断る。`connect`、Lease の作成、commit も同じである。
 
 ### ホスト名
 
@@ -172,7 +174,7 @@ Principal とトークンの作成は、冪等キーの対象にしない。
 [ADR 6](../adr/0006-machine-authority-and-broker.md) のとおり、マシンは自分のトークンで、方針の範囲のマシンを作れる。
 
 - **方針**：マシンの作成の本文の `spawn` に、`classes`（必須）、`templates`（ID か名前。省くと Project のどれでも）、`max_children`（1 から 64）、`depth`（1 から 4。既定 1 で、子はマシンを作れない）、`max_vcpus`、`max_memory_bytes`、`max_disk_bytes` を書く。方針を書くには、`machines:exec` も要る。方針はマシンの `spawn` に残り、後から変えられない。
-- **トークン**：方針を持つマシンには、towa-api がマシンの Principal（種類 `machine`、名前 `machine-<マシンの ID>`、`machine` にマシンを記録）とトークンを作る。権限の元はマシンの egress の Principal、持ち主はマシンの Principal で、上位層のサービスの委任のトークンと同じ形になる。イベントの持ち主の欄に、マシンの Principal がそのまま出る。マシンの Principal は、ほかのトークンの持ち主にも Project のメンバーにもなれず、手で作ることもできない。スコープは `machines:read`、`machines:write`、`machines:exec`（作る呼び出し元のトークンが三つとも持っていなければ断る）、Project はマシンの Project だけである。トークンはマシンの寿命に結びつき、期限も親もない（マシンを作ったトークンが先に切れても、マシンのトークンは残る）。マシンの削除を求めた時点と、トークンを運ぶ Credential を取り消した時点で、マシンの Principal を無効にし、トークンを取り消す。Credential の取り消しは、そのマシンの子孫のトークンも止める（子孫は、そのマシンのトークンで作られたため）。トークンに親がないので、利用者が `/v1/tokens/{id}` で取り消すことはできない（運用者はできる）。止めるには、マシンを消すか Credential を取り消す。egress の Principal が運用者でも、マシンのトークンは運用者として振る舞わない（Project の役割の判定だけは運用者として数える）。
+- **トークン**：方針を持つマシンには、towa-api がマシンの Principal（種類 `machine`、名前 `machine-<マシンの ID>`、`machine` にマシンを記録）とトークンを作る。権限の元はマシンの egress の Principal、持ち主はマシンの Principal で、上位層のサービスの委任のトークンと同じ形になる。イベントの持ち主の欄に、マシンの Principal がそのまま出る。マシンの Principal は、ほかのトークンの持ち主にも Project のメンバーにもなれず、手で作ることもできない。スコープは `machines:read`、`machines:write`、`machines:exec`（作る呼び出し元のトークンが三つとも持っていなければ断る）、Project はマシンの Project だけである。トークンはマシンの寿命に結びつき、期限も親もない（マシンを作ったトークンが先に切れても、マシンのトークンは残る）。マシンの削除を求めた時点と、トークンを運ぶ Credential を取り消した時点で、マシンの Principal を無効にし、トークンを取り消す。どちらも、そのマシンの子孫のトークンを同じトランザクションで止める（子孫は、そのマシンのトークンで作られたため）。子孫の削除が後で失敗しても、トークンは止まったままである。マシンの削除で Credential を取り消すと、egress の版を上げる。トークンに親がないので、利用者が `/v1/tokens/{id}` で取り消すことはできない（運用者はできる）。止めるには、マシンを消すか Credential を取り消す。egress の Principal が運用者でも、マシンのトークンは運用者として振る舞わない（Project の役割の判定だけは運用者として数える）。
 - **届け方**：トークンは towa-broker の値（`credentials.machine` にマシンを記録した Credential）にし、towa-api の設定の `[broker]` の `machine_token_slot`（`towa.token` など）の slot に結びつける。その slot の ruleset がマシンの profile か追加の ruleset になければ、作成を断る。この Credential は、ほかのマシンには結びつけられず、towa-broker もほかのマシンには答えない。方針を持つマシンは `network = egress` でなければならない。
 - **届く範囲**：マシンのトークンで呼べる経路を、Template と Image を読むこと、マシンの一覧と作成、マシンを読む、変える、消す、入る（`connect`）、egress を読むこと、イベントを読むこと（一覧とストリーム）に限る。ほかの経路は `403` で断る。マシンを引く経路では、自分が作ったマシンとその子孫に限り（自分自身は読むだけ）、ほかのマシンは無いものとして `404` で答える。一覧も、自分の子孫だけを返す。イベントは、自分と子孫（孫以下を含む）を対象とするものだけを返す。ストリームでは、開いた後に作られた子孫も、その `machine.created` から加える。イベントには、子孫を操作した人の Principal とトークンの ID も、ほかの呼び出し元と同じく載る。
 - **子の検査**：子の Project と egress の Principal は親と同じになる。Template のランタイムクラスと Template が方針の中にあり、生きている子の数が `max_children` 未満で、大きさが方針の上限以下であることを確かめる。egress は、profile が親と同じ（省くと親のものを入れる）、追加の ruleset が親の持つものの中から、Credential が親に結びついているものの中から（親のトークンは除く）でなければならない。親が `network = none` なら、子も `none` に限る。子に方針を書くときは、親の方針の中に収まり（`depth` は親より小さい）なければならない。
@@ -185,7 +187,7 @@ Principal とトークンの作成は、冪等キーの対象にしない。
 
 - マシンのトークンでの Lease の作成。今は `403` で断る。
 - 子のマシンの中から、ノードのデータプレーンに直接つなぐこと。データプレーンの宛先はホストの中の名前なので、ゲストからは届かない。今は、親の中のエージェントは towa-mcp の exec を使う。ポートの転送には、ゲストから届く宛先（kanata を通す名前）が要る。
-- 子の削除が一部だけ失敗したときに、後から消し直すこと。消えなかった子が方針を持つと、そのトークンは生きたままになる。
+- 子の削除が一部だけ失敗したときに、後から消し直すこと。消えなかった子のトークンは、親の削除と同時に止まっている。
 - 名前が重なったときの `409` は、マシンのトークンにも、届かないマシンの名前があることを教えてしまう。
 - マシンのトークンでの一覧は、マシンごとに親をたどるので、マシンが多いと遅い。
 
@@ -208,8 +210,8 @@ Principal とトークンの作成は、冪等キーの対象にしない。
 | --- | --- | --- |
 | OAuth App の登録、消す | `PUT`、`DELETE /v1/oauth-apps/{name}` | `operator` |
 | OAuth App を読む、一覧 | `GET /v1/oauth-apps/{name}`、`GET /v1/oauth-apps` | `credentials:write`（ログインできる人）か運用者（マシンのトークンは除く） |
-| ログインを始める | `POST /v1/logins`（冪等キーが要る） | `credentials:write`。`project` を渡すと、その Project の `projects:admin`。共有の Credential のログインし直しも、その Project の `projects:admin`。途中のログインは一人 5 つまで（超えると `409`） |
-| ログインを読む | `GET /v1/logins/{id}` | 始めた人（権限の元）か運用者。ほかは `404` |
+| ログインを始める | `POST /v1/logins`（冪等キーが要る） | `credentials:write`。`project` を渡すと、その Project の `projects:admin`。共有の Credential のログインし直しも、その Project の `projects:admin`。途中のログインは一人 5 つまで（超えると `409`。同時に始めても、権限の元の行を押さえて一つずつ数える） |
+| ログインを読む | `GET /v1/logins/{id}` | 始めた人（権限の元）の、`credentials:write` を持ち、ログインが共有する Project に届くトークンか、運用者。スコープのないトークンは、ログインを引く前に `403`。ほかは `404` |
 
 - **マシンのトークン**：どの経路も `MACHINE_ROUTES` に入れていないので、`403` で断る。
 - **表**：`oauth_apps`（運用者の資源）、`logins`（ログインの資源。`device_code` は封じて置き、終わると `user_code`、`verification_uri` と一緒に消す）、`credential_logins`（Credential ごとに一行。refresh token は封じて置く。アクセストークンの期限、次に更新する時刻 `refresh_ms`、失敗の回数と最後の誤り、`credential.login_refresh_failing` を出した時刻 `failing_ms`、借用）。

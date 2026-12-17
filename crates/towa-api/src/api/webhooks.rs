@@ -10,7 +10,7 @@ use sqlx::Row;
 use super::{AppState, Begun, Reply, idempotent, opt_field};
 use crate::auth::{Caller, Scope};
 use crate::db::{flag, now_ms};
-use crate::error::{ApiError, ApiResult, Kind};
+use crate::error::{ApiError, ApiResult};
 use crate::events::{EventKind, emit};
 use crate::ids::new_id;
 use crate::webhooks::{KIND_WILDCARD, check_url, json as webhook_json, keep_secret, new_secret};
@@ -95,6 +95,30 @@ fn description(body: &Value) -> ApiResult<Option<String>> {
     Ok(d.map(str::to_owned))
 }
 
+/// The most webhooks one project may have: each is a task delivering its events.
+pub const MAX_WEBHOOKS_PER_PROJECT: i64 = 20;
+
+/// `409` if the project has `MAX_WEBHOOKS_PER_PROJECT` webhooks. With the project's row held
+/// until the transaction ends: two made at once are counted one after the other.
+async fn under_cap(tx: &mut crate::db::Tx<'_>, project: &str) -> ApiResult<()> {
+    sqlx::query("UPDATE projects SET name = name WHERE id = $1")
+        .bind(project)
+        .execute(&mut **tx)
+        .await?;
+    let n: i64 = sqlx::query("SELECT COUNT(*) FROM webhooks WHERE project = $1")
+        .bind(project)
+        .fetch_one(&mut **tx)
+        .await?
+        .get(0);
+    if n >= MAX_WEBHOOKS_PER_PROJECT {
+        return Err(ApiError::precondition(format!(
+            "at most {MAX_WEBHOOKS_PER_PROJECT} webhooks in a project: remove one first"
+        ))
+        .with("webhooks", n));
+    }
+    Ok(())
+}
+
 /// A webhook for a project's events from now on. Its signing secret is in this answer only
 /// (a replay of the request answers without it).
 async fn create(
@@ -121,6 +145,7 @@ async fn create(
     let kept = keep_secret(s.broker.as_deref().map(|b| &b.vault), &id, &secret);
     let tx = &mut p.tx;
     let result: ApiResult<Reply> = async {
+        under_cap(tx, &project).await?;
         let cursor: i64 = sqlx::query("SELECT COALESCE(MAX(seq), 0) FROM events")
             .fetch_one(&mut **tx)
             .await?
@@ -168,8 +193,10 @@ async fn list(
     ))
 }
 
-/// The webhook, if the caller administers its project; otherwise as if there were none.
+/// The webhook, if the caller administers its project; otherwise as if there were none. The
+/// scope first: a token without it learns nothing of which IDs exist.
 async fn owned(s: &AppState, caller: &Caller, id: &str) -> ApiResult<sqlx::any::AnyRow> {
+    caller.require_scope(Scope::ProjectsAdmin)?;
     let r = sqlx::query("SELECT * FROM webhooks WHERE id = $1")
         .bind(id)
         .fetch_optional(&s.db.pool)
@@ -178,13 +205,7 @@ async fn owned(s: &AppState, caller: &Caller, id: &str) -> ApiResult<sqlx::any::
     caller
         .require(&s.db, &r.get::<String, _>("project"), Scope::ProjectsAdmin)
         .await
-        .map_err(|e| {
-            if e.kind == Kind::NotFound {
-                ApiError::not_found("webhook")
-            } else {
-                e
-            }
-        })?;
+        .map_err(|e| e.or_not_found("webhook"))?;
     Ok(r)
 }
 

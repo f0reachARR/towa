@@ -7,6 +7,7 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use serde_json::{Value, json};
 use sqlx::Row;
 
+use super::hold_version;
 use crate::api::{AppState, Begun, Reply, field, idempotent, opt_field};
 use crate::auth::{Caller, Scope};
 use crate::broker::Broker;
@@ -50,6 +51,44 @@ const WITH_LOGIN: &str = "SELECT c.*, l.app AS login_app, l.state AS login_state
      l.access_expires_ms AS login_expires_ms, l.last_error AS login_error \
      FROM credentials c LEFT JOIN credential_logins l ON l.credential = c.id";
 
+/// The longest description a Credential takes.
+const MAX_DESCRIPTION: usize = 500;
+
+/// The most Credentials one owner may have in effect (not revoked; a machine's token's aside,
+/// which come and go with machines).
+pub const MAX_CREDENTIALS_PER_OWNER: i64 = 100;
+
+fn description(body: &Value) -> ApiResult<String> {
+    let d = opt_field(body, "description")?.unwrap_or_default();
+    if d.len() > MAX_DESCRIPTION {
+        return Err(ApiError::invalid(
+            "description",
+            format!("at most {MAX_DESCRIPTION} bytes"),
+        ));
+    }
+    Ok(d.to_owned())
+}
+
+/// `409` if `owner` has `MAX_CREDENTIALS_PER_OWNER` Credentials in effect. In a transaction
+/// that holds the egress version (`hold_version`), which every creation takes first: two at
+/// once are counted one after the other.
+async fn under_cap(tx: &mut Tx<'_>, owner: &str) -> ApiResult<()> {
+    let n: i64 = sqlx::query(
+        "SELECT COUNT(*) FROM credentials WHERE owner = $1 AND revoked = 0 AND machine IS NULL",
+    )
+    .bind(owner)
+    .fetch_one(&mut **tx)
+    .await?
+    .get(0);
+    if n >= MAX_CREDENTIALS_PER_OWNER {
+        return Err(ApiError::precondition(format!(
+            "at most {MAX_CREDENTIALS_PER_OWNER} Credentials in effect for one owner: revoke one first"
+        ))
+        .with("credentials", n));
+    }
+    Ok(())
+}
+
 /// A slot's ruleset and name: `<ruleset>.<slot>`.
 fn split_slot(slot: &str) -> ApiResult<(String, String)> {
     let Some((ruleset, slot_name)) = slot.split_once('.') else {
@@ -74,9 +113,7 @@ pub(super) async fn create_credential(
     caller.require_operator()?;
     let owner_ref = field(&body, "owner")?.to_owned();
     let project_ref = opt_field(&body, "project")?.map(str::to_owned);
-    let description = opt_field(&body, "description")?
-        .unwrap_or_default()
-        .to_owned();
+    let description = description(&body)?;
     let source = field(&body, "source")?.to_owned();
     if s.broker.as_ref().is_some_and(|b| b.source == source) {
         return Err(ApiError::invalid(
@@ -93,14 +130,16 @@ pub(super) async fn create_credential(
     };
     let tx = &mut p.tx;
     let result: ApiResult<Reply> = async move {
-        // Not in any assembly yet, but queued with the writers that delete what it names.
-        bump(tx).await?;
+        // Not in any assembly yet, but queued with the writers that delete what it names (and
+        // with the other creations, for the count below).
+        hold_version(tx).await?;
         let owner: String = sqlx::query("SELECT id FROM principals WHERE id = $1 OR name = $1")
             .bind(&owner_ref)
             .fetch_optional(&mut **tx)
             .await?
             .ok_or_else(|| ApiError::invalid("owner", "no such principal"))?
             .get(0);
+        under_cap(tx, &owner).await?;
         let project: Option<String> = match &project_ref {
             None => None,
             Some(p) => Some(
@@ -241,9 +280,7 @@ async fn create_held_credential(
     let c = Held {
         owner: held_owner(&s, &caller, &body).await?,
         project: shared_with(&s, &caller, &body).await?,
-        description: opt_field(&body, "description")?
-            .unwrap_or_default()
-            .to_owned(),
+        description: description(&body)?,
         slot: field(&body, "slot")?.to_owned(),
     };
     let (ruleset, slot_name) = split_slot(&c.slot)?;
@@ -260,7 +297,9 @@ async fn create_held_credential(
     };
     let tx = &mut p.tx;
     let result: ApiResult<Reply> = async move {
-        bump(tx).await?;
+        // As in `create_credential`: queued, and counted.
+        hold_version(tx).await?;
+        under_cap(tx, &c.owner).await?;
         let w = World::load(tx).await?;
         check_broker_source(&w, &broker)?;
         let Some(slot_body) = w
@@ -327,16 +366,8 @@ async fn held_owner(s: &AppState, caller: &Caller, body: &Value) -> ApiResult<St
 async fn shared_with(s: &AppState, caller: &Caller, body: &Value) -> ApiResult<Option<String>> {
     Ok(match opt_field(body, "project")? {
         None => None,
-        Some(p) => {
-            let id: String = sqlx::query("SELECT id FROM projects WHERE id = $1 OR name = $1")
-                .bind(p)
-                .fetch_optional(&s.db.pool)
-                .await?
-                .ok_or_else(|| ApiError::not_found("project"))?
-                .get(0);
-            caller.require(&s.db, &id, Scope::ProjectsAdmin).await?;
-            Some(id)
-        }
+        // The scope before the lookup: no one learns which names exist.
+        Some(p) => Some(crate::api::project(&s.db, caller, p, Scope::ProjectsAdmin).await?),
     })
 }
 
@@ -393,8 +424,9 @@ async fn insert_held(
     Ok(())
 }
 
-/// Whether the caller may see a Credential: an operator, its owner, or one who sees the
-/// project it is shared with.
+/// Whether the caller may see a Credential: an operator, its owner (a token with
+/// credentials:write that reaches its project, if any), or one who sees the project it is
+/// shared with. What `list_credentials` picks in SQL.
 pub(super) async fn may_see(
     s: &AppState,
     caller: &Caller,
@@ -403,30 +435,79 @@ pub(super) async fn may_see(
     if caller.is_operator() {
         return Ok(true);
     }
-    if r.get::<String, _>("owner") == caller.authority {
+    let project = r.get::<Option<String>, _>("project");
+    if caller.owns(
+        &r.get::<String, _>("owner"),
+        project.as_deref(),
+        Scope::CredentialsWrite,
+    ) {
         return Ok(true);
     }
-    match r.get::<Option<String>, _>("project") {
+    match project {
         Some(p) => Ok(caller.require(&s.db, &p, Scope::MachinesRead).await.is_ok()),
         None => Ok(false),
     }
 }
 
+/// The Credentials the caller may see (`may_see`), picked by the database: an operator's are
+/// all of them; anyone else's, their authority's own and those of the projects they see.
 pub(super) async fn list_credentials(
     State(s): State<AppState>,
     caller: Caller,
 ) -> ApiResult<axum::Json<Value>> {
-    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "{WITH_LOGIN} ORDER BY c.created_ms"
-    )))
-    .fetch_all(&s.db.pool)
-    .await?;
-    let mut out = vec![];
-    for r in &rows {
-        if may_see(&s, &caller, r).await? {
-            out.push(credential_json(r));
+    let rows = if caller.is_operator() {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{WITH_LOGIN} ORDER BY c.created_ms"
+        )))
+        .fetch_all(&s.db.pool)
+        .await?
+    } else {
+        let mut binds: Vec<String> = vec![];
+        let mut mark = |v: &str| {
+            binds.push(v.to_owned());
+            format!("${}", binds.len())
+        };
+        let mut any: Vec<String> = vec![];
+        if caller.has_scope(Scope::CredentialsWrite) {
+            let owner = mark(&caller.authority);
+            any.push(match &caller.projects {
+                None => format!("c.owner = {owner}"),
+                Some(ps) if ps.is_empty() => format!("(c.owner = {owner} AND c.project IS NULL)"),
+                Some(ps) => {
+                    let ps: Vec<String> = ps.iter().map(|p| mark(p)).collect();
+                    format!(
+                        "(c.owner = {owner} AND (c.project IS NULL OR c.project IN ({})))",
+                        ps.join(", ")
+                    )
+                }
+            });
         }
-    }
+        if caller.has_scope(Scope::MachinesRead) {
+            let ps: Vec<String> = caller
+                .visible_projects(&s.db)
+                .await?
+                .iter()
+                .map(|p| mark(p))
+                .collect();
+            if !ps.is_empty() {
+                any.push(format!("c.project IN ({})", ps.join(", ")));
+            }
+        }
+        if any.is_empty() {
+            return Ok(axum::Json(json!({ "credentials": [] })));
+        }
+        // Only the fixed fragments above, with placeholders for every value.
+        let sql = format!(
+            "{WITH_LOGIN} WHERE {} ORDER BY c.created_ms",
+            any.join(" OR ")
+        );
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for b in &binds {
+            q = q.bind(b);
+        }
+        q.fetch_all(&s.db.pool).await?
+    };
+    let out: Vec<Value> = rows.iter().map(credential_json).collect();
     Ok(axum::Json(json!({ "credentials": out })))
 }
 
@@ -460,10 +541,10 @@ pub(super) async fn revoke_credential(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| ApiError::not_found("credential"))?;
-    let operator = caller.is_operator();
-    let owner = r.get::<String, _>("owner") == caller.authority;
-    if !operator && !(owner && caller.has_scope(Scope::CredentialsWrite)) {
-        if owner {
+    let project = r.get::<Option<String>, _>("project");
+    let owner = r.get::<String, _>("owner");
+    if !caller.is_operator() && !caller.owns(&owner, project.as_deref(), Scope::CredentialsWrite) {
+        if owner == caller.authority && caller.reaches(project.as_deref()) {
             caller.require_scope(Scope::CredentialsWrite)?;
         }
         return Err(ApiError::not_found("credential"));

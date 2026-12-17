@@ -64,6 +64,14 @@ impl ApiError {
             format!("{what} not found"),
         )
     }
+    /// A NOT_FOUND (of a project, say) as one of `what`; any other error as it is.
+    pub fn or_not_found(self, what: &str) -> Self {
+        if self.kind == Kind::NotFound {
+            Self::not_found(what)
+        } else {
+            self
+        }
+    }
     pub fn invalid(field: &str, m: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, Kind::InvalidSpec, m).with("field", field)
     }

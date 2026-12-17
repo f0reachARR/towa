@@ -1,8 +1,11 @@
 //! The HTTP API (docs/design/api.md). Handlers write only the database;
 //! the control loop alone talks to nodes.
 
+mod access;
 mod commits;
 pub(crate) use commits::put_tag;
+pub use egress::MAX_CREDENTIALS_PER_OWNER;
+pub use webhooks::MAX_WEBHOOKS_PER_PROJECT;
 mod egress;
 mod events;
 mod images;

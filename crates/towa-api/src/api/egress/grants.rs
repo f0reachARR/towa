@@ -5,12 +5,12 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use serde_json::{Value, json};
 use sqlx::Row;
 
-use crate::api::images::{Table, owned};
+use crate::api::access::{Table, owned};
 use crate::api::{AppState, Begun, Reply, idempotent};
 use crate::auth::{Caller, Scope};
 use crate::db::{flag, now_ms};
 use crate::egress::{Grant, Network, World, bump, validate};
-use crate::error::{ApiError, ApiResult, Kind};
+use crate::error::{ApiError, ApiResult};
 use crate::events::{EventKind, emit};
 use crate::ids::new_id;
 
@@ -140,6 +140,8 @@ pub(super) async fn revoke_grant(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    // The scope first: a token without it learns nothing of which IDs exist.
+    caller.require_scope(Scope::EgressGrant)?;
     let g = sqlx::query("SELECT machine, project, revoked FROM grants WHERE id = $1")
         .bind(&id)
         .fetch_optional(&s.db.pool)
@@ -149,13 +151,7 @@ pub(super) async fn revoke_grant(
     caller
         .require(&s.db, &project, Scope::EgressGrant)
         .await
-        .map_err(|e| {
-            if e.kind == Kind::NotFound {
-                ApiError::not_found("grant")
-            } else {
-                e
-            }
-        })?;
+        .map_err(|e| e.or_not_found("grant"))?;
     let mut tx = s.db.begin().await?;
     let version = bump(&mut tx).await?;
     let n = sqlx::query("UPDATE grants SET revoked = $1 WHERE id = $2 AND revoked = 0")

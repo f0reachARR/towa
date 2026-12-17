@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use sqlx::any::AnyRow;
 
-use super::images::{Table, deletable, owned};
+use super::access::{Table, deletable, hold_operated, owned};
 use super::{AppState, Reply, opt_field, project};
 use crate::auth::{Caller, Scope};
 use crate::db::{Tx, now_ms};
@@ -194,15 +194,11 @@ async fn apply(
     let project: String = r.get("project");
     let if_match = if_match(headers)?;
     let mut tx = s.db.begin().await?;
-    let cur = sqlx::query(
-        "SELECT m.desired, m.generation, m.restore_policy, m.runtime_class, n.hello \
-         FROM machines m JOIN nodes n ON n.id = m.node WHERE m.id = $1",
-    )
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let (cur_desired, generation, cur_policy): (String, i64, String) =
-        (cur.get(0), cur.get(1), cur.get(2));
+    let Some(cur) = hold(&mut tx, caller, id, &change).await? else {
+        // Deleted again: as it is, nothing changed.
+        return Ok(machine_json(&r));
+    };
+    let (cur_desired, generation, cur_policy) = (cur.desired, cur.generation, cur.policy);
     if let Some(g) = if_match
         && g != generation
     {
@@ -213,25 +209,15 @@ async fn apply(
         )
         .with("generation", generation));
     }
-    let cur_desired = Desired::parse(&cur_desired);
-    let cur_policy = RestorePolicy::parse(&cur_policy).unwrap_or(RestorePolicy::Require);
     let want = change.desired.or(cur_desired).unwrap_or(Desired::Running);
     let policy = change.restore_policy.unwrap_or(cur_policy);
-    if cur_desired == Some(Desired::Deleted) && want != Desired::Deleted {
-        return Err(ApiError::precondition("the machine is being deleted"));
-    }
-    let hello: Value = cur
-        .get::<Option<String>, _>(4)
-        .and_then(|h| serde_json::from_str(&h).ok())
-        .unwrap_or(Value::Null);
-    let class: String = cur.get(3);
     let wants_suspend = (want == Desired::Suspended && cur_desired != Some(want))
         || matches!(change.idle_suspend_ms, Some(Some(_)));
-    if wants_suspend && !class_suspends(&hello, &class) {
+    if wants_suspend && !class_suspends(&cur.hello, &cur.class) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             Kind::Unsupported,
-            format!("{class} cannot suspend"),
+            format!("{} cannot suspend", cur.class),
         ));
     }
     let now = now_ms();
@@ -285,6 +271,57 @@ async fn apply(
     Ok(machine_json(&m))
 }
 
+/// The machine as a change finds it, its row locked.
+struct Current {
+    desired: Option<Desired>,
+    generation: i64,
+    policy: RestorePolicy,
+    class: String,
+    hello: Value,
+}
+
+/// The machine's row locked for `change`, after the egress version if deleting it revokes its
+/// Credentials (which changes what is assembled; the order every writer takes), and the list
+/// read again: it may have changed since `Change::target`. None: deleted already, and `change`
+/// is a DELETE, which then changes nothing; a PATCH of a deleted machine is refused.
+async fn hold(
+    tx: &mut Tx<'_>,
+    caller: &Caller,
+    id: &str,
+    change: &Change,
+) -> ApiResult<Option<Current>> {
+    if change.desired == Some(Desired::Deleted) && holds_credentials(tx, id).await? {
+        crate::egress::bump(tx).await?;
+    }
+    hold_operated(tx, caller, id, change.by_delete).await?;
+    let cur = sqlx::query(
+        "SELECT m.desired, m.generation, m.restore_policy, m.runtime_class, n.hello, m.forgotten \
+         FROM machines m JOIN nodes n ON n.id = m.node WHERE m.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let desired = Desired::parse(&cur.get::<String, _>(0));
+    if desired == Some(Desired::Deleted) || cur.get::<i64, _>(5) != 0 {
+        if change.by_delete {
+            return Ok(None);
+        }
+        return Err(ApiError::precondition(
+            "the machine is deleted or being deleted: nothing of it changes any more",
+        ));
+    }
+    Ok(Some(Current {
+        desired,
+        generation: cur.get(1),
+        policy: RestorePolicy::parse(&cur.get::<String, _>(2)).unwrap_or(RestorePolicy::Require),
+        class: cur.get(3),
+        hello: cur
+            .get::<Option<String>, _>(4)
+            .and_then(|h| serde_json::from_str(&h).ok())
+            .unwrap_or(Value::Null),
+    }))
+}
+
 /// `If-Match: <generation>`, if sent.
 fn if_match(headers: &HeaderMap) -> ApiResult<Option<i64>> {
     Ok(match headers.get(axum::http::header::IF_MATCH) {
@@ -319,9 +356,22 @@ async fn not_changed(tx: &mut Tx<'_>, id: &str) -> ApiResult<ApiError> {
     ))
 }
 
-/// Its own token goes with it, and with the token what it could reach (ADR 6).
+/// Whether Credentials of the machine (its own token's) are still in effect.
+async fn holds_credentials(tx: &mut Tx<'_>, id: &str) -> ApiResult<bool> {
+    Ok(
+        sqlx::query("SELECT 1 FROM credentials WHERE machine = $1 AND revoked = 0")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .is_some(),
+    )
+}
+
+/// Its own token goes with it, and with the token what it could reach (ADR 6); so do the
+/// tokens of every machine below it, made with its authority, at once: their own deletion
+/// follows after this commits and may fail (an image being committed from one).
 async fn end_own_token(tx: &mut Tx<'_>, id: &str) -> ApiResult<()> {
-    crate::auth::end_machine_principal(tx, id, false).await?;
+    crate::auth::end_machine_principal(tx, id, true).await?;
     sqlx::query("DELETE FROM credential_values WHERE credential IN (SELECT id FROM credentials WHERE machine = $1)")
         .bind(id)
         .execute(&mut **tx)

@@ -72,6 +72,69 @@ fn id(v: &Value) -> String {
     v["id"].as_str().unwrap().to_owned()
 }
 
+/// towa-broker's source, a ruleset carrying a machine's token, the profile `agent` and the
+/// template `net` (egress): what machines that make machines need.
+async fn spawn_setup(api: &TestApi, project: &str) {
+    for (path, body) in [
+        (
+            format!("/v1/egress/secret-sources/{BROKER_SOURCE}"),
+            json!({"type": "grpc", "endpoint": "unix:/run/towa-broker.sock"}),
+        ),
+        (
+            "/v1/egress/rulesets/towa".to_owned(),
+            json!({
+                "slots": {"token": {"placeholder": "towa_m_{id}", "hints": {"env": ["TOWA_TOKEN"]}}},
+                "allow": [{"hosts": ["towa.test"]}],
+                "inject": [{"slot": "token", "hosts": ["towa.test"], "header": "authorization"}],
+            }),
+        ),
+        (
+            "/v1/egress/profiles/agent".to_owned(),
+            json!({"rulesets": ["towa"]}),
+        ),
+    ] {
+        let (st, v) = call(api, &api.token, Method::PUT, &path, Some(body)).await;
+        assert_eq!(st, 200, "{path}: {v}");
+    }
+    api.post(
+        &format!("/v1/projects/{project}/templates"),
+        "t-net",
+        json!({"name": "net", "image": "base", "runtime_class": CLASS, "network": "egress",
+               "resources": {"vcpus": 1, "memory_bytes": 256 * MIB, "disk_bytes": 1024 * MIB}}),
+    )
+    .await;
+}
+
+/// The token a machine with a spawn policy carries, once it runs.
+async fn machine_token(api: &TestApi, m: &Value) -> String {
+    let mid = id(m);
+    api.wait("running", &format!("/v1/machines/{mid}"), |v| {
+        observed(v, "running", 1)
+    })
+    .await;
+    let crd = m["egress"]["credentials"][MACHINE_TOKEN_SLOT]
+        .as_str()
+        .unwrap();
+    match towa_api::broker::resolve(&api.db, &test_broker(), crd, &mid)
+        .await
+        .unwrap()
+    {
+        towa_api::broker::Resolved::Value { fields, .. } => {
+            String::from_utf8(fields[towa_api::broker::VALUE_FIELD].clone()).unwrap()
+        }
+        towa_api::broker::Resolved::Refused(r) => panic!("{r:?}"),
+    }
+}
+
+async fn egress_version(api: &TestApi) -> i64 {
+    use sqlx::Row;
+    sqlx::query("SELECT n FROM counters WHERE id = 'egress'")
+        .fetch_one(&api.db.pool)
+        .await
+        .unwrap()
+        .get(0)
+}
+
 /// S24, S31: a principal's first token outlives what made it, so only a token neither narrowed
 /// nor expiring makes one; and no principal is named as the keyword of a machine's list.
 #[tokio::test]
@@ -149,5 +212,394 @@ async fn a_machines_list_tells_no_outsider_apart() {
         }
         assert_eq!(seen[0], seen[1], "{name}");
         assert!(!bob.id.is_empty());
+    }
+}
+
+/// S25, S34, S35: deleting a machine stops the tokens of its whole line at once, even of a
+/// child that cannot be deleted yet; revoking its token's Credential gives a new egress version;
+/// and a deleted machine changes no more.
+#[tokio::test]
+async fn a_deleted_machine_takes_its_line_and_changes_no_more() {
+    for (name, db, _d) in common::dbs().await {
+        let node = TestNode::with_egress().await;
+        let api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        spawn_setup(&api, &s.project).await;
+        let machines = format!("/v1/projects/{}/machines", s.project);
+        let parent = api
+            .post(
+                &machines,
+                "parent",
+                json!({"template": "net", "egress": {"profile": "agent"},
+                       "spawn": {"classes": [CLASS], "max_children": 2, "depth": 2}}),
+            )
+            .await;
+        let ptoken = machine_token(&api, &parent).await;
+        let (st, child) = call(
+            &api,
+            &ptoken,
+            Method::POST,
+            &machines,
+            Some(json!({"template": "net", "spawn": {"classes": [CLASS], "max_children": 1}})),
+        )
+        .await;
+        assert_eq!(st, 201, "{name}: {child}");
+        let ctoken = machine_token(&api, &child).await;
+        let (st, _) = api
+            .call(&ctoken, Method::GET, "/v1/whoami", None, None)
+            .await;
+        assert_eq!(st, 200, "{name}");
+        // The child cannot be deleted now (an image is being committed from it).
+        sqlx::query("UPDATE machines SET committing = 1 WHERE id = $1")
+            .bind(id(&child))
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        let before = egress_version(&api).await;
+        let (st, v) = call(
+            &api,
+            &api.token,
+            Method::DELETE,
+            &format!("/v1/machines/{}", id(&parent)),
+            None,
+        )
+        .await;
+        assert_eq!(st, 202, "{name}: {v}");
+        assert!(egress_version(&api).await > before, "{name}");
+        let c = api.get(&format!("/v1/machines/{}", id(&child))).await;
+        assert_ne!(c["desired_state"], "deleted", "{name}: {c}");
+        for t in [&ptoken, &ctoken] {
+            let (st, _) = api.call(t, Method::GET, "/v1/whoami", None, None).await;
+            assert_eq!(st, 401, "{name}");
+        }
+
+        // A deleted machine: a PATCH changes nothing; a DELETE again answers as before.
+        let generation = v["generation"].clone();
+        let path = format!("/v1/machines/{}", id(&parent));
+        let (st, e) = call(
+            &api,
+            &api.token,
+            Method::PATCH,
+            &path,
+            Some(json!({"restore_policy": "cold_boot"})),
+        )
+        .await;
+        assert_eq!(
+            (st, e["error"]["kind"].as_str()),
+            (409, Some("FAILED_PRECONDITION")),
+            "{name}: {e}"
+        );
+        let (st, again) = call(&api, &api.token, Method::DELETE, &path, None).await;
+        assert_eq!(st, 202, "{name}: {again}");
+        let now = api.get(&path).await;
+        assert_eq!(
+            (&now["generation"], &now["restore_policy"]),
+            (&generation, &json!("require")),
+            "{name}"
+        );
+    }
+}
+
+/// S30: a change of a machine's list that commits while a change of the machine waits for its
+/// row is the one the change is judged by. PostgreSQL only: SQLite runs one transaction at once.
+#[tokio::test]
+async fn a_list_changed_meanwhile_is_the_one_that_counts() {
+    let db = common::fresh_pg().await;
+    let node = TestNode::start().await;
+    let api = TestApi::start(db).await;
+    let s = api.setup(&node).await;
+    let bob = person(&api, Some(&s.project), "bob", "member").await;
+    let machines = format!("/v1/projects/{}/machines", s.project);
+    let m = api
+        .post(
+            &machines,
+            "shared",
+            json!({"template": "small", "shared_with": ["project"]}),
+        )
+        .await;
+    let path = format!("/v1/machines/{}", id(&m));
+    // Bob leaves the list in a transaction not yet committed, which holds the row.
+    let mut tx = api.db.begin().await.unwrap();
+    sqlx::query("UPDATE machines SET shared_with = $1 WHERE id = $2")
+        .bind(r#"["prn_someoneelse0000000"]"#)
+        .bind(id(&m))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let change = {
+        let (http, url, token, path) = (
+            api.http.clone(),
+            api.url.clone(),
+            bob.token.clone(),
+            path.clone(),
+        );
+        tokio::spawn(async move {
+            http.patch(format!("{url}{path}"))
+                .bearer_auth(token)
+                .json(&json!({"desired_state": "stopped"}))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    tx.commit().await.unwrap();
+    assert_eq!(change.await.unwrap(), 403);
+    let now = api.get(&path).await;
+    assert_eq!(
+        (&now["generation"], &now["desired_state"]),
+        (&json!(1), &json!("running"))
+    );
+}
+
+/// S22, S27, S21: one's own Credentials and logins, through a token, are what the token may
+/// reach: credentials:write, and the project they are shared with; a description and the
+/// number of Credentials are bounded.
+#[tokio::test]
+async fn own_credentials_and_logins_follow_the_token() {
+    for (name, db, _d) in common::dbs().await {
+        let api = TestApi::start(db).await;
+        let p = id(&api.post("/v1/projects", "p", json!({"name": "p"})).await);
+        let q = id(&api.post("/v1/projects", "q", json!({"name": "q"})).await);
+        for (path, body) in [
+            (
+                format!("/v1/egress/secret-sources/{BROKER_SOURCE}"),
+                json!({"type": "grpc", "endpoint": "unix:/run/towa-broker.sock"}),
+            ),
+            (
+                "/v1/egress/rulesets/web".to_owned(),
+                json!({"slots": {"key": {"placeholder": "k_{id}"}}, "allow": [{"hosts": ["web.test"]}]}),
+            ),
+        ] {
+            let (st, v) = call(&api, &api.token, Method::PUT, &path, Some(body)).await;
+            assert_eq!(st, 200, "{path}: {v}");
+        }
+        let alice = person(&api, Some(&p), "alice", "admin").await;
+        let (st, _) = call(
+            &api,
+            &api.token,
+            Method::PUT,
+            &format!("/v1/projects/{q}/members/{}", alice.id),
+            Some(json!({"role": "member"})),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let new = |body: Value| {
+            let (api, t) = (&api, alice.token.clone());
+            async move { call(api, &t, Method::POST, "/v1/credentials", Some(body)).await }
+        };
+        let (st, mine) = new(json!({"slot": "web.key", "value": "v1"})).await;
+        assert_eq!(st, 201, "{name}: {mine}");
+        let (st, ours) = new(json!({"slot": "web.key", "value": "v2", "project": "p"})).await;
+        assert_eq!(st, 201, "{name}: {ours}");
+        let (st, v) =
+            new(json!({"slot": "web.key", "value": "v3", "description": "x".repeat(501)})).await;
+        assert_eq!(
+            (st, v["error"]["field"].as_str()),
+            (400, Some("description")),
+            "{name}: {v}"
+        );
+        let listed = |t: String| {
+            let api = &api;
+            async move {
+                let (st, v) = call(api, &t, Method::GET, "/v1/credentials", None).await;
+                assert_eq!(st, 200, "{v}");
+                let mut ids: Vec<String> = v["credentials"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(id)
+                    .collect();
+                ids.sort();
+                ids
+            }
+        };
+        let mut both = vec![id(&mine), id(&ours)];
+        both.sort();
+        assert_eq!(listed(alice.token.clone()).await, both, "{name}");
+
+        // Reading machines only: the project's Credential, not her own personal one.
+        let read = token(&api, &alice.token, json!({"scopes": ["machines:read"]})).await;
+        assert_eq!(listed(read.clone()).await, vec![id(&ours)], "{name}");
+        let (st, _) = call(
+            &api,
+            &read,
+            Method::GET,
+            &format!("/v1/credentials/{}", id(&mine)),
+            None,
+        )
+        .await;
+        assert_eq!(st, 404, "{name}");
+        // credentials:write narrowed to q: her personal one, not the one shared with p.
+        let in_q = token(
+            &api,
+            &alice.token,
+            json!({"scopes": ["credentials:write"], "projects": [q]}),
+        )
+        .await;
+        assert_eq!(listed(in_q.clone()).await, vec![id(&mine)], "{name}");
+        let in_none = token(
+            &api,
+            &alice.token,
+            json!({"scopes": ["credentials:write"], "projects": []}),
+        )
+        .await;
+        assert_eq!(listed(in_none).await, vec![id(&mine)], "{name}");
+        // A token narrowed to q tells p apart from a project that is not there in nothing.
+        let tok_q = token(
+            &api,
+            &alice.token,
+            json!({"scopes": ["tokens:write"], "projects": [q]}),
+        )
+        .await;
+        let mut said = vec![];
+        for asked in ["p", "nope"] {
+            let (st, v) = call(
+                &api,
+                &tok_q,
+                Method::POST,
+                "/v1/tokens",
+                Some(json!({"scopes": ["tokens:write"], "projects": [asked]})),
+            )
+            .await;
+            assert_eq!(st, 400, "{name}: {v}");
+            said.push(v["error"]["message"].clone());
+        }
+        assert_eq!(
+            said,
+            [json!("no project p"), json!("no project nope")],
+            "{name}"
+        );
+        for (method, st) in [(Method::GET, 404), (Method::DELETE, 404)] {
+            let (got, v) = call(
+                &api,
+                &in_q,
+                method.clone(),
+                &format!("/v1/credentials/{}", id(&ours)),
+                None,
+            )
+            .await;
+            assert_eq!(got, st, "{name}: {method} {v}");
+        }
+
+        // A login of hers, shared with p: not to a token without credentials:write, nor to one
+        // narrowed away from p.
+        let lgn = "lgn_aaaaaaaaaaaaaaaaaaaa";
+        sqlx::query(
+            "INSERT INTO logins (id, app, authority, holder, token, project, credential, description, state, \
+             device_code, user_code, verification_uri, interval_ms, expires_ms, next_ms, error, lease_until_ms, \
+             lease_owner, created_ms, finished_ms) VALUES ($1, 'github', $2, $2, 'tok', $3, NULL, '', 'failed', \
+             NULL, 'ABCD', 'https://x.test/', 5000, 0, 0, NULL, 0, NULL, 0, 0)",
+        )
+        .bind(lgn)
+        .bind(&alice.id)
+        .bind(&p)
+        .execute(&api.db.pool)
+        .await
+        .unwrap();
+        let path = format!("/v1/logins/{lgn}");
+        let (st, _) = call(&api, &alice.token, Method::GET, &path, None).await;
+        assert_eq!(st, 200, "{name}");
+        let (st, _) = call(&api, &read, Method::GET, &path, None).await;
+        assert_eq!(st, 403, "{name}");
+        let (st, _) = call(&api, &in_q, Method::GET, &path, None).await;
+        assert_eq!(st, 404, "{name}");
+
+        // At most so many in effect for one owner.
+        for i in 0..towa_api::api::MAX_CREDENTIALS_PER_OWNER - 2 {
+            sqlx::query(
+                "INSERT INTO credentials (id, owner, project, description, source, ref, slot, revoked, created_ms) \
+                 VALUES ($1, $2, NULL, '', 'x', 'x', 'web.key', 0, 0)",
+            )
+            .bind(format!("crd_filler{i:011}"))
+            .bind(&alice.id)
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        }
+        let (st, v) = new(json!({"slot": "web.key", "value": "v4"})).await;
+        assert_eq!(
+            (st, v["error"]["kind"].as_str()),
+            (409, Some("FAILED_PRECONDITION")),
+            "{name}: {v}"
+        );
+        let (st, _) = call(
+            &api,
+            &alice.token,
+            Method::DELETE,
+            &format!("/v1/credentials/{}", id(&mine)),
+            None,
+        )
+        .await;
+        assert_eq!(st, 204, "{name}");
+        let (st, v) = new(json!({"slot": "web.key", "value": "v5"})).await;
+        assert_eq!(st, 201, "{name}: {v}");
+    }
+}
+
+/// S19: a project has at most so many webhooks.
+#[tokio::test]
+async fn webhooks_are_capped_per_project() {
+    for (name, db, _d) in common::dbs().await {
+        let api = TestApi::start(db).await;
+        let p = id(&api.post("/v1/projects", "p", json!({"name": "p"})).await);
+        for i in 0..towa_api::api::MAX_WEBHOOKS_PER_PROJECT - 1 {
+            sqlx::query(
+                "INSERT INTO webhooks (id, project, url, kinds, description, secret, enabled, cursor, attempts, next_ms, lease_until_ms, created_ms) \
+                 VALUES ($1, $2, 'http://127.0.0.1:9/', '[]', '', '', 0, 0, 0, 0, 0, 0)",
+            )
+            .bind(format!("whk_filler{i:011}"))
+            .bind(&p)
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        }
+        let hooks = format!("/v1/projects/{p}/webhooks");
+        let body = json!({"url": "http://127.0.0.1:9/hook"});
+        let (st, v) = call(&api, &api.token, Method::POST, &hooks, Some(body.clone())).await;
+        assert_eq!(st, 201, "{name}: {v}");
+        let (st, v) = call(&api, &api.token, Method::POST, &hooks, Some(body)).await;
+        assert_eq!(
+            (st, v["error"]["kind"].as_str()),
+            (409, Some("FAILED_PRECONDITION")),
+            "{name}: {v}"
+        );
+    }
+}
+
+/// S26: an ID asked for with a token that lacks the scope is refused before it is looked up,
+/// whether it exists or not.
+#[tokio::test]
+async fn a_token_without_the_scope_learns_no_ids() {
+    for (name, db, _d) in common::dbs().await {
+        let node = TestNode::start().await;
+        let api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        let m = api
+            .post(
+                &format!("/v1/projects/{}/machines", s.project),
+                "m",
+                json!({"template": "small", "desired_state": "stopped"}),
+            )
+            .await;
+        let outsider = person(&api, None, "outsider", "").await;
+        let narrow = token(&api, &outsider.token, json!({"scopes": ["tokens:write"]})).await;
+        for (method, path) in [
+            (Method::GET, format!("/v1/machines/{}", id(&m))),
+            (
+                Method::GET,
+                "/v1/machines/mch_aaaaaaaaaaaaaaaaaaaa".to_owned(),
+            ),
+            (Method::GET, format!("/v1/images/{}", s.image)),
+            (
+                Method::GET,
+                "/v1/images/img_aaaaaaaaaaaaaaaaaaaa".to_owned(),
+            ),
+        ] {
+            let (st, v) = call(&api, &narrow, method, &path, None).await;
+            assert_eq!(st, 403, "{name}: {path}: {v}");
+        }
     }
 }
