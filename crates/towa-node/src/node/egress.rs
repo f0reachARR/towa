@@ -9,6 +9,36 @@ use super::{EgressSettings, Node, err, internal};
 use crate::runtime::{Failure, Runtime};
 use crate::store::MachineRecord;
 
+/// The first of `tables` (`family name`) that the host has not loaded, asking nftables once
+/// for the names of its tables (not their rules).
+async fn missing_table(tables: &[String]) -> Option<String> {
+    if tables.is_empty() {
+        return None;
+    }
+    let listed = match tokio::process::Command::new("nft")
+        .args(["list", "tables"])
+        .output()
+        .await
+    {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => String::new(),
+    };
+    first_missing(tables, &listed).map(str::to_owned)
+}
+
+/// The first of `tables` not among the lines of `nft list tables` (`table <family> <name>`).
+fn first_missing<'a>(tables: &'a [String], listed: &str) -> Option<&'a str> {
+    let loaded: Vec<Vec<&str>> = listed
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("table "))
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    tables
+        .iter()
+        .find(|t| !loaded.contains(&t.split_whitespace().collect()))
+        .map(String::as_str)
+}
+
 impl Node {
     /// The node's egress, if the machine goes out through it.
     pub(super) fn egress_of(&self, spec: &MachineSpec) -> Option<&EgressSettings> {
@@ -27,15 +57,11 @@ impl Node {
         e: &EgressSettings,
         id: &str,
     ) -> Result<Option<crate::runtime::Net>, Failure> {
-        for t in &e.tables {
-            if !crate::runtime::net::has_table(t).await {
-                return Err(Failure::retry(
-                    ErrorKind::NodeUnhealthy,
-                    format!(
-                        "the nftables table {t} is not loaded: machines with egress do not start"
-                    ),
-                ));
-            }
+        if let Some(t) = missing_table(&e.tables).await {
+            return Err(Failure::retry(
+                ErrorKind::NodeUnhealthy,
+                format!("the nftables table {t} is not loaded: machines with egress do not start"),
+            ));
         }
         Ok(e.egress.attach(id).await?.map(|addr| crate::runtime::Net {
             addr,
@@ -245,5 +271,28 @@ impl Node {
             next: page["next"].as_u64().unwrap_or(req.after),
             records,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tables_are_found_in_one_listing() {
+        let listed = "table inet kanata\ntable inet towa-egress\ntable ip nat\n";
+        let want = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            first_missing(&want(&["inet kanata", "inet  towa-egress"]), listed),
+            None
+        );
+        assert_eq!(
+            first_missing(&want(&["inet kanata", "ip towa-egress"]), listed),
+            Some("ip towa-egress")
+        );
+        assert_eq!(
+            first_missing(&want(&["inet kanata"]), ""),
+            Some("inet kanata")
+        );
     }
 }
