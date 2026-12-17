@@ -35,7 +35,13 @@ fn openat2(dir: &OwnedFd, rel: &Path, flags: libc::c_int) -> std::io::Result<Own
         )
     };
     if fd < 0 {
-        return Err(std::io::Error::last_os_error());
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ENOSYS) {
+            return Err(std::io::Error::other(
+                "openat2 is not there: towa-node needs Linux 5.6 or later",
+            ));
+        }
+        return Err(e);
     }
     // SAFETY: a fresh fd nothing else owns.
     Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
@@ -129,30 +135,52 @@ pub(crate) fn take_out(dir: &Path, name: &str, uid: u32, to: &Path) -> std::io::
             dir.display()
         )));
     }
-    let (from, dst) = (cstr(Path::new(name))?, cstr(to)?);
-    // SAFETY: NUL-terminated paths that outlive the call.
-    if unsafe { libc::renameat(d.as_raw_fd(), from.as_ptr(), libc::AT_FDCWD, dst.as_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // What was renamed may not be what was checked (the jail can swap it in between).
-    let moved = std::fs::symlink_metadata(to)?;
-    if (moved.dev(), moved.ino()) != (m.dev(), m.ino()) {
-        let _ = std::fs::remove_file(to);
-        return Err(std::io::Error::other(format!(
-            "{name} in {} changed while it was taken",
-            dir.display()
-        )));
-    }
+    // Root's and 0600 first, then linked at `to`: the checked inode itself, not whatever the
+    // name holds by then (the jail can swap it in between; a rename would move the swapped-in
+    // thing, a directory of the jail's, into root's directory).
     // SAFETY: an empty path with AT_EMPTY_PATH names the fd's own inode.
     let me = unsafe { libc::geteuid() };
     if unsafe { libc::fchownat(fd.as_raw_fd(), c"".as_ptr(), me, me, libc::AT_EMPTY_PATH) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     use std::os::unix::fs::PermissionsExt;
+    let via = cstr(Path::new(&format!("/proc/self/fd/{}", fd.as_raw_fd())))?;
     std::fs::set_permissions(
-        format!("/proc/self/fd/{}", fd.as_raw_fd()),
+        Path::new(&format!("/proc/self/fd/{}", fd.as_raw_fd())),
         std::fs::Permissions::from_mode(0o600),
-    )
+    )?;
+    match std::fs::remove_file(to) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let dst = cstr(to)?;
+    // SAFETY: NUL-terminated paths that outlive the call. Following the fd's magic link
+    // links its inode (an O_PATH fd included), with no capability needed.
+    if unsafe {
+        libc::linkat(
+            libc::AT_FDCWD,
+            via.as_ptr(),
+            libc::AT_FDCWD,
+            dst.as_ptr(),
+            libc::AT_SYMLINK_FOLLOW,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    // The jail's name goes; if it no longer names the file (swapped), the file is kept anyway
+    // and the jail's thing stays in the jail.
+    let from = cstr(Path::new(name))?;
+    // SAFETY: a NUL-terminated path that outlives the call.
+    if unsafe { libc::unlinkat(d.as_raw_fd(), from.as_ptr(), 0) } != 0 {
+        let e = std::io::Error::last_os_error();
+        let _ = std::fs::remove_file(to);
+        return Err(std::io::Error::other(format!(
+            "{name} in {} changed while it was taken: {e}",
+            dir.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Hard-links the image file `from` (root's, in a directory only root can reach) as `name` in

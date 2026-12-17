@@ -62,11 +62,18 @@ pub(crate) fn plan(rootfs: &Path) -> IoResult<Plan> {
     Ok(Plan { size, inodes })
 }
 
-/// Makes an ext4 on `dev` (a new thin volume of at least `plan.size`, reading as zeros) and
+/// Makes an ext4 on `dev` (a new thin volume of at least `plan.size`; `zeroed` if it reads as
+/// zeros, its pool zeroing new blocks) and
 /// copies the tree in through the kernel, mounted at `mnt`. `mkfs.ext4 -d` would do it in
 /// one step, but takes minutes for a directory of 100 000 files (5 minutes measured); the copy
 /// takes seconds. The filesystem is one this function just made, so mounting it is safe.
-pub(crate) fn make_on(rootfs: &Path, dev: &Path, plan: Plan, mnt: &Path) -> IoResult<()> {
+pub(crate) fn make_on(
+    rootfs: &Path,
+    dev: &Path,
+    plan: Plan,
+    zeroed: bool,
+    mnt: &Path,
+) -> IoResult<()> {
     let os = |s: &str| std::ffi::OsString::from(s);
     let inodes = os(&plan.inodes.to_string());
     let (q, f, n, e_opt) = (os("-q"), os("-F"), os("-N"), os("-E"));
@@ -76,10 +83,13 @@ pub(crate) fn make_on(rootfs: &Path, dev: &Path, plan: Plan, mnt: &Path) -> IoRe
         args.push(dev.as_os_str());
         run_tool("mkfs.ext4", &args)
     };
-    // The volume reads as zeros: mke2fs need not write its inode tables (nor the kernel later),
-    // which would take room in the pool. e2fsprogs before 1.47 does not know the option.
+    // A volume reading as zeros: mke2fs need not write its inode tables (nor the kernel later),
+    // which would take room in the pool. Never otherwise: the tables would hold what a removed
+    // volume left. e2fsprogs before 1.47 does not know the option.
     let prezeroed = os("assume_storage_prezeroed=1");
-    if let Err(e) = mkfs(&[&e_opt, &prezeroed]) {
+    if !zeroed {
+        mkfs(&[])?;
+    } else if let Err(e) = mkfs(&[&e_opt, &prezeroed]) {
         tracing::debug!(error = %e, "mkfs.ext4 -E assume_storage_prezeroed; making it without");
         mkfs(&[])?;
     }

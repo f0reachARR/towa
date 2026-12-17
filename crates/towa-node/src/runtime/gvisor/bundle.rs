@@ -168,13 +168,19 @@ impl Gvisor {
         }
         let rootfs = dir.join("rootfs");
         if !is_mounted(&rootfs) {
-            disk::mount(
-                &disk.to_string_lossy(),
-                &rootfs,
-                "ext4",
-                libc::MS_NOSUID | libc::MS_NODEV,
-                "discard",
-            )?;
+            // Off the async threads: replaying a journal can take seconds.
+            let (src, at) = (disk.to_string_lossy().into_owned(), rootfs.clone());
+            tokio::task::spawn_blocking(move || {
+                disk::mount(
+                    &src,
+                    &at,
+                    "ext4",
+                    libc::MS_NOSUID | libc::MS_NODEV,
+                    "discard",
+                )
+            })
+            .await
+            .map_err(|e| internal(e.to_string()))??;
         }
         let config =
             serde_json::to_vec_pretty(&self.bundle(sandbox, spec, net, agent)).expect("JSON");

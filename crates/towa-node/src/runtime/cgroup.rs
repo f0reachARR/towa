@@ -110,14 +110,26 @@ impl Cgroup {
                 None
             }
         };
-        loop {
-            if matches!(self.populated(), Ok(false)) {
-                return;
+        // This cgroup's events file, kept: a cgroup of the same name made after this one is
+        // removed (the slot taken by another machine) is not this one, and its processes do
+        // not keep this waiting.
+        let file = match std::fs::File::open(&events) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                tracing::debug!(cgroup = %self.path.display(), error = %e, "opening a cgroup's events");
+                return self.polled().await;
             }
-            match &watch {
-                Some(w) if w.changed().await.is_ok() => {}
-                _ => tokio::time::sleep(Duration::from_millis(100)).await,
-            }
+        };
+        while !matches!(still_populated(&file, &events), Ok(false)) {
+            next_change(watch.as_ref()).await;
+        }
+    }
+
+    /// [`Cgroup::emptied`] by polling the events file's path.
+    async fn polled(&self) {
+        while !matches!(self.populated(), Ok(false)) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
@@ -125,6 +137,45 @@ impl Cgroup {
     pub(crate) fn ended(&self) -> Ended {
         Box::pin(self.clone().emptied())
     }
+}
+
+/// Waits for the watch's next event, or a second at most: a removed cgroup's file may never
+/// say so (kernfs need not send IN_IGNORED). Without a watch (or with a broken one), 100 ms.
+async fn next_change(watch: Option<&Watch>) {
+    let wait = async {
+        match watch {
+            Some(w) => w.changed().await,
+            None => Err(std::io::Error::other("no watch")),
+        }
+    };
+    if let Ok(Err(_)) = tokio::time::timeout(Duration::from_secs(1), wait).await {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Whether the cgroup whose events file `file` is (opened at `path`) still holds processes:
+/// not if the file is gone or `path` now names another (a cgroup made again), or if reading
+/// it fails as a removed cgroup's does (ENODEV). Other errors are errors.
+fn still_populated(file: &std::fs::File, path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let mine = file.metadata()?;
+    match std::fs::metadata(path) {
+        Ok(now) if (now.dev(), now.ino()) == (mine.dev(), mine.ino()) => {}
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    let mut buf = [0u8; 256];
+    let n = match file.read_at(&mut buf, 0) {
+        Ok(n) => n,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENODEV | libc::ENOENT)) => {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(String::from_utf8_lossy(&buf[..n])
+        .lines()
+        .any(|l| l.split_whitespace().eq(["populated", "1"])))
 }
 
 /// An inotify watch for one file's modifications (and its removal).
@@ -241,6 +292,20 @@ mod tests {
             .expect("resolved on the removal")
             .unwrap();
         assert!(cg.wait_empty(Duration::from_millis(10)).await);
+    }
+
+    #[tokio::test]
+    async fn a_cgroup_made_again_under_the_name_is_not_waited_for() {
+        let (_d, cg) = fake(true);
+        let waiting = tokio::spawn(cg.ended());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::remove_dir_all(cg.path()).unwrap();
+        std::fs::create_dir(cg.path()).unwrap();
+        set(&cg, true);
+        tokio::time::timeout(Duration::from_secs(3), waiting)
+            .await
+            .expect("resolved: the cgroup waited for is gone")
+            .unwrap();
     }
 
     #[tokio::test]

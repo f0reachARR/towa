@@ -260,9 +260,12 @@ impl ThinPool {
             let pool = self.pool_device();
             let table = format!("0 {sectors} thin {} {thin_id}", pool.display());
             let made = run("dmsetup", &["create", &name, "--table", &table]).await;
-            // Activated meanwhile is activated.
             if made.is_err() && !dev.exists() {
-                made?;
+                // Active in the kernel with no node (udev missed it): the node is made.
+                if !self.in_kernel(&name).await {
+                    made?;
+                }
+                run("dmsetup", &["mknodes", &name]).await?;
             }
         }
         Ok(dev)
@@ -270,14 +273,29 @@ impl ThinPool {
 
     pub async fn deactivate(&self, thin_id: u64) -> Result<()> {
         let name = self.device_name(thin_id);
-        if self.device(thin_id).exists() {
+        // No node may still be an active device (udev missed it): the kernel is asked then.
+        if self.device(thin_id).exists() || self.in_kernel(&name).await {
             let removed = run("dmsetup", &["remove", "--retry", &name]).await;
             // Removed meanwhile is removed.
-            if removed.is_err() && self.device(thin_id).exists() {
+            if removed.is_err() && self.in_kernel(&name).await {
                 removed?;
             }
         }
         Ok(())
+    }
+
+    /// Whether the kernel has the device `name`, whatever /dev holds.
+    async fn in_kernel(&self, name: &str) -> bool {
+        run("dmsetup", &["info", name]).await.is_ok()
+    }
+
+    /// Whether the pool gives new blocks as zeros (it was not made with `skip_block_zeroing`):
+    /// a filesystem made on a new volume may then leave its tables unwritten.
+    pub async fn zeroes_new_blocks(&self) -> bool {
+        match run("dmsetup", &["table", &self.pool]).await {
+            Ok(t) => !t.contains("skip_block_zeroing"),
+            Err(_) => false,
+        }
     }
 
     /// Removes `owner`'s volume, complete or not, and what it was recorded to hold;

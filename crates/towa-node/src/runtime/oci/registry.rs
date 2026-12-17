@@ -159,7 +159,8 @@ impl Registry {
         // Redirects (a blob to a CDN) only where the node may go; reqwest drops the token on
         // the way to another host.
         let redirects = reqwest::redirect::Policy::custom(move |a| {
-            if a.previous().len() >= MAX_REDIRECTS {
+            // previous() holds the first URL too.
+            if a.previous().len() > MAX_REDIRECTS {
                 a.error("too many redirects")
             } else if !may_go(a.url(), local) {
                 a.error("a redirect to where the node does not go")

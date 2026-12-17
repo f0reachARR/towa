@@ -415,13 +415,15 @@ impl ThinImages {
             .map_err(joined)?
             .map_err(failed)?;
         let sectors = thin::sectors_for(plan.size);
+        let zeroed = self.pool.zeroes_new_blocks().await;
         let thin_id = self.pool.make(owner, None).await?;
         let dev = self.pool.activate(thin_id, sectors).await?;
         // Under the work area: unmounted at the next start if towa-node dies meanwhile.
         let mnt = self.work.join(format!("mnt-{thin_id}"));
         let root = rootfs.to_owned();
         let made =
-            tokio::task::spawn_blocking(move || ext4::make_on(&root, &dev, plan, &mnt)).await;
+            tokio::task::spawn_blocking(move || ext4::make_on(&root, &dev, plan, zeroed, &mnt))
+                .await;
         self.pool.deactivate(thin_id).await?;
         made.map_err(joined)?.map_err(failed)?;
         Ok((thin_id, sectors, plan.size))
