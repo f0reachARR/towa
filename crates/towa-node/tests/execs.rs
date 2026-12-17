@@ -121,6 +121,29 @@ async fn execs_are_counted_after_a_restart_of_the_node() {
     execs_are(&mut h, "m", 1).await;
 }
 
+/// A guest that stops answering: its last list is kept for a few polls, then dropped (open
+/// streams count alone), so that it does not hold its machine off idle suspend for ever. It is
+/// asked again while it fails, the count being 0 meanwhile, and counted again once it answers.
+#[tokio::test]
+async fn a_guest_that_stops_answering_is_asked_again_and_not_trusted_for_ever() {
+    let mut h = Harness::with_config(quick()).await;
+    h.import("img").await;
+    running_machine(&mut h, "m", 1).await;
+    let mut a = open(&mut h.data, start("m", &["sleep", "30"]))
+        .await
+        .unwrap();
+    a.started().await;
+    drop(a);
+    execs_are(&mut h, "m", 1).await;
+
+    h.flaky.set_guest_unreachable(true);
+    h.node.forget_guest("m");
+    execs_are(&mut h, "m", 0).await;
+
+    h.flaky.set_guest_unreachable(false);
+    execs_are(&mut h, "m", 1).await;
+}
+
 /// A guest agent that cannot list its execs: only the exec streams open through the node
 /// count (a detached exec is not seen).
 #[tokio::test]

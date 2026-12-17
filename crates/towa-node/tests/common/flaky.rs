@@ -14,6 +14,7 @@ use towa_node_proto::v1::{ErrorKind, MachineSpec, RuntimeClass};
 pub struct Flaky {
     pub inner: Arc<FakeRuntime>,
     configure_fails: AtomicBool,
+    guest_unreachable: AtomicBool,
 }
 
 impl Flaky {
@@ -21,12 +22,18 @@ impl Flaky {
         Flaky {
             inner,
             configure_fails: AtomicBool::new(false),
+            guest_unreachable: AtomicBool::new(false),
         }
     }
 
     /// Configure fails as when the guest cannot read kanata's whoami.
     pub fn set_configure_fails(&self, fails: bool) {
         self.configure_fails.store(fails, Ordering::SeqCst);
+    }
+
+    /// New connections to guests fail (a guest agent that stopped answering).
+    pub fn set_guest_unreachable(&self, unreachable: bool) {
+        self.guest_unreachable.store(unreachable, Ordering::SeqCst);
     }
 }
 
@@ -81,6 +88,12 @@ impl Runtime for Flaky {
         self.inner.delete(id).await
     }
     async fn guest(&self, id: &str) -> Result<Channel> {
+        if self.guest_unreachable.load(Ordering::SeqCst) {
+            return Err(Failure::retry(
+                ErrorKind::GuestUnreachable,
+                "the guest does not answer",
+            ));
+        }
         self.inner.guest(id).await
     }
 }

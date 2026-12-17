@@ -101,8 +101,8 @@ fn ensure<F>(
 }
 
 /// Suspends machines left idle (ADR 3): running, with `idle_suspend_secs`, no lease running, no
-/// exec running (as the node reports), and nothing for that long since the later of the last start, connect or lease release
-/// (`active_ms`) and the last lease's end. Each in its own transaction, under the same
+/// exec running (as the node reports), and nothing for that long since the later of the last
+/// start, connect, lease release or end of the last exec (`active_ms`) and the last lease's end. Each in its own transaction, under the same
 /// conditions it was picked by: a lease taken or a change made meanwhile wins. Also tells the
 /// grants that expired, and deletes the machines whose parent was deleted (across nodes: a
 /// parent and its child may be on two).
