@@ -2,9 +2,12 @@
 //! the initramfs, reached over vsock (PoC items 1 and 10).
 //!
 //! The VMs are not towa-node's children in any lasting sense: each runs in
-//! its own session and its own cgroup (made by jailer), so it outlives a
+//! its own session and its own cgroup (`<prefix>/<jail>`), so it outlives a
 //! towa-node restart. What runs is found again from the host itself (the
-//! process with the jail's id, the volume), never from towa-node's memory.
+//! jail's cgroup, the volume), never from towa-node's memory.
+//!
+//! The jails are out of reach of other host users: `chroot_base` is root's
+//! alone (0700), as are the images of suspended machines (guest memory).
 //!
 //! Host-wide names come from the node's prefix and a slot number allocated
 //! in the state store (kind `SLOT_KIND`): jail id, netns, cgroup and uid.
@@ -26,6 +29,8 @@ use towa_guest_proto::v1::ShutdownRequest;
 use towa_guest_proto::v1::guest_client::GuestClient;
 use towa_node_proto::v1::{ErrorKind, MachineSpec, RuntimeClass};
 
+use super::beneath::{self, Socket};
+use super::cgroup::{Cgroup, Ended};
 use super::disk::{self, internal, store_failure};
 use super::suspend::{self, Images, Marker};
 use super::thin::{self, ThinPool};
@@ -47,7 +52,6 @@ mod jail;
 mod snapshot;
 
 use api::{SnapshotType, VmState, api, api_within};
-use jail::find_process;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -94,10 +98,21 @@ const MEMORY: &str = "memory";
 
 const VMSTATE: &str = "vmstate";
 const DIFF: &str = "diff";
+/// Where Firecracker writes a snapshot, in the jail's root.
+const SNAP_STATE: &str = "snap.vmstate";
+const SNAP_MEM: &str = "snap.mem";
 
 impl Firecracker {
     pub fn new(cfg: Config, pool: Arc<ThinPool>, db: &Path) -> Result<Self> {
         let store = Store::open(db).map_err(store_failure)?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Guest memory is in the jails (a restored VM's): root's alone.
+            let base = &cfg.chroot_base;
+            let io = |e: std::io::Error| internal(format!("{}: {e}", base.display()));
+            std::fs::create_dir_all(base).map_err(io)?;
+            std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700)).map_err(io)?;
+        }
         // A snapshot restores with the same Firecracker, guest kernel, host kernel and CPU.
         let fingerprint = suspend::fingerprint(
             CLASS,
@@ -117,8 +132,17 @@ impl Firecracker {
         })
     }
 
-    fn sock(&self, jail: &str) -> PathBuf {
-        self.jail_root(jail).join("run/firecracker.socket")
+    /// Firecracker's API socket, in the jail (which the VM's user can write).
+    fn sock(&self, jail: &str) -> Socket {
+        Socket::new(self.jail_root(jail), "run/firecracker.socket")
+    }
+
+    fn cgroup(&self, jail: &str) -> Cgroup {
+        Cgroup::of(&self.cfg.prefix, jail)
+    }
+
+    fn uid(&self, slot: u64) -> u32 {
+        self.cfg.uid_base + slot as u32
     }
 
     fn jail_id(&self, slot: u64) -> String {
@@ -169,9 +193,9 @@ impl Runtime for Firecracker {
             self.images.remove(id)?;
             return Ok(Observed::Absent);
         }
-        if let Some((jail, _)) = self.running_jail(id).await? {
-            if self.vm_state(&jail).await.as_deref() == Some(VmState::Paused.as_str()) {
-                self.resume_abandoned(id, &jail).await?;
+        if let Some(r) = self.running_jail(id).await? {
+            if r.state.as_deref() == Some(VmState::Paused.as_str()) {
+                self.resume_abandoned(id, &r.jail).await?;
             }
             return Ok(Observed::Running);
         }
@@ -199,14 +223,15 @@ impl Runtime for Firecracker {
         let Some((thin_id, sectors)) = self.pool.volume(&thin::machine_owner(&spec.id))? else {
             return Err(internal("start before create"));
         };
-        let slot = self.take_slot(&spec.id)?;
         // Leftovers of a VM that died, or that never finished starting.
-        self.kill_and_teardown(&spec.id, slot).await?;
+        if let Some(old) = self.slot(&spec.id)? {
+            self.kill_and_teardown(&spec.id, old).await?;
+        }
         // And the base of a VM restored before: this one boots afresh.
         self.images.remove(&spec.id)?;
         let slot = self.take_slot(&spec.id)?;
         let jail = self.jail_id(slot);
-        let uid = self.cfg.uid_base + slot as u32;
+        let uid = self.uid(slot);
 
         let boot = async {
             self.make_jail(&jail, uid, net, (thin_id, sectors)).await?;
@@ -230,14 +255,15 @@ impl Runtime for Firecracker {
             return Ok(());
         };
         let jail = self.jail_id(slot);
-        if find_process(&jail).is_some() {
+        let cg = self.cgroup(&jail);
+        if cg.populated()? {
             // The agent cuts its exec streams before stopping processes.
             if let Ok(ch) = self.channel(&jail).await {
                 let mut client = GuestClient::new(ch);
                 let shutdown = client.shutdown(ShutdownRequest {});
                 let _ = tokio::time::timeout(Duration::from_secs(2), shutdown).await;
             }
-            if !self.wait_gone(&jail, self.cfg.stop_timeout).await {
+            if !cg.wait_empty(self.cfg.stop_timeout).await {
                 tracing::warn!(machine = %id, "the guest did not power off; killing it");
             }
         }
@@ -262,12 +288,13 @@ impl Runtime for Firecracker {
     /// was restored), and once the marker is written kills the VM and merges the diff. Until
     /// the marker, any failure resumes the VM: it is left running, never killed.
     async fn suspend(&self, id: &str) -> Result<()> {
-        let Some((jail, _)) = self.running_jail(id).await? else {
+        let Some(running) = self.running_jail(id).await? else {
             return Err(Failure::retry(
                 ErrorKind::Internal,
                 "suspend while not running",
             ));
         };
+        let (jail, uid) = (running.jail, self.uid(running.slot));
         let sock = self.sock(&jail);
         let root = self.jail_root(&jail);
         let config: Value =
@@ -278,7 +305,7 @@ impl Runtime for Firecracker {
         let dir = self.images.make(id)?;
         // Diff only on top of the base this VM was restored from (a cold start removes it).
         let diff = self.cfg.snapshot_editor.is_some() && dir.join(MEMORY).exists();
-        let (snap_state, snap_mem) = (root.join("snap.vmstate"), root.join("snap.mem"));
+        let (snap_state, snap_mem) = (root.join(SNAP_STATE), root.join(SNAP_MEM));
         let write = async {
             api(
                 &sock,
@@ -293,15 +320,17 @@ impl Runtime for Firecracker {
                 "/snapshot/create",
                 &json!({
                     "snapshot_type": if diff { SnapshotType::Diff } else { SnapshotType::Full }.as_str(),
-                    "snapshot_path": "/snap.vmstate",
-                    "mem_file_path": "/snap.mem",
+                    "snapshot_path": format!("/{SNAP_STATE}"),
+                    "mem_file_path": format!("/{SNAP_MEM}"),
                 }),
                 self.cfg.snapshot_timeout,
             )
             .await?;
+            // Written by the VM's user, in its jail: taken out as nothing but its own files.
             let io = |e: std::io::Error| internal(format!("keeping the snapshot: {e}"));
-            std::fs::rename(&snap_state, dir.join(VMSTATE)).map_err(io)?;
-            std::fs::rename(&snap_mem, dir.join(if diff { DIFF } else { MEMORY })).map_err(io)?;
+            beneath::take_out(&root, SNAP_STATE, uid, &dir.join(VMSTATE)).map_err(io)?;
+            let mem_to = dir.join(if diff { DIFF } else { MEMORY });
+            beneath::take_out(&root, SNAP_MEM, uid, &mem_to).map_err(io)?;
             self.images.commit(
                 id,
                 &Marker {
@@ -346,20 +375,19 @@ impl Runtime for Firecracker {
         let Some((thin_id, sectors)) = self.pool.volume(&thin::machine_owner(id))? else {
             return Err(internal("restore without a disk"));
         };
-        let slot = self.take_slot(id)?;
-        self.kill_and_teardown(id, slot).await?;
+        if let Some(old) = self.slot(id)? {
+            self.kill_and_teardown(id, old).await?;
+        }
         let slot = self.take_slot(id)?;
         let jail = self.jail_id(slot);
-        let uid = self.cfg.uid_base + slot as u32;
+        let uid = self.uid(slot);
         let dir = self.images.of(id);
 
         let load = async {
             let root = self.make_jail(&jail, uid, net, (thin_id, sectors)).await?;
             let io = |what: &str, e: std::io::Error| internal(format!("{what}: {e}"));
             for name in [MEMORY, VMSTATE] {
-                std::fs::hard_link(dir.join(name), root.join(name)).map_err(|e| io(name, e))?;
-                std::os::unix::fs::chown(root.join(name), Some(uid), Some(uid))
-                    .map_err(|e| io(name, e))?;
+                beneath::give_in(&dir.join(name), &root, name, uid).map_err(|e| io(name, e))?;
             }
             let sock = self.run_jailer(&jail, uid, spec).await?;
             api_within(
@@ -415,12 +443,20 @@ impl Runtime for Firecracker {
     }
 
     async fn guest(&self, id: &str) -> Result<Channel> {
-        let Some((jail, _)) = self.running_jail(id).await? else {
+        let Some(r) = self.running_jail(id).await? else {
             return Err(Failure::retry(
                 ErrorKind::GuestUnreachable,
                 "the machine is not running",
             ));
         };
-        self.channel(&jail).await
+        self.channel(&r.jail).await
+    }
+
+    async fn ended(&self, id: &str) -> Result<Option<Ended>> {
+        let Some(slot) = self.slot(id)? else {
+            return Ok(None);
+        };
+        let cg = self.cgroup(&self.jail_id(slot));
+        Ok(cg.populated()?.then(|| cg.ended()))
     }
 }

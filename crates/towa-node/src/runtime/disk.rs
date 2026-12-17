@@ -51,6 +51,22 @@ pub(crate) fn release_slot(store: &Mutex<Store>, kind: &str, slot: u64) -> Resul
         .map_err(store_failure)
 }
 
+/// The end of a machine's teardown, the same in every runtime class: its cgroup (empty by
+/// now) removed, its disk deactivated, its slot (`kind`, `slot`) freed.
+pub(crate) async fn release_machine(
+    pool: &ThinPool,
+    store: &Mutex<Store>,
+    (kind, slot): (&str, u64),
+    id: &str,
+    cgroup: &super::cgroup::Cgroup,
+) -> Result<()> {
+    cgroup.remove()?;
+    if let Some((thin_id, _)) = pool.volume(&thin::machine_owner(id))? {
+        pool.deactivate(thin_id).await?;
+    }
+    release_slot(store, kind, slot)
+}
+
 /// Runs a host tool to completion; a failure carries its stderr.
 pub(crate) async fn run(cmd: &str, args: &[&str]) -> Result<String> {
     run_within(cmd, args, Duration::from_secs(600)).await

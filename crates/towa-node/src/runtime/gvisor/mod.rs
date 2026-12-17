@@ -34,6 +34,8 @@ use towa_guest_proto::v1::ShutdownRequest;
 use towa_guest_proto::v1::guest_client::GuestClient;
 use towa_node_proto::v1::{ErrorKind, MachineSpec, RuntimeClass};
 
+use super::beneath::Socket;
+use super::cgroup::{Cgroup, Ended};
 use super::disk::{self, internal, store_failure};
 use super::suspend::{self, Images, Marker};
 use super::thin::{self, ThinPool};
@@ -150,14 +152,13 @@ impl Gvisor {
         self.cfg.base_dir.join("m").join(sandbox)
     }
 
-    fn cgroup(&self, sandbox: &str) -> PathBuf {
-        Path::new("/sys/fs/cgroup")
-            .join(&self.cfg.prefix)
-            .join(sandbox)
+    fn cgroup(&self, sandbox: &str) -> Cgroup {
+        Cgroup::of(&self.cfg.prefix, sandbox)
     }
 
-    fn socket(&self, sandbox: &str) -> PathBuf {
-        self.dir(sandbox).join("io/agent.sock")
+    /// The agent's socket, in the `io/` the sandbox can write.
+    fn socket(&self, sandbox: &str) -> Socket {
+        Socket::new(self.dir(sandbox).join("io"), "agent.sock")
     }
 
     fn slot(&self, id: &str) -> Result<Option<u64>> {
@@ -209,9 +210,17 @@ impl Runtime for Gvisor {
     }
 
     async fn observe(&self, id: &str) -> Result<Observed> {
-        if self.images.marker(id)?.is_none() && self.running_sandbox(id).await?.is_none() {
-            self.adopt_checkpoint(id)?;
-        }
+        // Asked once: runsc is slow, and may hang on a stopped sandbox until its deadline.
+        let running = match self.images.marker(id)? {
+            Some(_) => None,
+            None => {
+                let r = self.running_sandbox(id).await?;
+                if r.is_none() {
+                    self.adopt_checkpoint(id)?;
+                }
+                r
+            }
+        };
         if self.images.marker(id)?.is_some() {
             if let Some(slot) = self.slot(id)? {
                 self.kill_and_teardown(id, slot).await?;
@@ -222,7 +231,7 @@ impl Runtime for Gvisor {
             self.images.remove(id)?;
             return Ok(Observed::Absent);
         }
-        if self.running_sandbox(id).await?.is_some() {
+        if running.is_some() {
             return Ok(Observed::Running);
         }
         // An image whose marker is gone was restored from, or never finished.
@@ -250,9 +259,10 @@ impl Runtime for Gvisor {
         let Some((thin_id, sectors)) = self.pool.volume(&thin::machine_owner(&spec.id))? else {
             return Err(internal("start before create"));
         };
-        let slot = self.take_slot(&spec.id)?;
         // Leftovers of a sandbox that ended, or that never finished starting.
-        self.kill_and_teardown(&spec.id, slot).await?;
+        if let Some(old) = self.slot(&spec.id)? {
+            self.kill_and_teardown(&spec.id, old).await?;
+        }
         let slot = self.take_slot(&spec.id)?;
         let sandbox = self.sandbox_id(slot);
 
@@ -276,14 +286,15 @@ impl Runtime for Gvisor {
             return Ok(());
         };
         let sandbox = self.sandbox_id(slot);
-        if !self.processes(&sandbox)?.is_empty() {
+        let cg = self.cgroup(&sandbox);
+        if cg.populated()? {
             // The agent cuts its exec streams before stopping processes.
             if let Ok(ch) = self.channel(&sandbox).await {
                 let mut client = GuestClient::new(ch);
                 let shutdown = client.shutdown(ShutdownRequest {});
                 let _ = tokio::time::timeout(Duration::from_secs(2), shutdown).await;
             }
-            if !self.wait_empty(&sandbox, self.cfg.stop_timeout).await {
+            if !cg.wait_empty(self.cfg.stop_timeout).await {
                 tracing::warn!(machine = %id, "the sandbox did not end; killing it");
             }
         }
@@ -311,7 +322,7 @@ impl Runtime for Gvisor {
                 "suspend while not running",
             ));
         };
-        let limit = std::fs::read_to_string(self.cgroup(&sandbox).join("memory.max"))
+        let limit = std::fs::read_to_string(self.cgroup(&sandbox).path().join("memory.max"))
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(0);
@@ -349,7 +360,7 @@ impl Runtime for Gvisor {
             )
             .await;
         if let Err(e) = checkpoint {
-            if self.processes(&sandbox)?.is_empty() {
+            if !self.cgroup(&sandbox).populated()? {
                 // It ended all the same: what it wrote is all there is of it.
                 tracing::warn!(machine = %id, error = %e.detail.message, "a checkpoint failed and the sandbox ended; keeping what it wrote");
                 if !self.adopt_checkpoint(id)? {
@@ -400,8 +411,9 @@ impl Runtime for Gvisor {
         let Some((thin_id, sectors)) = self.pool.volume(&thin::machine_owner(id))? else {
             return Err(internal("restore without a disk"));
         };
-        let slot = self.take_slot(id)?;
-        self.kill_and_teardown(id, slot).await?;
+        if let Some(old) = self.slot(id)? {
+            self.kill_and_teardown(id, old).await?;
+        }
         let slot = self.take_slot(id)?;
         let sandbox = self.sandbox_id(slot);
         let dir = self.images.of(id);
@@ -446,5 +458,13 @@ impl Runtime for Gvisor {
             ));
         };
         self.channel(&sandbox).await
+    }
+
+    async fn ended(&self, id: &str) -> Result<Option<Ended>> {
+        let Some(slot) = self.slot(id)? else {
+            return Ok(None);
+        };
+        let cg = self.cgroup(&self.sandbox_id(slot));
+        Ok(cg.populated()?.then(|| cg.ended()))
     }
 }

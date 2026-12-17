@@ -4,6 +4,8 @@
 //! (1b) implement [`Runtime`]; the fakes let the protocol be tested without
 //! KVM.
 
+pub mod beneath;
+pub mod cgroup;
 pub mod console;
 pub mod disk;
 #[cfg(feature = "fake")]
@@ -75,6 +77,16 @@ pub fn hostname_of(spec: &MachineSpec) -> String {
 pub(crate) enum Attempt {
     Start,
     Restore,
+}
+
+impl Attempt {
+    /// Logs what cleaning up after the attempt left failed: the attempt's own failure is
+    /// what the caller returns.
+    pub(crate) fn warn_if_failed(self, id: &str, cleanup: Result<()>) {
+        if let Err(t) = cleanup {
+            tracing::warn!(machine = %id, error = %t.detail.message, "cleaning up a failed {self}");
+        }
+    }
 }
 
 impl std::fmt::Display for Attempt {
@@ -220,6 +232,15 @@ pub trait Runtime: Send + Sync + 'static {
     /// Firecracker, a Unix socket for gVisor). The connection breaks when the
     /// machine stops.
     async fn guest(&self, id: &str) -> Result<tonic::transport::Channel>;
+
+    /// What resolves once the running machine `id` has no process left: it died, or was
+    /// stopped, suspended or deleted. Taken while it runs, it lets the caller learn of a death
+    /// without asking `observe` again and again. `None`: nothing runs, or the class cannot
+    /// tell (the caller keeps observing).
+    async fn ended(&self, id: &str) -> Result<Option<cgroup::Ended>> {
+        let _ = id;
+        Ok(None)
+    }
 }
 
 /// A machine's network device that goes out through kanata.
