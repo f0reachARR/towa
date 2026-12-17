@@ -36,7 +36,8 @@ pub use towa_node_proto::capability::CLASS_EGRESS_MANAGED as CAP_EGRESS_MANAGED;
 pub struct Config {
     pub capacity: Capacity,
     pub storage_capabilities: Vec<String>,
-    /// How often a machine is looked at again without a new declaration.
+    /// How often a machine is looked at again without a new declaration (a machine that runs
+    /// is also looked at when its run ends, when its class can tell: `Runtime::ended`).
     pub resync: Duration,
     pub max_backoff: Duration,
     /// How long finished operations stay in `GetState`.
@@ -94,7 +95,7 @@ impl Default for Config {
                 machines: 64,
             },
             storage_capabilities: vec![],
-            resync: Duration::from_secs(10),
+            resync: Duration::from_secs(60),
             max_backoff: Duration::from_secs(60),
             operation_retention: Duration::from_secs(3600),
             operation_memory: Duration::from_secs(7 * 24 * 3600),

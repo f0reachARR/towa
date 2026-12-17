@@ -52,6 +52,7 @@ service Node {
   - 寄せている：condition の `Reconciling` が真。途中で失敗していれば `error` を持ち、間隔を空けてやり直す。一度寄せ終えたマシンが落ちて起動し直すときもこれにあたるので、`observed_generation` が `generation` と等しいまま `Reconciling` が真になることがある。
   - 寄せ終えた：`observed_generation` が `generation` と等しく、`Reconciling` が偽で、`error` がない。
   - 諦めた：`observed_generation` が `generation` と等しく、`Reconciling` が偽で、`error` がある。宣言が変わるまでやり直さない。towa-node が諦めるのは、宣言を変えない限り直らない誤り（寄せてから分かった `INVALID_SPEC` など）のときだけである。
+- towa-node はマシンごとに寄せのループを一つ持ち、宣言が届いたとき、決まった間隔（`resync`、既定 60 秒）ごと、動いているマシンのプロセスがなくなったときに、マシンを見直す（2026-12-17 に変更、以前は 10 秒ごと）。プロセスがなくなったことは、runtime class が cgroup の `cgroup.events` で知らせる（`Runtime::ended`。Firecracker と gVisor が知らせる）。落ちたマシンを、間隔を待たずに見つけて起動し直すためである。知らせのない class のマシンは、間隔ごとにだけ見直す。
 - towa-node を再起動すると、`observed_generation` は 0 から数え直し、すべてのマシンを寄せ直す。諦めた誤りも覚えていないので、もう一度試してから諦め直す。何を諦めたかを永続的な状態に持たないのは、再起動の原因になった不具合が直っていれば、試し直すほうが望ましいためである。
 - towa-node は宣言を自分の永続的な状態に書いてから返す。towa-node を再起動しても、宣言を失わない。
 - 消したマシンは、`id` と世代だけを tombstone として残す。消したあとに古い宣言が届いても、マシンを作り直さない。tombstone は、towa-api が `ForgetMachine` を呼んだときに捨て、`machine_removed` のイベントで報告する。時間で捨てると、長く切れていた towa-api が古い宣言を送り直したときにマシンが作り直されるためである。捨てたあとに古い宣言が届いたときも同じことが起きるので、そのマシンへの送り途中の宣言がもうないと分かってから `ForgetMachine` を呼ぶのは towa-api の責任とする。

@@ -58,6 +58,8 @@ pub struct FakeRuntime {
     guest_blocks: std::sync::atomic::AtomicBool,
     /// The next restore fails once the machine ran: its image is gone.
     lose_restore: std::sync::atomic::AtomicBool,
+    /// How many runs of each machine ended (a stop, a crash, a suspend), for `ended`.
+    ends: tokio::sync::watch::Sender<HashMap<String, u64>>,
 }
 
 /// The guest side of a running fake machine.
@@ -202,6 +204,13 @@ impl FakeRuntime {
             *o = Observed::Stopped;
         }
         self.stop_guest(id);
+        self.run_ended(id);
+    }
+
+    /// The machine's run ended: what `ended` gave for it resolves.
+    fn run_ended(&self, id: &str) {
+        self.ends
+            .send_modify(|m| *m.entry(id.to_owned()).or_default() += 1);
     }
 
     /// Open guest connections of a machine.
@@ -316,6 +325,8 @@ impl Runtime for FakeRuntime {
             .unwrap()
             .insert(id.into(), (g.execs, fingerprint));
         m.insert(id.into(), Observed::Suspended);
+        drop(m);
+        self.run_ended(id);
         Ok(())
     }
 
@@ -445,7 +456,24 @@ impl Runtime for FakeRuntime {
             *o = Observed::Stopped;
         }
         self.stop_guest(id);
+        self.run_ended(id);
         Ok(())
+    }
+
+    /// As the real classes: resolves once the run going now ends (a stop, a crash, a suspend).
+    async fn ended(&self, id: &str) -> Result<Option<super::cgroup::Ended>> {
+        // The count first: a run that ends after it resolves what is given.
+        let mut ends = self.ends.subscribe();
+        let seen = ends.borrow().get(id).copied().unwrap_or(0);
+        if self.observed(id) != Observed::Running {
+            return Ok(None);
+        }
+        let id = id.to_owned();
+        Ok(Some(Box::pin(async move {
+            let _ = ends
+                .wait_for(|m| m.get(&id).copied().unwrap_or(0) > seen)
+                .await;
+        })))
     }
 
     /// As the real classes: refused while it runs; a suspended machine goes with its image.

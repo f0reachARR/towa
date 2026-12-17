@@ -380,6 +380,36 @@ async fn a_machine_that_dies_is_started_again() {
         .await;
 }
 
+/// A machine whose VM dies is seen when it dies (`Runtime::ended`), not at the next resync,
+/// which is out of reach here.
+#[tokio::test]
+async fn a_machine_that_dies_is_seen_without_waiting_for_the_resync() {
+    let mut h = Harness::with_config(Config {
+        resync: Duration::from_secs(3600),
+        ..config()
+    })
+    .await;
+    h.import("img").await;
+    h.put(spec("m1", 1, DesiredState::Running)).await.unwrap();
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    // The reconciler waits on the machine's end now (it took it after its last step).
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let starts = h.runtime.starts();
+    h.runtime.crash("m1");
+    let rt = h.runtime.clone();
+    h.wait_for("a restart", |_| rt.starts() > starts).await;
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    // And again: the end of the new run is watched too.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let starts = h.runtime.starts();
+    h.runtime.crash("m1");
+    let rt = h.runtime.clone();
+    h.wait_for("a second restart", |_| rt.starts() > starts)
+        .await;
+}
+
 #[tokio::test]
 async fn failures_are_retried_or_given_up_as_documented() {
     let mut h = Harness::new().await;

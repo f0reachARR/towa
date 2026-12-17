@@ -38,6 +38,9 @@ impl Runtime for Flaky {
     async fn observe(&self, id: &str) -> Result<Observed> {
         self.inner.observe(id).await
     }
+    async fn ended(&self, id: &str) -> Result<Option<towa_node::runtime::cgroup::Ended>> {
+        self.inner.ended(id).await
+    }
     async fn create(&self, spec: &MachineSpec) -> Result<()> {
         self.inner.create(spec).await
     }

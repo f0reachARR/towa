@@ -13,6 +13,7 @@ use towa_node_proto::v1::{
 
 use super::status::{allocated, set_condition};
 use super::{COND_RECONCILING, MAX_ACTIONS, Node, Reservation, internal, now, phase_of};
+use crate::runtime::cgroup::Ended;
 use crate::runtime::{Failure, Observed, Runtime};
 use crate::store::MachineRecord;
 
@@ -84,6 +85,9 @@ impl Node {
         let mut backoff = Duration::from_millis(200);
         // The generation given up on, with why. Not retried until it changes.
         let mut given_up: Option<(u64, ErrorDetail)> = None;
+        // Resolves when the machine's run ends (it died, or was stopped or suspended): looked
+        // at then, not only at the next resync.
+        let mut ended: Option<Ended> = None;
         loop {
             let read = self.state().machines.get(id).cloned();
             let Some(record) = read.filter(|r| !r.deleted) else {
@@ -175,7 +179,47 @@ impl Node {
             };
             // A permanent failure is not retried until the declaration changes,
             // but the machine is still looked at so its phase stays true.
-            let _ = tokio::time::timeout(wait, notify.notified()).await;
+            self.wait_or_end(&record, wait, notify, &mut ended).await;
+        }
+    }
+
+    /// Waits `wait` at most for a wake, or for the machine's run to end (watched from now if it
+    /// runs and was not watched yet). An end lets go of the machine's guest at once.
+    async fn wait_or_end(
+        &self,
+        record: &MachineRecord,
+        wait: Duration,
+        notify: &Notify,
+        ended: &mut Option<Ended>,
+    ) {
+        if ended.is_none() {
+            *ended = self.ended_of(record).await;
+        }
+        let died = tokio::select! {
+            _ = tokio::time::timeout(wait, notify.notified()) => false,
+            () = async {
+                match ended.as_mut() {
+                    Some(e) => e.await,
+                    None => std::future::pending().await,
+                }
+            } => true,
+        };
+        if died {
+            *ended = None;
+            // Its guest went with it: not kept until the phase is seen.
+            self.forget_guest(record.id());
+        }
+    }
+
+    /// What resolves when the machine's run ends, if it runs now and its class can tell.
+    async fn ended_of(&self, record: &MachineRecord) -> Option<Ended> {
+        let rt = self.inner.runtimes.get(&record.spec.runtime_class)?.clone();
+        match rt.ended(record.id()).await {
+            Ok(e) => e,
+            Err(f) => {
+                tracing::debug!(machine = record.id(), error = %f.detail.message, "watching for the machine's end");
+                None
+            }
         }
     }
 
