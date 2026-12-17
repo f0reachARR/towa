@@ -131,6 +131,29 @@ async fn two_deletions_of_one_image_take_turns() {
     assert!(node.get_state().unwrap().images.is_empty());
 }
 
+/// Without a resync to fall back on, the end of an import wakes the machines waiting for it.
+#[tokio::test]
+async fn an_import_wakes_the_machines_waiting_for_it() {
+    let mut h = Harness::with_config(Config {
+        resync: Duration::from_secs(600),
+        max_backoff: Duration::from_secs(600),
+        ..config()
+    })
+    .await;
+    let gate = h.images.hold().await;
+    h.start_op("imp", import_op("img", "docker.io/library/ubuntu:24.04"))
+        .await
+        .unwrap();
+    h.put(spec("m1", 1, DesiredState::Running)).await.unwrap();
+    h.wait_machine("m1", "waiting", |m| {
+        m.conditions.iter().any(|c| c.reason == "ImagePending")
+    })
+    .await;
+    drop(gate);
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+}
+
 #[tokio::test]
 async fn finished_operations_leave_the_store_after_their_retention() {
     let mut h = Harness::with_config(Config {

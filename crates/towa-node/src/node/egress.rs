@@ -257,8 +257,11 @@ impl Node {
             .egress
             .put(config)
             .map_err(|m| err(ErrorKind::InvalidSpec, m))?;
-        // Machines waiting for it go on.
-        self.wake_all();
+        // Machines waiting for it go on: those with egress that do not run (a running one
+        // needs nothing new from it).
+        self.wake_where(|r, phase| {
+            self.egress_of(&r.spec).is_some() && phase != Some(towa_node_proto::v1::Phase::Running)
+        });
         let mut st = self.state();
         let revision = match st.store.write(|tx| Ok(tx.bump())) {
             Ok(r) => r,

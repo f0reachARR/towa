@@ -433,3 +433,26 @@ async fn a_fresh_start_that_cannot_be_checked_is_stopped() {
     assert_ne!(st.phase(), Phase::Running);
     assert_ne!(h.runtime.observed("m1"), Observed::Running);
 }
+
+/// Without a resync to fall back on, PutEgress wakes the machines waiting for it.
+#[tokio::test]
+async fn put_egress_wakes_the_machines_waiting_for_it() {
+    let kanata = Arc::new(FakeKanata::new());
+    let mut h = Harness::with_config(towa_node::node::Config {
+        resync: Duration::from_secs(600),
+        max_backoff: Duration::from_secs(600),
+        ..egress_config(kanata.clone())
+    })
+    .await;
+    h.import("img").await;
+    h.put(managed("m1", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    h.wait_machine("m1", "waiting for egress", |m| {
+        m.conditions.iter().any(|c| c.reason == "EgressPending")
+    })
+    .await;
+    put_egress(&mut h, config(1, &[("m1", web())])).await;
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+}

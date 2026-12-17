@@ -198,7 +198,7 @@ impl Node {
         };
         self.save_operation(&op, change);
         self.state().importing.remove(&imp.image_id);
-        self.wake_all();
+        self.wake_for_image(&imp.image_id, None);
     }
 
     /// Makes an image of a stopped machine's disk.
@@ -252,7 +252,7 @@ impl Node {
             st.importing.remove(&c.image_id);
             st.committing.remove(&c.image_id);
         }
-        self.wake_all();
+        self.wake_for_image(&c.image_id, Some(&c.machine_id));
     }
 
     /// Deletes an image once no machine is declared on it, one deletion of it at a time. A

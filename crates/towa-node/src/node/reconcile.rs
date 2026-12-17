@@ -33,10 +33,29 @@ impl Node {
         self.run_reconciler(id, notify);
     }
 
-    pub(super) fn wake_all(&self) {
-        for n in self.inner.wakers.lock().unwrap().values() {
-            n.notify_one();
+    /// Wakes the reconcilers of the machines that `which` picks among those declared (not
+    /// tombstones). A reconciler busy when woken looks again once done (the wake is kept).
+    pub(super) fn wake_where(&self, which: impl Fn(&MachineRecord, Option<Phase>) -> bool) {
+        let ids: Vec<String> = {
+            let st = self.state();
+            st.machines
+                .values()
+                .filter(|r| !r.deleted && which(r, st.statuses.get(r.id()).map(|s| s.phase())))
+                .map(|r| r.id().to_owned())
+                .collect()
+        };
+        let wakers = self.inner.wakers.lock().unwrap();
+        for id in ids {
+            if let Some(n) = wakers.get(&id) {
+                n.notify_one();
+            }
         }
+    }
+
+    /// Wakes the machines waiting for `image` (imported or committed), and the machine it was
+    /// committed from.
+    pub(super) fn wake_for_image(&self, image: &str, committed_from: Option<&str>) {
+        self.wake_where(|r, _| r.spec.image_id == image || Some(r.id()) == committed_from);
     }
 
     pub(super) fn spawn_reconciler(&self, id: &str) {
