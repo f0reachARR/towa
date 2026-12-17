@@ -20,6 +20,9 @@ use towa_node_proto::v1::{EgressConfig, EgressStatus, ErrorKind};
 use crate::runtime::Failure;
 use crate::store::SharedStore;
 
+mod fallback;
+use fallback::{Accepted, fallback};
+
 /// Allocation kind of the machines' addresses.
 pub const ADDRESS_KIND: &str = "egress";
 /// The node's range, 10.77.0.0/16, as /30s.
@@ -240,11 +243,12 @@ struct State {
     config: EgressConfig,
     /// Machines with an address: kanata's clients when the configuration has them.
     clients: BTreeMap<String, Address>,
-    /// kanata's generation after the last change we made.
+    /// kanata's generation as last seen (None after a failure: read it again).
     generation: Option<u64>,
-    /// What that change put: while kanata still has the generation, the same configuration is
-    /// not put again.
-    applied_value: Option<Value>,
+    /// The last configuration put and the generation that holds it: while kanata still has
+    /// that generation, the same configuration is not put again (kept across failures, since
+    /// the generation shows whether kanata still has it).
+    has: Option<(u64, Value)>,
     /// What the last successful change contained.
     applied_clients: BTreeSet<String>,
     applied_version: u64,
@@ -252,41 +256,24 @@ struct State {
     /// narrowed by every fallback since: what a refusal falls back to. Kept in memory only, so
     /// a node that restarts has none until kanata accepts a configuration again.
     accepted: Option<Accepted>,
-    /// Configurations kanata refused lately, with its reason and when: not put again before
-    /// [`RETRY`] has passed, however often the applier is woken (each detach of a machine
-    /// wakes it).
-    refused: Vec<(Value, String, std::time::Instant)>,
+    /// When kanata last refused the latest configuration of a version (the version, its
+    /// reason): that version is not put again before [`RETRY`] has passed, whatever clients
+    /// it has, however often the applier is woken (each attach and detach wakes it).
+    refused_latest: Option<(u64, String, std::time::Instant)>,
+    /// The same for a fallback: none is put again before [`RETRY`] has passed.
+    refused_fallback: Option<(String, std::time::Instant)>,
+    /// Attempts started, and the number of the last one that finished.
+    started: u64,
+    finished: u64,
     error: String,
 }
 
-#[derive(Clone)]
-struct Accepted {
-    config: EgressConfig,
-    clients: BTreeMap<String, Address>,
-}
-
-/// What a refusal of the latest configuration puts instead: the last accepted configuration
-/// with the clients that are still clients of the latest (same address, still named by the
-/// latest configuration), its grants that expired by `now` left out. Grants are allow-only,
-/// so this only narrows what kanata had accepted.
-fn fallback(
-    accepted: &Accepted,
-    latest: &EgressConfig,
-    clients: &BTreeMap<String, Address>,
-    now: i64,
-) -> Result<(Value, Accepted), String> {
-    let kept: BTreeMap<String, Address> = accepted
-        .clients
-        .iter()
-        .filter(|(id, a)| clients.get(*id) == Some(*a) && latest.machines.contains_key(*id))
-        .map(|(k, v)| (k.clone(), *v))
-        .collect();
-    let (value, _) = kanata_config(&accepted.config, &kept, now)?;
-    let narrowed = Accepted {
-        config: accepted.config.clone(),
-        clients: kept,
-    };
-    Ok((value, narrowed))
+/// Which configuration a put is, for [`Egress::put_unless_refused`].
+#[derive(Clone, Copy)]
+enum Kind {
+    /// The latest, of this version.
+    Latest(u64),
+    Fallback,
 }
 
 /// Why an attempt to put a configuration failed.
@@ -513,10 +500,12 @@ impl Egress {
         Ok(a)
     }
 
-    /// Asks the applier to run and waits until `done` holds, or until an attempt fails.
+    /// Asks the applier to run and waits until `done` holds, or until an attempt that started
+    /// after the call failed (one that started before it may not have seen the change).
     async fn wait_applied(&self, done: impl Fn(&State) -> bool) -> Result<(), Failure> {
         let mut rx = self.inner.applied.subscribe();
-        let start = *rx.borrow_and_update();
+        rx.borrow_and_update();
+        let mark = self.inner.state.lock().unwrap().started;
         self.inner.changed.notify_one();
         loop {
             {
@@ -524,7 +513,7 @@ impl Egress {
                 if done(&st) {
                     return Ok(());
                 }
-                if *rx.borrow() > start && !st.error.is_empty() {
+                if st.finished > mark && !st.error.is_empty() {
                     return Err(Failure::retry(ErrorKind::Internal, st.error.clone()));
                 }
             }
@@ -550,31 +539,30 @@ impl Egress {
         }
     }
 
-    /// Makes `value` kanata's configuration, unless it is what kanata has already (`last`, put
-    /// at the generation `generation` holds, which kanata still has). `generation` is read from
-    /// kanata when unknown and left at kanata's generation. Returns the generation that holds
-    /// `value`.
+    /// Makes `value` kanata's configuration, unless it is what kanata has already (`has`, put
+    /// at a generation kanata still has). `generation` is read from kanata when unknown and
+    /// left at kanata's generation. Returns the generation that holds `value`.
     async fn put_value(
         &self,
         generation: &mut Option<u64>,
-        last: Option<&Value>,
+        has: Option<&(u64, Value)>,
         value: &Value,
     ) -> Result<u64, PutFailure> {
-        let mut expected = match *generation {
-            Some(g) => g,
-            None => self.inner.kanata.generation().await?,
+        let mut expected = match (*generation, has) {
+            // The same as was put: put only if kanata lost it (restarted, its store made
+            // again), which its generation shows.
+            (_, Some((g, v))) if v == value => {
+                let current = self.inner.kanata.generation().await?;
+                *generation = Some(current);
+                if current == *g {
+                    return Ok(current);
+                }
+                current
+            }
+            (Some(g), _) => g,
+            (None, _) => self.inner.kanata.generation().await?,
         };
         *generation = Some(expected);
-        // The same as kanata has: put only if kanata lost it (restarted, its store made
-        // again), which its generation shows.
-        if last == Some(value) {
-            let current = self.inner.kanata.generation().await?;
-            *generation = Some(current);
-            if current == expected {
-                return Ok(current);
-            }
-            expected = current;
-        }
         let mut tried_again = false;
         loop {
             match self.inner.kanata.put_config(expected, value).await {
@@ -595,28 +583,41 @@ impl Egress {
         }
     }
 
-    /// [`Egress::put_value`], but a configuration kanata refused less than [`RETRY`] ago is
-    /// taken as refused again without asking.
+    /// [`Egress::put_value`], but if kanata refused a configuration of the same kind (the
+    /// latest of the same version, or a fallback) less than [`RETRY`] ago, it is taken as
+    /// refused again without asking: at most one of each is put every [`RETRY`]. What kanata
+    /// has already is still looked at, not taken as refused.
     async fn put_unless_refused(
         &self,
+        kind: Kind,
         generation: &mut Option<u64>,
-        last: Option<&Value>,
+        has: Option<&(u64, Value)>,
         value: &Value,
     ) -> Result<u64, PutFailure> {
-        {
-            let mut st = self.inner.state.lock().unwrap();
-            let now = std::time::Instant::now();
-            st.refused
-                .retain(|(_, _, at)| now.duration_since(*at) < RETRY);
-            if let Some((_, r, _)) = st.refused.iter().find(|(v, _, _)| v == value) {
+        if !has.is_some_and(|(_, v)| v == value) {
+            let st = self.inner.state.lock().unwrap();
+            let held = match kind {
+                Kind::Latest(version) => st
+                    .refused_latest
+                    .as_ref()
+                    .filter(|(v, _, _)| *v == version)
+                    .map(|(_, r, at)| (r, at)),
+                Kind::Fallback => st.refused_fallback.as_ref().map(|(r, at)| (r, at)),
+            };
+            if let Some((r, at)) = held
+                && at.elapsed() < RETRY
+            {
                 return Err(PutFailure::Refused(r.clone()));
             }
         }
-        let result = self.put_value(generation, last, value).await;
+        let result = self.put_value(generation, has, value).await;
         if let Err(PutFailure::Refused(r)) = &result {
             let mut st = self.inner.state.lock().unwrap();
-            st.refused
-                .push((value.clone(), r.clone(), std::time::Instant::now()));
+            let at = std::time::Instant::now();
+            match kind {
+                Kind::Latest(version) => st.refused_latest = Some((version, r.clone(), at)),
+                Kind::Fallback => st.refused_fallback = Some((r.clone(), at)),
+            }
         }
         result
     }
@@ -627,17 +628,17 @@ impl Egress {
         &self,
         config: &EgressConfig,
         clients: &BTreeMap<String, Address>,
-        state: (Option<u64>, Option<Value>, Option<Accepted>),
+        state: (Option<u64>, Option<(u64, Value)>, Option<Accepted>),
         now: i64,
     ) -> Attempt {
-        let (mut generation, last, accepted) = state;
+        let (mut generation, has, accepted) = state;
         let (value, next) = match kanata_config(config, clients, now) {
             Ok(v) => v,
             Err(e) => return Attempt::Failed(e),
         };
-        let before = generation;
+        let latest = Kind::Latest(config.version);
         let refusal = match self
-            .put_unless_refused(&mut generation, last.as_ref(), &value)
+            .put_unless_refused(latest, &mut generation, has.as_ref(), &value)
             .await
         {
             Ok(g) => {
@@ -661,11 +662,8 @@ impl Egress {
                 return Attempt::Failed(format!("{refusal}; the last accepted configuration: {e}"));
             }
         };
-        // What was put last is what kanata has only while its generation is the one it was
-        // put at (the put of the latest may have read another).
-        let last = if generation == before { last } else { None };
         match self
-            .put_unless_refused(&mut generation, last.as_ref(), &fb_value)
+            .put_unless_refused(Kind::Fallback, &mut generation, has.as_ref(), &fb_value)
             .await
         {
             Ok(g) => Attempt::Fallback {
@@ -686,21 +684,22 @@ impl Egress {
     /// refusal stays in the status meanwhile).
     async fn apply_once(&self) -> Result<Option<i64>, ()> {
         let now = now_ms();
-        let (config, clients, state) = {
-            let st = self.inner.state.lock().unwrap();
+        let (config, clients, state, id) = {
+            let mut st = self.inner.state.lock().unwrap();
+            st.started += 1;
             let clients: BTreeMap<String, Address> = st
                 .clients
                 .iter()
                 .filter(|(id, _)| st.config.machines.contains_key(*id))
                 .map(|(k, v)| (k.clone(), *v))
                 .collect();
-            let last = st.generation.and(st.applied_value.clone());
-            let state = (st.generation, last, st.accepted.clone());
-            (st.config.clone(), clients, state)
+            let state = (st.generation, st.has.clone(), st.accepted.clone());
+            (st.config.clone(), clients, state, st.started)
         };
         let attempt = self.attempt(&config, &clients, state, now).await;
         let out = {
             let mut st = self.inner.state.lock().unwrap();
+            st.finished = id;
             match attempt {
                 Attempt::Latest {
                     generation,
@@ -708,10 +707,12 @@ impl Egress {
                     next,
                 } => {
                     st.generation = Some(generation);
-                    st.applied_value = Some(value);
+                    st.has = Some((generation, value));
                     st.applied_clients = clients.keys().cloned().collect();
                     st.applied_version = config.version;
                     st.accepted = Some(Accepted { config, clients });
+                    st.refused_latest = None;
+                    st.refused_fallback = None;
                     st.error.clear();
                     Ok(next)
                 }
@@ -722,12 +723,12 @@ impl Egress {
                     refusal,
                 } => {
                     let e = format!(
-                        "{refusal}; kanata keeps the last accepted configuration (version {}) without its expired grants and the machines gone since",
+                        "{refusal}; kanata keeps the last accepted configuration (version {}) without its expired grants, what the latest takes away, and the machines gone since",
                         accepted.config.version
                     );
                     tracing::warn!("egress: {e}");
                     st.generation = Some(generation);
-                    st.applied_value = Some(value);
+                    st.has = Some((generation, value));
                     st.applied_clients = accepted.clients.keys().cloned().collect();
                     st.accepted = Some(accepted);
                     st.error = e;
@@ -735,9 +736,8 @@ impl Egress {
                 }
                 Attempt::Failed(e) => {
                     tracing::warn!("egress: {e}");
-                    // Read the generation again next time, and put whatever it is.
+                    // Read the generation again next time.
                     st.generation = None;
-                    st.applied_value = None;
                     st.error = e;
                     Err(())
                 }

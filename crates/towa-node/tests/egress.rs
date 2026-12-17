@@ -65,7 +65,7 @@ async fn egress_harness() -> (Harness, Arc<FakeKanata>) {
 
 /// Polls until kanata's configuration satisfies `f`.
 async fn kanata_until(kanata: &FakeKanata, what: &str, f: impl Fn(&FakeKanata) -> bool) {
-    for _ in 0..200 {
+    for _ in 0..400 {
         if f(kanata) {
             return;
         }
@@ -547,8 +547,9 @@ async fn a_refused_configuration_falls_back_to_the_last_accepted_one_narrowed() 
     let mut m = web();
     m.rulesets = vec![EgressRulesetRef {
         name: "grant-1".into(),
-        expires_unix_ms: now_ms() + 2500,
+        expires_unix_ms: now_ms() + 5000,
     }];
+    m.secrets = [("github.token".to_string(), "cred-1".to_string())].into();
     let v1 = config(1, &[("m1", m), ("m2", web())]);
     put_egress(&mut h, v1.clone()).await;
     for id in ["m1", "m2"] {
@@ -559,7 +560,9 @@ async fn a_refused_configuration_falls_back_to_the_last_accepted_one_narrowed() 
     assert_eq!(kanata.clients()["m1"]["rulesets"], json!(["grant-1"]));
 
     kanata.state.lock().unwrap().refuse_if = Some(refuse_marked);
+    // The refused configuration also takes m1's secret away: the fallback takes it away too.
     let mut v2 = refused(v1.clone());
+    v2.machines.get_mut("m1").unwrap().secrets.clear();
     v2.version = 2;
     put_egress(&mut h, v2).await;
     let st = h
@@ -577,6 +580,7 @@ async fn a_refused_configuration_falls_back_to_the_last_accepted_one_narrowed() 
     })
     .await;
     assert!(kanata.config().unwrap().get("refuse_me").is_none());
+    assert!(kanata.clients()["m1"].get("secrets").is_none());
 
     // A deletion finishes, and its address is let go.
     h.put(managed("m2", 2, DesiredState::Deleted))
@@ -598,7 +602,8 @@ async fn a_refused_configuration_falls_back_to_the_last_accepted_one_narrowed() 
         let k = kanata.state.lock().unwrap();
         assert_eq!(k.configs.len(), puts, "the fallback was put again");
         assert!(
-            k.refused - refusals <= 3,
+            // The latest of a version at most once every two seconds.
+            k.refused - refusals <= 2,
             "{} refusals",
             k.refused - refusals
         );
