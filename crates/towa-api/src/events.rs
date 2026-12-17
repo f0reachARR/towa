@@ -153,6 +153,45 @@ pub async fn emit(
     Ok(seq)
 }
 
+/// An event of no request's (the control loop's, a worker's), kept to be written once every
+/// other write of its transaction is done (`emit_all`).
+#[derive(Clone, Debug)]
+pub struct Pending {
+    pub project: Option<String>,
+    pub kind: EventKind,
+    pub subject: String,
+    pub data: Value,
+}
+
+impl Pending {
+    pub fn new(project: Option<&str>, kind: EventKind, subject: &str, data: Value) -> Pending {
+        Pending {
+            project: project.map(str::to_owned),
+            kind,
+            subject: subject.to_owned(),
+            data,
+        }
+    }
+}
+
+/// Writes the events, in order, last in `tx`: the events' counter row is taken after every
+/// other row the transaction writes, as in every transaction, so that two never wait for each
+/// other's rows.
+pub async fn emit_all(tx: &mut Tx<'_>, events: Vec<Pending>) -> Result<(), sqlx::Error> {
+    for e in events {
+        emit(
+            tx,
+            e.project.as_deref(),
+            e.kind,
+            &e.subject,
+            e.data,
+            &Actor::default(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 pub(crate) fn from_row(r: &sqlx::any::AnyRow) -> Event {
     Event {
         seq: r.get("seq"),

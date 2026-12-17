@@ -159,7 +159,7 @@ async fn refreshed(run: &Run, l: &Login, app: &App, t: &Tokens) -> anyhow::Resul
     }
     tx.commit().await?;
     if was_failing {
-        run.db.events.notify_waiters();
+        run.db.events.appended();
     }
     tracing::info!(credential = %l.credential, "refreshed a login's access token");
     Ok(())
@@ -252,7 +252,7 @@ async fn failing(
     )
     .await?;
     tx.commit().await?;
-    run.db.events.notify_waiters();
+    run.db.events.appended();
     Ok(())
 }
 
@@ -296,6 +296,6 @@ async fn expired(run: &Run, l: &Login, error: &str) -> anyhow::Result<()> {
     )
     .await?;
     tx.commit().await?;
-    run.db.events.notify_waiters();
+    run.db.events.appended();
     Ok(())
 }

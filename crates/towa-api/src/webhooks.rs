@@ -482,7 +482,7 @@ async fn failed(
     }
     tx.commit().await?;
     if off && n > 0 {
-        db.events.notify_waiters();
+        db.events.appended();
     }
     Ok(())
 }

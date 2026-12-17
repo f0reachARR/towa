@@ -30,8 +30,44 @@ pub enum Backend {
 pub struct Db {
     pub pool: AnyPool,
     pub backend: Backend,
-    /// Woken after a transaction that wrote events commits.
-    pub events: Arc<tokio::sync::Notify>,
+    /// Woken after a transaction commits: what waits for events, and the node loops.
+    pub events: Arc<Wake>,
+}
+
+/// What a commit wakes, in this process (another towa-api on the database finds it at its next
+/// look: every waiter also looks again after a while). Two sets of waiters: what reads events
+/// (event streams, webhooks, logins), and the node loops, which have work only when what a node
+/// is to be told may have changed.
+#[derive(Default)]
+pub struct Wake {
+    events: tokio::sync::Notify,
+    nodes: tokio::sync::Notify,
+}
+
+impl Wake {
+    /// After a commit that may change what a node is to be told (a desired state, an image to
+    /// import or delete, the egress configuration), and may have written events: wakes both.
+    /// The API's writes call this.
+    pub fn notify_waiters(&self) {
+        self.events.notify_waiters();
+        self.nodes.notify_waiters();
+    }
+
+    /// After a commit that wrote events and nothing a node is to be told (what a node reported,
+    /// a delivery's end): wakes only what reads events.
+    pub fn appended(&self) {
+        self.events.notify_waiters();
+    }
+
+    /// Resolves at the next commit that wrote events (`notify_waiters` or `appended`).
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.events.notified()
+    }
+
+    /// Resolves at the next commit that may change what a node is to be told.
+    pub fn node_work(&self) -> tokio::sync::futures::Notified<'_> {
+        self.nodes.notified()
+    }
 }
 
 pub type Tx<'a> = sqlx::Transaction<'a, sqlx::Any>;
@@ -503,7 +539,7 @@ impl Db {
         let db = Db {
             pool,
             backend,
-            events: Arc::new(tokio::sync::Notify::new()),
+            events: Arc::new(Wake::default()),
         };
         if let Some(version) = migrate {
             db.migrate(version).await?;

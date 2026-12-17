@@ -383,7 +383,7 @@ async fn mismatch(db: &Db, cfg: &Config, node: &str, data: Value) -> anyhow::Res
     )
     .await?;
     tx.commit().await?;
-    db.events.notify_waiters();
+    db.events.appended();
     tokio::time::sleep(cfg.max_backoff).await;
     Ok(())
 }
@@ -426,7 +426,7 @@ async fn record_hello(
         .await?;
     }
     tx.commit().await?;
-    db.events.notify_waiters();
+    db.events.appended();
     Ok(())
 }
 
@@ -448,8 +448,9 @@ async fn follow(
     let mut tick = tokio::time::interval(cfg.resync);
     tick.tick().await;
     // Registered before each step, so a commit during the step wakes the
-    // next one (notify_waiters keeps no permit).
-    let mut woken = std::pin::pin!(db.events.notified());
+    // next one (notify_waiters keeps no permit). Only commits that may change what a node is to
+    // be told: not the events of the loops' own writes.
+    let mut woken = std::pin::pin!(db.events.node_work());
     woken.as_mut().enable();
     loop {
         tokio::select! {
@@ -466,7 +467,7 @@ async fn follow(
             _ = tick.tick() => {}
             _ = woken.as_mut() => {}
         }
-        woken.set(db.events.notified());
+        woken.set(db.events.node_work());
         woken.as_mut().enable();
         step(db, node, client, &mut view).await?;
     }
@@ -501,7 +502,7 @@ async fn report_unknown(db: &Db, node: &str, view: &View) -> anyhow::Result<()> 
             .await?;
         }
         tx.commit().await?;
-        db.events.notify_waiters();
+        db.events.appended();
     }
     Ok(())
 }
@@ -551,7 +552,32 @@ async fn step(
     client: &mut NodeClient<Channel>,
     view: &mut View,
 ) -> anyhow::Result<()> {
-    egress::sync(db, node, client, view).await?;
-    machines::sync(db, node, client, view).await?;
-    images::sync(db, node, client, view).await
+    let mut woke = Woke::default();
+    let r = async {
+        egress::sync(db, node, client, view, &mut woke).await?;
+        machines::sync(db, node, client, view, &mut woke).await?;
+        images::sync(db, node, client, view, &mut woke).await
+    }
+    .await;
+    woke.wake(db);
+    r
+}
+
+/// What a step's commits call for, woken once at its end.
+#[derive(Default)]
+struct Woke {
+    /// Events were written.
+    events: bool,
+    /// What other nodes are to be told changed too (the egress configuration).
+    nodes: bool,
+}
+
+impl Woke {
+    fn wake(&self, db: &Db) {
+        if self.nodes {
+            db.events.notify_waiters();
+        } else if self.events {
+            db.events.appended();
+        }
+    }
 }

@@ -11,7 +11,7 @@ use towa_node_proto::v1::node_client::NodeClient;
 
 use super::Config;
 use crate::db::{Db, Tx, now_ms};
-use crate::events::{Actor, EventKind, emit};
+use crate::events::{EventKind, Pending, emit_all};
 
 /// A denial is written as an event once per subject (a machine, or the node), destination,
 /// port and reason in this time; repeats in it are counted in `egress.denials_suppressed`, so
@@ -152,12 +152,7 @@ fn denial_data(seq: u64, at_ms: i64, record: &Value) -> Value {
 }
 
 /// A record of a page as an event to write: a machine's (with its project) or the node's.
-struct Denial {
-    project: Option<String>,
-    kind: EventKind,
-    subject: String,
-    data: Value,
-}
+type Denial = Pending;
 
 /// What a page's new records come to.
 struct Records {
@@ -223,19 +218,9 @@ async fn ingest_denials(
         });
     }
     events.extend(mark_denials(&mut tx, &page.store, records.denials).await?);
-    for e in events {
-        emit(
-            &mut tx,
-            e.project.as_deref(),
-            e.kind,
-            &e.subject,
-            e.data,
-            &Actor::default(),
-        )
-        .await?;
-    }
+    emit_all(&mut tx, events).await?;
     tx.commit().await?;
-    db.events.notify_waiters();
+    db.events.appended();
     Ok(())
 }
 

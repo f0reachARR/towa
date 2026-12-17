@@ -10,10 +10,10 @@ use towa_node_proto::v1::{
     PutMachineRequest, Resources, Restore,
 };
 
-use super::{View, error_json, permanent};
+use super::{View, Woke, error_json, permanent};
 use crate::db::{Db, Tx, now_ms};
 use crate::egress::Network;
-use crate::events::{Actor, EventKind, emit};
+use crate::events::{Actor, EventKind, Pending, emit, emit_all};
 use crate::states;
 
 /// A machine of this node, as read for one step.
@@ -24,133 +24,198 @@ struct Machine<'a> {
     generation: i64,
 }
 
+impl<'a> Machine<'a> {
+    fn of(row: &'a AnyRow) -> Machine<'a> {
+        Machine {
+            row,
+            id: row.get("id"),
+            project: row.get("project"),
+            generation: row.get("generation"),
+        }
+    }
+}
+
 pub(super) async fn sync(
     db: &Db,
     node: &str,
     client: &mut NodeClient<Channel>,
     view: &View,
+    woke: &mut Woke,
 ) -> anyhow::Result<()> {
-    let rows = sqlx::query("SELECT * FROM machines WHERE node = $1 AND forgotten = 0")
+    let rows = sqlx::query("SELECT * FROM machines WHERE node = $1 AND forgotten = 0 ORDER BY id")
         .bind(node)
         .fetch_all(&db.pool)
         .await?;
-    for row in &rows {
-        let m = Machine {
-            row,
-            id: row.get("id"),
-            project: row.get("project"),
-            generation: row.get("generation"),
-        };
-        let desired = states::Desired::parse(&row.get::<String, _>("desired"))
-            .ok_or_else(|| anyhow::anyhow!("machine {}: an unknown desired state", m.id))?;
-        let status = view.machines.get(&m.id);
-
-        // The report, kept as a cache.
-        if let Some(st) = status
-            && !observe(db, &m, st).await?
-        {
+    let machines: Vec<Machine<'_>> = rows.iter().map(Machine::of).collect();
+    // What the node reported, kept for every machine in one transaction; then the node is
+    // told what it is to do, machine by machine.
+    let kept = observe_all(db, view, &machines, woke).await?;
+    for (m, kept) in machines.iter().zip(kept) {
+        if !kept {
             continue;
         }
-
-        // The node's last restore, told once.
-        if let Some(r) = status.and_then(|s| s.last_restore.as_ref()) {
-            restored(db, &m, r).await?;
-        }
+        let desired = states::Desired::parse(&m.row.get::<String, _>("desired"))
+            .ok_or_else(|| anyhow::anyhow!("machine {}: an unknown desired state", m.id))?;
+        let status = view.machines.get(&m.id);
 
         // Deleted on the node: forget it there, then here.
         if desired == states::Desired::Deleted
             && status.is_some_and(|s| s.phase() == Phase::Deleted)
         {
-            forget(db, client, &m).await?;
+            forget(db, client, m, woke).await?;
             continue;
         }
 
         // The declaration, unless the node has it or refused this one.
         let accepted = status.map_or(0, |s| s.generation as i64);
-        if accepted >= m.generation || row.get::<i64, _>("rejected_generation") == m.generation {
-            // Accepted, perhaps by a towa-api that died before clearing the
-            // error of an earlier try.
-            if accepted >= m.generation && has_declaration_error(&m) {
-                clear_declaration_error(db, &m).await?;
-            }
+        if accepted >= m.generation || m.row.get::<i64, _>("rejected_generation") == m.generation {
             continue;
         }
-        declare(db, client, &m, desired).await?;
+        declare(db, client, m, desired, woke).await?;
     }
     Ok(())
 }
 
-/// Keeps the node's report of the machine. False when another loop wrote it first: nothing
-/// more is done with the machine in this step.
-async fn observe(db: &Db, m: &Machine<'_>, st: &MachineStatus) -> anyhow::Result<bool> {
-    let phase = states::Phase::from(st.phase()).as_str();
-    let observed = st.observed_generation as i64;
-    let error = st.error.as_ref().map(|e| error_json(e).to_string());
-    let (old_phase, old_observed, old_error) = (
-        m.row.get::<String, _>("phase"),
-        m.row.get::<i64, _>("observed_generation"),
-        m.row.get::<Option<String>, _>("error"),
-    );
-    if old_phase == phase && old_observed == observed && old_error == error {
-        return Ok(true);
+/// The node's reports of the machines kept as a cache, its last restores told once, and the
+/// error of an earlier declaration cleared once the node has it (accepted, perhaps by a towa-api
+/// that died before clearing it): in one transaction, the events last. False for a machine
+/// another loop wrote first: nothing more is done with it in this step.
+async fn observe_all(
+    db: &Db,
+    view: &View,
+    machines: &[Machine<'_>],
+    woke: &mut Woke,
+) -> anyhow::Result<Vec<bool>> {
+    let mut kept = vec![true; machines.len()];
+    let mut events = vec![];
+    let mut tx: Option<Tx<'static>> = None;
+    for (i, m) in machines.iter().enumerate() {
+        let Some(st) = view.machines.get(&m.id) else {
+            continue;
+        };
+        let changed = observed(m, st);
+        let seen = st
+            .last_restore
+            .as_ref()
+            .map(|r| restore_json(r).to_string());
+        let restore_changed = seen.is_some()
+            && seen.as_deref() != m.row.get::<Option<String>, _>("last_restore").as_deref();
+        let clear = st.generation as i64 >= m.generation
+            && m.row
+                .get::<Option<String>, _>("declaration_error")
+                .is_some();
+        if changed.is_none() && !restore_changed && !clear {
+            continue;
+        }
+        if tx.is_none() {
+            tx = Some(db.begin().await?);
+        }
+        let tx = tx.as_mut().expect("begun");
+        if let Some(c) = changed
+            && !observe(tx, m, st, c, &mut events).await?
+        {
+            kept[i] = false;
+            continue;
+        }
+        if let (true, Some(r), Some(seen)) = (restore_changed, &st.last_restore, seen) {
+            restored(tx, m, r, &seen, &mut events).await?;
+        }
+        if clear {
+            clear_declaration_error(&mut **tx, m).await?;
+        }
     }
-    let mut tx = db.begin().await?;
-    // Only from what was read: of two loops on one machine (two
-    // towa-api), one writes and tells.
+    if let Some(mut tx) = tx {
+        woke.events |= !events.is_empty();
+        emit_all(&mut tx, events).await?;
+        tx.commit().await?;
+    }
+    Ok(kept)
+}
+
+/// What the node reports of the machine, when it differs from the row: phase, observed
+/// generation, error.
+struct Observed {
+    phase: &'static str,
+    generation: i64,
+    error: Option<String>,
+}
+
+fn observed(m: &Machine<'_>, st: &MachineStatus) -> Option<Observed> {
+    let o = Observed {
+        phase: states::Phase::from(st.phase()).as_str(),
+        generation: st.observed_generation as i64,
+        error: st.error.as_ref().map(|e| error_json(e).to_string()),
+    };
+    let same = m.row.get::<String, _>("phase") == o.phase
+        && m.row.get::<i64, _>("observed_generation") == o.generation
+        && m.row.get::<Option<String>, _>("error") == o.error;
+    (!same).then_some(o)
+}
+
+/// Keeps the node's report of the machine. False when another loop wrote it first.
+async fn observe(
+    tx: &mut Tx<'_>,
+    m: &Machine<'_>,
+    st: &MachineStatus,
+    o: Observed,
+    events: &mut Vec<Pending>,
+) -> anyhow::Result<bool> {
+    let old_error: Option<String> = m.row.get("error");
+    // Only from what was read: of two loops on one machine (two towa-api), one writes and
+    // tells.
     let n = sqlx::query(
         "UPDATE machines SET phase = $1, observed_generation = $2, error = $3, updated_ms = $4 \
          WHERE id = $5 AND phase = $6 AND observed_generation = $7 AND COALESCE(error, '') = $8",
     )
-    .bind(phase)
-    .bind(observed)
-    .bind(error.as_deref())
+    .bind(o.phase)
+    .bind(o.generation)
+    .bind(o.error.as_deref())
     .bind(now_ms())
     .bind(&m.id)
-    .bind(&old_phase)
-    .bind(old_observed)
+    .bind(m.row.get::<String, _>("phase"))
+    .bind(m.row.get::<i64, _>("observed_generation"))
     .bind(old_error.as_deref().unwrap_or(""))
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .rows_affected();
     if n == 0 {
         return Ok(false);
     }
-    emit(
-        &mut tx,
+    events.push(Pending::new(
         Some(&m.project),
         EventKind::MachineObserved,
         &m.id,
-        json!({"phase": phase, "observed_generation": observed,
+        json!({"phase": o.phase, "observed_generation": o.generation,
                "error": st.error.as_ref().map(error_json)}),
-        &Actor::default(),
-    )
-    .await?;
-    tx.commit().await?;
-    db.events.notify_waiters();
+    ));
     Ok(true)
 }
 
-/// The node's last restore of the machine, told once.
-async fn restored(db: &Db, m: &Machine<'_>, r: &Restore) -> anyhow::Result<()> {
-    let seen = json!({
+fn restore_json(r: &Restore) -> Value {
+    json!({
         "generation": r.generation,
         "cold_boot": r.cold_boot,
         "reason": r.reason,
         "at_ms": r.at.as_ref().map(|t| t.seconds * 1000 + t.nanos as i64 / 1_000_000),
     })
-    .to_string();
+}
+
+/// The node's last restore of the machine, told once.
+async fn restored(
+    tx: &mut Tx<'_>,
+    m: &Machine<'_>,
+    r: &Restore,
+    seen: &str,
+    events: &mut Vec<Pending>,
+) -> anyhow::Result<()> {
     let old: Option<String> = m.row.get("last_restore");
-    if old.as_deref() == Some(seen.as_str()) {
-        return Ok(());
-    }
-    let mut tx = db.begin().await?;
     let n = sqlx::query(
         "UPDATE machines SET last_restore = $1 WHERE id = $2 AND COALESCE(last_restore, '') = $3",
     )
-    .bind(&seen)
+    .bind(seen)
     .bind(&m.id)
     .bind(old.as_deref().unwrap_or(""))
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .rows_affected();
     if n == 1 {
@@ -159,30 +224,25 @@ async fn restored(db: &Db, m: &Machine<'_>, r: &Restore) -> anyhow::Result<()> {
         } else {
             EventKind::MachineRestored
         };
-        let data: Value = serde_json::from_str(&seen).expect("JSON");
-        emit(
-            &mut tx,
-            Some(&m.project),
-            kind,
-            &m.id,
-            data,
-            &Actor::default(),
-        )
-        .await?;
-        tx.commit().await?;
-        db.events.notify_waiters();
+        events.push(Pending::new(Some(&m.project), kind, &m.id, restore_json(r)));
     }
     Ok(())
 }
 
 /// A machine deleted on the node: forgotten there, then here.
-async fn forget(db: &Db, client: &mut NodeClient<Channel>, m: &Machine<'_>) -> anyhow::Result<()> {
+async fn forget(
+    db: &Db,
+    client: &mut NodeClient<Channel>,
+    m: &Machine<'_>,
+    woke: &mut Woke,
+) -> anyhow::Result<()> {
     client
         .forget_machine(ForgetMachineRequest { id: m.id.clone() })
         .await?;
     let mut tx = db.begin().await?;
     // Out of the nodes' egress configuration from now on (its Credentials with it).
-    if m.row.get::<String, _>("network") == Network::Egress.as_str() {
+    let egress = m.row.get::<String, _>("network") == Network::Egress.as_str();
+    if egress {
         crate::egress::bump(&mut tx).await?;
     }
     let n = sqlx::query(
@@ -207,7 +267,9 @@ async fn forget(db: &Db, client: &mut NodeClient<Channel>, m: &Machine<'_>) -> a
     )
     .await?;
     tx.commit().await?;
-    db.events.notify_waiters();
+    woke.events = true;
+    // Every node's configuration changed.
+    woke.nodes |= egress;
     Ok(())
 }
 
@@ -217,14 +279,17 @@ fn has_declaration_error(m: &Machine<'_>) -> bool {
         .is_some()
 }
 
-async fn clear_declaration_error(db: &Db, m: &Machine<'_>) -> anyhow::Result<()> {
+async fn clear_declaration_error<'e, E>(db: E, m: &Machine<'_>) -> anyhow::Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Any>,
+{
     sqlx::query(
         "UPDATE machines SET declaration_error = NULL, updated_ms = $1 WHERE id = $2 AND generation = $3",
     )
     .bind(now_ms())
     .bind(&m.id)
     .bind(m.generation)
-    .execute(&db.pool)
+    .execute(db)
     .await?;
     Ok(())
 }
@@ -264,6 +329,7 @@ async fn declare(
     client: &mut NodeClient<Channel>,
     m: &Machine<'_>,
     desired: states::Desired,
+    woke: &mut Woke,
 ) -> anyhow::Result<()> {
     // A node that went back to an older version would keep the declaration without the
     // hostname, and refuse it with one once upgraded again: not sent until it takes them. A
@@ -284,7 +350,7 @@ async fn declare(
         let mut tx = db.begin().await?;
         declaration_failed(&mut tx, m, &e).await?;
         tx.commit().await?;
-        db.events.notify_waiters();
+        woke.events = true;
         return Ok(());
     }
     let put = client
@@ -295,7 +361,7 @@ async fn declare(
     let status = match put {
         Ok(_) => {
             if has_declaration_error(m) {
-                clear_declaration_error(db, m).await?;
+                clear_declaration_error(&db.pool, m).await?;
             }
             return Ok(());
         }
@@ -311,7 +377,7 @@ async fn declare(
         declaration_failed(&mut tx, m, &e).await?;
     }
     tx.commit().await?;
-    db.events.notify_waiters();
+    woke.events = true;
     Ok(())
 }
 

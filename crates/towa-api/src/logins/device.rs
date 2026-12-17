@@ -148,7 +148,7 @@ async fn finish(
         .await?;
     }
     tx.commit().await?;
-    run.db.events.notify_waiters();
+    run.db.events.appended();
     Ok(())
 }
 
