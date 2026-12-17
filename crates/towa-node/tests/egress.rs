@@ -456,3 +456,35 @@ async fn put_egress_wakes_the_machines_waiting_for_it() {
     h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
         .await;
 }
+
+/// An unchanged configuration is not put again while kanata keeps it; a kanata that lost it
+/// (restarted) gets it again.
+#[tokio::test]
+async fn an_unchanged_configuration_is_not_put_again() {
+    let (mut h, kanata) = egress_harness().await;
+    put_egress(&mut h, config(1, &[("m1", web())])).await;
+    h.put(managed("m1", 1, DesiredState::Running))
+        .await
+        .unwrap();
+    h.wait_machine("m1", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    let puts = || kanata.state.lock().unwrap().configs.len();
+    let before = puts();
+    let applied = |v: u64| {
+        move |s: &NodeState| {
+            s.node
+                .as_ref()
+                .and_then(|n| n.egress.as_ref())
+                .is_some_and(|e| e.applied_version == v && e.error.is_empty())
+        }
+    };
+    // A newer version that assembles the same: applied without a put.
+    put_egress(&mut h, config(2, &[("m1", web())])).await;
+    h.wait_for("version 2 applied", applied(2)).await;
+    assert_eq!(puts(), before);
+    // kanata restarted: put again.
+    kanata.lose_generation();
+    put_egress(&mut h, config(3, &[("m1", web())])).await;
+    h.wait_for("version 3 applied", applied(3)).await;
+    assert_eq!(puts(), before + 1);
+}

@@ -242,6 +242,9 @@ struct State {
     clients: BTreeMap<String, Address>,
     /// kanata's generation after the last change we made.
     generation: Option<u64>,
+    /// What that change put: while kanata still has the generation, the same configuration is
+    /// not put again.
+    applied_value: Option<Value>,
     /// What the last successful change contained.
     applied_clients: BTreeSet<String>,
     applied_version: u64,
@@ -455,7 +458,7 @@ impl Egress {
     /// One attempt. Returns when the next grant expires, or Err after a failure.
     async fn apply_once(&self) -> Result<Option<i64>, ()> {
         let now = now_ms();
-        let (config, clients, version, generation) = {
+        let (config, clients, version, generation, last) = {
             let st = self.inner.state.lock().unwrap();
             let clients: BTreeMap<String, Address> = st
                 .clients
@@ -463,7 +466,14 @@ impl Egress {
                 .filter(|(id, _)| st.config.machines.contains_key(*id))
                 .map(|(k, v)| (k.clone(), *v))
                 .collect();
-            (st.config.clone(), clients, st.config.version, st.generation)
+            let last = st.generation.and(st.applied_value.clone());
+            (
+                st.config.clone(),
+                clients,
+                st.config.version,
+                st.generation,
+                last,
+            )
         };
         let result = async {
             let (value, next) = kanata_config(&config, &clients, now)?;
@@ -471,10 +481,19 @@ impl Egress {
                 Some(g) => g,
                 None => self.inner.kanata.generation().await?,
             };
+            // The same as kanata has: put only if kanata lost it (restarted, its store made
+            // again), which its generation shows.
+            if last.as_ref() == Some(&value) {
+                let current = self.inner.kanata.generation().await?;
+                if current == expected {
+                    return Ok((current, next, value));
+                }
+                expected = current;
+            }
             let mut tried_again = false;
             loop {
                 match self.inner.kanata.put_config(expected, &value).await {
-                    Ok(g) => return Ok((g, next)),
+                    Ok(g) => return Ok((g, next, value)),
                     // kanata restarted, its store was made again, or someone else wrote it:
                     // the node is the only writer, so it writes over it.
                     Err(PutError::Conflict) if !tried_again => {
@@ -495,8 +514,9 @@ impl Egress {
         let out = {
             let mut st = self.inner.state.lock().unwrap();
             match result {
-                Ok((g, next)) => {
+                Ok((g, next, value)) => {
                     st.generation = Some(g);
+                    st.applied_value = Some(value);
                     st.applied_clients = clients.keys().cloned().collect();
                     st.applied_version = version;
                     st.error.clear();
@@ -504,8 +524,9 @@ impl Egress {
                 }
                 Err(e) => {
                     tracing::warn!("egress: {e}");
-                    // Read the generation again next time.
+                    // Read the generation again next time, and put whatever it is.
                     st.generation = None;
+                    st.applied_value = None;
                     st.error = e;
                     Err(())
                 }
