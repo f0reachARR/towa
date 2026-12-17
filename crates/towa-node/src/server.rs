@@ -26,9 +26,13 @@ impl NodeService {
     }
 
     pub fn into_server(self) -> NodeServer<Self> {
-        NodeServer::new(self)
+        NodeServer::new(self).max_decoding_message_size(MESSAGE_MAX)
     }
 }
+
+/// The largest message towa-api may send: an egress configuration holds every machine of the
+/// node with egress (tonic's default, 4 MiB, would cap their number).
+pub const MESSAGE_MAX: usize = 16 * 1024 * 1024;
 
 fn missing(field: &str) -> Status {
     ErrorDetail::new(ErrorKind::InvalidSpec, format!("{field} is missing"))

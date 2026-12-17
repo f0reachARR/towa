@@ -31,6 +31,7 @@ use towa_node_proto::v1::{
 use crate::node::Node;
 
 mod convert;
+pub mod serve;
 
 use convert::{
     from_guest, from_guest_exec_info, from_guest_info, from_guest_response, guest_request,
@@ -114,7 +115,7 @@ impl DataService {
     }
 
     pub fn into_server(self) -> DataServer<Self> {
-        DataServer::new(self)
+        DataServer::new(self).max_decoding_message_size(serve::MESSAGE_MAX)
     }
 
     /// The token allows `op` on `machine` of this node.
@@ -124,24 +125,27 @@ impl DataService {
         machine: &str,
         op: data_token::Op,
     ) -> Result<(), Status> {
-        let unauthenticated =
-            |m: String| -> Status { ErrorDetail::new(ErrorKind::Unauthenticated, m).into() };
+        let claims = self.token(metadata, op)?;
+        same_machine(&claims, machine)
+    }
+
+    /// The token allows `op` on this node, for the machine it names. For a stream, whose
+    /// machine is named by its first message: checked before that is read.
+    fn token(
+        &self,
+        metadata: &MetadataMap,
+        op: data_token::Op,
+    ) -> Result<data_token::Claims, Status> {
         let given = metadata
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or_else(|| unauthenticated("a token is required".into()))?;
-        let claims = data_token::verify(
-            &self.keys,
-            given,
-            self.node.node_id(),
-            machine,
-            op,
-            now_ms(),
-        )
-        .map_err(|r| unauthenticated(r.to_string()))?;
-        tracing::info!(machine, op = %op, token = %claims.token, authority = %claims.authority, "data plane stream");
-        Ok(())
+        let claims =
+            data_token::verify_any_machine(&self.keys, given, self.node.node_id(), op, now_ms())
+                .map_err(|r| unauthenticated(r.to_string()))?;
+        tracing::info!(machine = %claims.machine, op = %op, token = %claims.token, authority = %claims.authority, "data plane stream");
+        Ok(claims)
     }
 
     /// Counts a new stream of `machine`, if it has room.
@@ -184,10 +188,34 @@ impl DataService {
     }
 }
 
-/// How long a stream may stay open before its first message (which names
-/// the machine, so the token can be checked): streams not yet checked are
-/// not counted against a machine's limit.
+/// How long a stream may stay open before its first message. Its token was checked and it is
+/// counted against the machine the token names meanwhile.
 const FIRST_MESSAGE: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn unauthenticated(message: String) -> Status {
+    ErrorDetail::new(ErrorKind::Unauthenticated, message).into()
+}
+
+/// The machine a stream's first message names is the one its token is for.
+fn same_machine(claims: &data_token::Claims, machine: &str) -> Result<(), Status> {
+    if claims.machine != machine {
+        return Err(unauthenticated(
+            data_token::Refusal::OtherMachine.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Data towards the machine, in one message: at most `DATA_CHUNK_MAX`.
+fn check_chunk(len: usize) -> Result<(), Status> {
+    if len > towa_node_proto::DATA_CHUNK_MAX {
+        return Err(invalid(&format!(
+            "data of {len} bytes: at most {} in one message",
+            towa_node_proto::DATA_CHUNK_MAX
+        )));
+    }
+    Ok(())
+}
 
 async fn first_message<T>(input: &mut Streaming<T>) -> Result<Option<T>, Status> {
     match tokio::time::timeout(FIRST_MESSAGE, input.message()).await {
@@ -223,12 +251,8 @@ async fn port_up(
             Ok(None) | Err(_) => return Err(None),
         };
         let (m, last) = match m {
-            port_request::Msg::Data(d) if d.len() > towa_node_proto::PORT_DATA_MAX => {
-                return Err(Some(invalid(&format!(
-                    "data of {} bytes: at most {} in one message",
-                    d.len(),
-                    towa_node_proto::PORT_DATA_MAX
-                ))));
+            port_request::Msg::Data(d) if d.len() > towa_node_proto::DATA_CHUNK_MAX => {
+                return Err(check_chunk(d.len()).err());
             }
             port_request::Msg::Data(d) => (G::Data(d), false),
             port_request::Msg::CloseWrite(_) => (G::CloseWrite(guest::PortCloseWrite {}), true),
@@ -304,7 +328,8 @@ impl data_server::Data for DataService {
         &self,
         req: Request<Streaming<ExecRequest>>,
     ) -> Result<Response<ExecStream>, Status> {
-        let metadata = req.metadata().clone();
+        let claims = self.token(req.metadata(), data_token::Op::Exec)?;
+        let opened = self.open(&claims.machine)?;
         let mut input = req.into_inner();
         let first = first_message(&mut input).await?.and_then(|m| m.msg);
         let (machine_id, tty) = match &first {
@@ -312,8 +337,7 @@ impl data_server::Data for DataService {
             Some(exec_request::Msg::Attach(a)) => (a.machine_id.clone(), a.tty.is_some()),
             _ => return Err(invalid("the first message must be start or attach")),
         };
-        self.authorize(&metadata, &machine_id, data_token::Op::Exec)?;
-        let opened = self.open(&machine_id)?;
+        same_machine(&claims, &machine_id)?;
         let mut first = first.expect("matched above");
 
         let (mut client, default_user) = self
@@ -353,6 +377,14 @@ impl data_server::Data for DataService {
                             tx.send(Err(invalid("start or attach after the first message")))
                                 .await
                                 .ok();
+                        }
+                        return;
+                    }
+                    Some(exec_request::Msg::Stdin(d))
+                        if d.len() > towa_node_proto::DATA_CHUNK_MAX =>
+                    {
+                        if let (Some(tx), Err(e)) = (weak.upgrade(), check_chunk(d.len())) {
+                            tx.send(Err(e)).await.ok();
                         }
                         return;
                     }
@@ -440,15 +472,15 @@ impl data_server::Data for DataService {
         &self,
         req: Request<Streaming<WriteFileRequest>>,
     ) -> Result<Response<WriteFileResponse>, Status> {
-        let metadata = req.metadata().clone();
+        let claims = self.token(req.metadata(), data_token::Op::Files)?;
+        let _opened = self.open(&claims.machine)?;
         let mut input = req.into_inner();
         let Some(write_file_request::Msg::Header(h)) =
             first_message(&mut input).await?.and_then(|m| m.msg)
         else {
             return Err(invalid("the first message must be the header"));
         };
-        self.authorize(&metadata, &h.machine_id, data_token::Op::Files)?;
-        let _opened = self.open(&h.machine_id)?;
+        same_machine(&claims, &h.machine_id)?;
         let (mut client, default_user) = self
             .guest(&h.machine_id, Some(towa_guest_proto::capability::FILES))
             .await?;
@@ -480,6 +512,11 @@ impl data_server::Data for DataService {
                     Ok(Some(WriteFileRequest {
                         msg: Some(write_file_request::Msg::Data(d)),
                     })) => {
+                        // Too much at once: cancelled like a broken input, the guest keeps
+                        // nothing.
+                        if let Err(e) = check_chunk(d.len()) {
+                            return Err((e, tx));
+                        }
                         let m = guest::WriteFileRequest {
                             msg: Some(guest::write_file_request::Msg::Data(d)),
                         };
@@ -570,7 +607,13 @@ impl data_server::Data for DataService {
         &self,
         req: Request<Streaming<PortRequest>>,
     ) -> Result<Response<PortStream>, Status> {
-        let metadata = req.metadata().clone();
+        let claims = self.token(req.metadata(), data_token::Op::Port)?;
+        let opened = count(
+            &self.ports,
+            &claims.machine,
+            MAX_PORT_STREAMS,
+            "forwarded port connections",
+        )?;
         let mut input = req.into_inner();
         let Some(port_request::Msg::Open(open)) =
             first_message(&mut input).await?.and_then(|m| m.msg)
@@ -580,13 +623,7 @@ impl data_server::Data for DataService {
         if !(1..=u32::from(u16::MAX)).contains(&open.port) {
             return Err(invalid(&format!("port {}: not 1 to 65535", open.port)));
         }
-        self.authorize(&metadata, &open.machine_id, data_token::Op::Port)?;
-        let opened = count(
-            &self.ports,
-            &open.machine_id,
-            MAX_PORT_STREAMS,
-            "forwarded port connections",
-        )?;
+        same_machine(&claims, &open.machine_id)?;
         let (mut client, _) = self
             .guest(
                 &open.machine_id,

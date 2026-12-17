@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use tokio_stream::wrappers::TcpListenerStream;
-use towa_node::data::DataService;
+use towa_node::data::{DataService, serve};
 use towa_node::node::{self, MIB, Node};
 use towa_node::runtime::firecracker::{self, Firecracker};
 use towa_node::runtime::gvisor::{self, Gvisor};
@@ -386,14 +386,9 @@ async fn serve(cfg: &Config, node: &Node, keys: Vec<ed25519_dalek::VerifyingKey>
     let control = tonic::transport::Server::builder()
         .add_service(NodeService::new(node.clone()).into_server())
         .serve_with_incoming(TcpListenerStream::new(control));
-    // HTTP/2 flow control: a stream's window well under the connection's, so that streams
-    // stalled on one connection (a forwarded port whose server stops reading, an exec whose
-    // stdin is not read) leave the connection's window to its other streams.
-    let data = tonic::transport::Server::builder()
-        .initial_stream_window_size(towa_node::data::STREAM_WINDOW)
-        .initial_connection_window_size(towa_node::data::CONNECTION_WINDOW)
+    let data = serve::builder()
         .add_service(DataService::new(node.clone(), keys).into_server())
-        .serve_with_incoming(TcpListenerStream::new(data));
+        .serve_with_incoming(serve::incoming(data, serve::MAX_CONNECTIONS));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .unwrap_or_else(|e| fail(e));
     tokio::select! {

@@ -15,7 +15,7 @@ pub use tokio::task::JoinHandle;
 pub use tokio_stream::StreamExt;
 pub use tokio_stream::wrappers::TcpListenerStream;
 pub use tonic::transport::Channel;
-pub use towa_node::data::DataService;
+pub use towa_node::data::{DataService, serve};
 pub use towa_node::node::{Config, MIB, Node};
 pub use towa_node::runtime::fake::{FakeImages, FakeRuntime};
 pub use towa_node::runtime::{Failure, Observed};
@@ -86,11 +86,12 @@ pub async fn serve_any(
     let addr = listener.local_addr().unwrap();
     let svc = NodeService::new(node.clone()).into_server();
     let data = DataService::new(node.clone(), vec![public_key()]).into_server();
+    // As towa-node serves its data plane (the node protocol is served apart there).
     let server = tokio::spawn(async move {
-        tonic::transport::Server::builder()
+        serve::builder()
             .add_service(svc)
             .add_service(data)
-            .serve_with_incoming(TcpListenerStream::new(listener))
+            .serve_with_incoming(serve::incoming(listener, serve::MAX_CONNECTIONS))
             .await
             .unwrap();
     });

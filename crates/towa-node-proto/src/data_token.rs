@@ -137,6 +137,22 @@ pub fn verify(
     op: Op,
     now_ms: i64,
 ) -> Result<Claims, Refusal> {
+    let c = verify_any_machine(keys, token, node, op, now_ms)?;
+    if c.machine != machine {
+        return Err(Refusal::OtherMachine);
+    }
+    Ok(c)
+}
+
+/// [`verify`] for whichever machine the token names (`Claims::machine`): for a stream whose
+/// machine is named only by a message still to come, so that the token is checked first.
+pub fn verify_any_machine(
+    keys: &[VerifyingKey],
+    token: &str,
+    node: &str,
+    op: Op,
+    now_ms: i64,
+) -> Result<Claims, Refusal> {
     let rest = token.strip_prefix(PREFIX).ok_or(Refusal::Malformed)?;
     let (body, sig) = rest.split_once('.').ok_or(Refusal::Malformed)?;
     let body = B64.decode(body).map_err(|_| Refusal::Malformed)?;
@@ -158,9 +174,6 @@ pub fn verify(
     }
     if c.node != node {
         return Err(Refusal::OtherNode);
-    }
-    if c.machine != machine {
-        return Err(Refusal::OtherMachine);
     }
     if !c.ops.iter().any(|o| o == op.as_str()) {
         return Err(Refusal::NotAllowed(op));
