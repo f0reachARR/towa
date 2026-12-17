@@ -218,50 +218,26 @@ impl World {
                 w.resources.entry(kind).or_default().insert(r.get(1), body);
             }
         }
-        for r in sqlx::query(
-            "SELECT id, owner, project, source, ref, slot, revoked, machine FROM credentials",
-        )
+        for r in sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT id, {} FROM credentials",
+            crate::broker::CREDENTIAL_COLUMNS
+        )))
         .fetch_all(&mut *conn)
         .await?
         {
-            w.credentials.insert(
-                r.get(0),
-                Credential {
-                    owner: r.get(1),
-                    project: r.get(2),
-                    source: r.get(3),
-                    reference: r.get(4),
-                    slot: r.get(5),
-                    revoked: r.get::<i64, _>(6) != 0,
-                    machine: r.get(7),
-                },
-            );
+            w.credentials
+                .insert(r.get(0), crate::broker::credential(&r, 1));
         }
-        for r in sqlx::query(
-            "SELECT id, node, project, egress_principal, egress, shared_with FROM machines \
-             WHERE network = $1 AND forgotten = 0",
-        )
+        for r in sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT id, {} FROM machines WHERE network = $1 AND forgotten = 0",
+            crate::broker::MACHINE_COLUMNS
+        )))
         .bind(Network::Egress.as_str())
         .fetch_all(&mut *conn)
         .await?
         {
-            let fields: Option<String> = r.get(4);
-            let fields = fields
-                .map(|f| serde_json::from_str(&f))
-                .transpose()
-                .map_err(ApiError::internal)?
-                .unwrap_or_default();
-            w.machines.insert(
-                r.get(0),
-                Machine {
-                    node: r.get(1),
-                    project: r.get(2),
-                    principal: r.get(3),
-                    shared: crate::sharing::shared(&r.get::<String, _>(5)),
-                    shared_with: crate::sharing::canonical(&r.get::<String, _>(5)),
-                    fields,
-                },
-            );
+            let m = crate::broker::egress_machine(&r, 1).map_err(ApiError::internal)?;
+            w.machines.insert(r.get(0), m);
         }
         for r in sqlx::query(
             "SELECT id, machine, allow, expires_ms FROM grants \
