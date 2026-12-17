@@ -53,7 +53,9 @@ pub fn builder()
         .layer(PreAuthLimit::new(PRE_AUTH_MAX))
 }
 
-/// The connections `listener` accepts, at most `max` open at once.
+/// The connections `listener` accepts, at most `max` open at once. A failed accept (out of
+/// file descriptors, say) is logged and tried again after a pause, rather than ending the
+/// server.
 pub fn incoming(listener: TcpListener, max: usize) -> ReceiverStream<std::io::Result<Limited>> {
     let (tx, rx) = mpsc::channel(1);
     let permits = Arc::new(Semaphore::new(max));
@@ -66,17 +68,28 @@ pub fn incoming(listener: TcpListener, max: usize) -> ReceiverStream<std::io::Re
                 a = listener.accept() => a,
                 _ = tx.closed() => return,
             };
-            let item = accepted.map(|(stream, _)| Limited {
+            let stream = match accepted {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    tracing::warn!(error = %e, "data plane: accepting a connection");
+                    tokio::time::sleep(ACCEPT_PAUSE).await;
+                    continue;
+                }
+            };
+            let item = Limited {
                 stream,
                 _permit: permit,
-            });
-            if tx.send(item).await.is_err() {
+            };
+            if tx.send(Ok(item)).await.is_err() {
                 return;
             }
         }
     });
     ReceiverStream::new(rx)
 }
+
+/// The pause after a failed accept.
+const ACCEPT_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// An accepted connection, counted until it closes.
 pub struct Limited {
