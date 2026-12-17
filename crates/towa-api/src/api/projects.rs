@@ -137,8 +137,9 @@ async fn change(
     }
     let profile = super::opt_field(&body, "default_profile")?.map(str::to_owned);
     let mut tx = s.db.begin().await?;
-    // Queued with the writers that delete profiles, so the check below holds at commit.
-    crate::egress::bump(&mut tx).await?;
+    // Queued with the writers that delete profiles, so the check below holds at commit. The
+    // default is written into machines made later only: nothing assembled changes now.
+    super::egress::hold_version(&mut tx).await?;
     if let Some(name) = &profile {
         let found =
             sqlx::query("SELECT name FROM egress_resources WHERE kind = 'profiles' AND name = $1")

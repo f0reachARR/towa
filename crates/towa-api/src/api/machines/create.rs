@@ -9,8 +9,8 @@ use sqlx::Row;
 use sqlx::any::AnyRow;
 
 use super::spawn::{Parent, Spawn, check_policy, check_within, lock_parent, read_parent};
-use super::{class_suspends, desired, idle_suspend, machine_json, restore_policy};
-use crate::api::images::{claim_image, node_has_class, node_has_egress, resources};
+use super::{desired, idle_suspend, machine_json, restore_policy};
+use crate::api::images::{claim_image, resources};
 use crate::api::{AppState, Begun, Reply, check_name, field, idempotent, opt_field, project};
 use crate::auth::{Caller, Scope};
 use crate::broker::Broker;
@@ -19,6 +19,7 @@ use crate::egress::fields::{check_fields, check_machine_tokens, fields_from};
 use crate::egress::{Fields, Network};
 use crate::error::{ApiError, ApiResult, Kind};
 use crate::events::{EventKind, emit};
+use crate::hello::Hello;
 use crate::ids::new_id;
 use crate::states::{Desired, ImageState, Phase, RestorePolicy};
 
@@ -153,6 +154,7 @@ pub(super) async fn create(
             class: &m.class,
             size: m.size,
             node: &m.node,
+            hostname: hostname(&m.hello, &id, req.name.as_deref()),
             network: m.network,
             fields: m.fields.as_ref(),
             version: m.version,
@@ -182,6 +184,8 @@ struct Prepared {
     fields: Option<Fields>,
     size: Size,
     node: String,
+    /// The node's Hello, read with its row locked.
+    hello: Hello,
     /// Its tree's list: the parent's, or as asked for.
     shared_with: Vec<String>,
 }
@@ -232,7 +236,7 @@ async fn prepare(
     if let Some(parent) = &parent {
         check_within(tx, parent, size, fields.as_ref()).await?;
     }
-    let node = place(tx, &image_id, &class, egress, req.idle.is_some(), size).await?;
+    let (node, hello) = place(tx, &image_id, &class, egress, req.idle.is_some(), size).await?;
     Ok(Prepared {
         template: t,
         image: image_id,
@@ -243,6 +247,7 @@ async fn prepare(
         fields,
         size,
         node,
+        hello,
         shared_with,
     })
 }
@@ -309,7 +314,8 @@ async fn template(
 }
 
 /// The image claimed and the machine placed on its node: the node's row locked, and the node
-/// still offering the class (its egress, suspension) and room for the machine. The node's ID.
+/// still offering the class (its egress, suspension) and room for the machine. The node's ID
+/// and Hello.
 async fn place(
     tx: &mut Tx<'_>,
     image_id: &str,
@@ -317,7 +323,7 @@ async fn place(
     egress: bool,
     idle: bool,
     (vcpus, memory, disk): Size,
-) -> ApiResult<String> {
+) -> ApiResult<(String, Hello)> {
     let image =
         sqlx::query("SELECT state, node, size_bytes, guest_written FROM images WHERE id = $1")
             .bind(image_id)
@@ -348,17 +354,15 @@ async fn place(
         .fetch_one(&mut **tx)
         .await?
         .get(0);
-    let hello: Value = hello
-        .and_then(|h| serde_json::from_str(&h).ok())
-        .unwrap_or(Value::Null);
-    if !node_has_class(&hello, class) {
+    let hello = Hello::parse(hello.as_deref());
+    if !hello.has_class(class) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             Kind::Unsupported,
             format!("the node no longer offers {class}"),
         ));
     }
-    if egress && !node_has_egress(&hello, class) {
+    if egress && !hello.has_egress(class) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             Kind::Unsupported,
@@ -371,7 +375,7 @@ async fn place(
         image.get::<i64, _>("guest_written") != 0,
         "template",
     )?;
-    if idle && !class_suspends(&hello, class) {
+    if idle && !hello.suspends(class) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             Kind::Unsupported,
@@ -389,7 +393,7 @@ async fn place(
     .bind(&node)
     .fetch_one(&mut **tx)
     .await?;
-    let cap = &hello["capacity"];
+    let cap = &hello.value()["capacity"];
     let over = |i: usize, add: i64, key: &str| {
         used.get::<i64, _>(i)
             .checked_add(add)
@@ -406,7 +410,7 @@ async fn place(
             "the node has no room for this machine",
         ));
     }
-    Ok(node)
+    Ok((node, hello))
 }
 
 /// The machine's own token, made now and held by towa-broker as a Credential bound to the
@@ -497,6 +501,7 @@ struct NewMachine<'a> {
     class: &'a str,
     size: Size,
     node: &'a str,
+    hostname: Option<String>,
     network: Network,
     fields: Option<&'a Fields>,
     /// The egress version, with egress.
@@ -505,31 +510,13 @@ struct NewMachine<'a> {
     now: i64,
 }
 
-/// Gives the machine its hostname, made from its name (else its id), if its node takes one.
-/// Never on a node without capability machine.hostname: it would drop the field from the
-/// declaration it keeps, and once upgraded find the same generation declared otherwise.
-async fn set_hostname(tx: &mut Tx<'_>, id: &str, name: Option<&str>, node: &str) -> ApiResult<()> {
-    let hello: Option<String> = sqlx::query("SELECT hello FROM nodes WHERE id = $1")
-        .bind(node)
-        .fetch_one(&mut **tx)
-        .await?
-        .get(0);
-    let takes = hello
-        .and_then(|h| serde_json::from_str::<Value>(&h).ok())
-        .is_some_and(|h| {
-            h["capabilities"].as_array().is_some_and(|a| {
-                a.iter()
-                    .any(|c| c == towa_node_proto::capability::MACHINE_HOSTNAME)
-            })
-        });
-    if takes {
-        sqlx::query("UPDATE machines SET hostname = $1 WHERE id = $2")
-            .bind(towa_node_proto::hostname_from(name.unwrap_or(id)))
-            .bind(id)
-            .execute(&mut **tx)
-            .await?;
-    }
-    Ok(())
+/// The machine's hostname, made from its name (else its id), if its node takes one. Never on
+/// a node without capability machine.hostname: it would drop the field from the declaration it
+/// keeps, and once upgraded find the same generation declared otherwise.
+fn hostname(hello: &Hello, id: &str, name: Option<&str>) -> Option<String> {
+    hello
+        .has_cap(towa_node_proto::capability::MACHINE_HOSTNAME)
+        .then(|| towa_node_proto::hostname_from(name.unwrap_or(id)))
 }
 
 /// Inserts the machine's row, records it with its parent and policy, and writes its event.
@@ -544,8 +531,9 @@ async fn insert_machine(
         "INSERT INTO machines (id, project, name, template, image, runtime_class, vcpus, memory_bytes, disk_bytes, \
          node, desired, generation, egress_principal, phase, observed_generation, error, declaration_error, \
          rejected_generation, forgotten, created_ms, updated_ms, network, egress, restore_policy, idle_suspend_ms, active_ms, \
-         shared_with) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $16, 0, NULL, NULL, 0, 0, $13, $13, $14, $15, $17, $18, $13, $19)",
+         shared_with, hostname, parent, spawn) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $16, 0, NULL, NULL, 0, 0, $13, $13, $14, $15, $17, $18, $13, $19, \
+         $20, $21, $22)",
     )
     .bind(m.id)
     .bind(m.project)
@@ -567,6 +555,13 @@ async fn insert_machine(
     .bind(req.policy.as_str())
     .bind(req.idle)
     .bind(crate::sharing::to_text(m.shared_with))
+    .bind(m.hostname.as_deref())
+    .bind(m.parent)
+    .bind(
+        req.spawn
+            .as_ref()
+            .map(|s| serde_json::to_string(s).expect("JSON")),
+    )
     .execute(&mut **tx)
     .await;
     if let Err(e) = r {
@@ -577,19 +572,6 @@ async fn insert_machine(
             ));
         }
         return Err(e.into());
-    }
-    set_hostname(tx, m.id, req.name.as_deref(), m.node).await?;
-    if m.parent.is_some() || req.spawn.is_some() {
-        sqlx::query("UPDATE machines SET parent = $1, spawn = $2 WHERE id = $3")
-            .bind(m.parent)
-            .bind(
-                req.spawn
-                    .as_ref()
-                    .map(|s| serde_json::to_string(s).expect("JSON")),
-            )
-            .bind(m.id)
-            .execute(&mut **tx)
-            .await?;
     }
     emit(
         tx,

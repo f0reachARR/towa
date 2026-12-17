@@ -15,6 +15,7 @@ use crate::auth::{Caller, Scope};
 use crate::db::{Tx, now_ms};
 use crate::error::{ApiError, ApiResult, Kind};
 use crate::events::{EventKind, emit};
+use crate::hello::Hello;
 use crate::states::{Desired, RestorePolicy};
 
 mod create;
@@ -106,19 +107,6 @@ fn idle_suspend(body: &Value) -> ApiResult<Option<Option<i64>>> {
             )),
         },
     }
-}
-
-/// Whether the node's runtime class reports `suspend`.
-pub(crate) fn class_suspends(hello: &Value, class: &str) -> bool {
-    hello["runtime_classes"].as_array().is_some_and(|a| {
-        a.iter().any(|c| {
-            c["name"] == class
-                && c["capabilities"].as_array().is_some_and(|caps| {
-                    caps.iter()
-                        .any(|x| x == towa_node_proto::capability::CLASS_SUSPEND)
-                })
-        })
-    })
 }
 
 async fn list(
@@ -219,7 +207,7 @@ async fn apply(
     let policy = change.restore_policy.unwrap_or(cur_policy);
     let wants_suspend = (want == Desired::Suspended && cur_desired != Some(want))
         || matches!(change.idle_suspend_ms, Some(Some(_)));
-    if wants_suspend && !class_suspends(&cur.hello, &cur.class) {
+    if wants_suspend && !cur.hello.suspends(&cur.class) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             Kind::Unsupported,
@@ -283,7 +271,7 @@ struct Current {
     generation: i64,
     policy: RestorePolicy,
     class: String,
-    hello: Value,
+    hello: Hello,
 }
 
 /// The machine's row locked for `change`, after the egress version if deleting it revokes its
@@ -321,10 +309,7 @@ async fn hold(
         generation: cur.get(1),
         policy: RestorePolicy::parse(&cur.get::<String, _>(2)).unwrap_or(RestorePolicy::Require),
         class: cur.get(3),
-        hello: cur
-            .get::<Option<String>, _>(4)
-            .and_then(|h| serde_json::from_str(&h).ok())
-            .unwrap_or(Value::Null),
+        hello: Hello::parse(cur.get::<Option<String>, _>(4).as_deref()),
     }))
 }
 

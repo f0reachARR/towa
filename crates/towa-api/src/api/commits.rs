@@ -15,6 +15,7 @@ use crate::auth::{Caller, Scope};
 use crate::db::{Tx, now_ms};
 use crate::error::{ApiError, ApiResult, Kind};
 use crate::events::{EventKind, emit};
+use crate::hello::Hello;
 use crate::ids::new_id;
 use crate::states::{Desired, ImageState, OperationKind, Phase};
 use towa_node_proto::capability;
@@ -34,27 +35,15 @@ pub(crate) fn commit_reference(machine: &str) -> String {
     format!("machine:{machine}")
 }
 
-/// Whether the node's runtime class reports `cap`.
-pub(crate) fn class_has(hello: &Value, class: &str, cap: &str) -> bool {
-    hello["runtime_classes"].as_array().is_some_and(|a| {
-        a.iter().any(|c| {
-            c["name"] == class
-                && c["capabilities"]
-                    .as_array()
-                    .is_some_and(|caps| caps.iter().any(|x| x == cap))
-        })
-    })
-}
-
 /// A class whose disks the host's kernel mounts takes no image a guest wrote (the node refuses
 /// it too; this says so before a template or machine is made).
 pub(crate) fn check_guest_written(
-    hello: &Value,
+    hello: &Hello,
     class: &str,
     guest_written: bool,
     field: &str,
 ) -> ApiResult<()> {
-    if guest_written && !class_has(hello, class, capability::CLASS_GUEST_BLOCKS) {
+    if guest_written && !hello.class_has(class, capability::CLASS_GUEST_BLOCKS) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             Kind::Unsupported,
@@ -204,7 +193,7 @@ struct Source {
     user_name: String,
     guest_written: bool,
     /// The node's Hello.
-    hello: Value,
+    hello: Hello,
 }
 
 /// The held machine's image and node, which must commit images.
@@ -220,14 +209,8 @@ async fn source(tx: &mut Tx<'_>, id: &str) -> ApiResult<Source> {
     let parent: String = m.get("image");
     let class: String = m.get("runtime_class");
     let node: String = m.get("node");
-    let hello: Value = m
-        .get::<Option<String>, _>("hello")
-        .and_then(|h| serde_json::from_str(&h).ok())
-        .unwrap_or(Value::Null);
-    if !hello["capabilities"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|c| c == capability::IMAGE_COMMIT))
-    {
+    let hello = Hello::parse(m.get::<Option<String>, _>("hello").as_deref());
+    if !hello.has_cap(capability::IMAGE_COMMIT) {
         return Err(ApiError::conflict(
             Kind::Unsupported,
             "the machine's node cannot commit images",
@@ -235,7 +218,7 @@ async fn source(tx: &mut Tx<'_>, id: &str) -> ApiResult<Source> {
     }
     // What the node will say too, known here for a template made before it is ready.
     let guest_written = m.get::<i64, _>("guest_written") != 0
-        || class_has(&hello, &class, capability::CLASS_GUEST_BLOCKS);
+        || hello.class_has(&class, capability::CLASS_GUEST_BLOCKS);
     Ok(Source {
         generation,
         parent,

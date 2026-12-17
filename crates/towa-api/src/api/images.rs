@@ -14,6 +14,7 @@ use crate::db::{Tx, now_ms};
 use crate::egress::Network;
 use crate::error::{ApiError, ApiResult, Kind};
 use crate::events::{EventKind, emit};
+use crate::hello::Hello;
 use crate::ids::new_id;
 use crate::states::{ImageState, OperationKind, OperationState};
 use towa_node_proto::capability;
@@ -131,11 +132,8 @@ pub(crate) fn user_field(body: &Value) -> ApiResult<Option<String>> {
 
 /// Refuses a user for an image on a node that would ignore it (its images would run as the
 /// config's or the parent's user instead).
-pub(crate) fn user_supported(hello: &Value, user: Option<&str>) -> ApiResult<()> {
-    let has = hello["capabilities"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|c| c == capability::IMAGE_USER));
-    if user.is_none() || has {
+pub(crate) fn user_supported(hello: &Hello, user: Option<&str>) -> ApiResult<()> {
+    if user.is_none() || hello.has_cap(capability::IMAGE_USER) {
         return Ok(());
     }
     Err(ApiError::conflict(
@@ -146,14 +144,14 @@ pub(crate) fn user_supported(hello: &Value, user: Option<&str>) -> ApiResult<()>
 }
 
 /// The node new things go to. Stage 1c has one node; placement is stage 4.
-pub(crate) async fn pick_node(tx: &mut Tx<'_>) -> ApiResult<(String, Value)> {
+pub(crate) async fn pick_node(tx: &mut Tx<'_>) -> ApiResult<(String, Hello)> {
     let r = sqlx::query(
         "SELECT id, hello FROM nodes WHERE hello IS NOT NULL ORDER BY created_ms LIMIT 1",
     )
     .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(|| ApiError::precondition("no node has reported yet"))?;
-    let hello = serde_json::from_str(&r.get::<String, _>("hello")).unwrap_or(Value::Null);
+    let hello = Hello::parse(r.get::<Option<String>, _>("hello").as_deref());
     Ok((r.get("id"), hello))
 }
 
@@ -412,12 +410,6 @@ pub(crate) async fn claim_image(
     Ok(q.execute(&mut **tx).await?.rows_affected() == 1)
 }
 
-pub(crate) fn node_has_class(hello: &Value, class: &str) -> bool {
-    hello["runtime_classes"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|c| c["name"] == class))
-}
-
 /// A template's network; none when not given.
 pub(crate) fn network(v: Option<&str>) -> ApiResult<Network> {
     match v {
@@ -426,21 +418,6 @@ pub(crate) fn network(v: Option<&str>) -> ApiResult<Network> {
             Network::parse(n).ok_or_else(|| ApiError::invalid("network", Network::choices()))
         }
     }
-}
-
-/// Whether the node has kanata and the class takes machines with egress.
-pub(crate) fn node_has_egress(hello: &Value, class: &str) -> bool {
-    hello["capabilities"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|c| c == capability::EGRESS))
-        && hello["runtime_classes"].as_array().is_some_and(|a| {
-            a.iter().any(|c| {
-                c["name"] == class
-                    && c["capabilities"].as_array().is_some_and(|caps| {
-                        caps.iter().any(|x| x == capability::CLASS_EGRESS_MANAGED)
-                    })
-            })
-        })
 }
 
 async fn create_template(
@@ -501,12 +478,12 @@ async fn create_template(
             .fetch_one(&mut **tx)
             .await?
             .get(0);
-        let hello: Value = hello.and_then(|h| serde_json::from_str(&h).ok()).unwrap_or(Value::Null);
-        if !node_has_class(&hello, &class) {
+        let hello = Hello::parse(hello.as_deref());
+        if !hello.has_class(&class) {
             return Err(ApiError::new(StatusCode::BAD_REQUEST, Kind::Unsupported, format!("no runtime class {class} on the image's node"))
                 .with("field", "runtime_class"));
         }
-        if net == Network::Egress && !node_has_egress(&hello, &class) {
+        if net == Network::Egress && !hello.has_egress(&class) {
             return Err(ApiError::new(StatusCode::BAD_REQUEST, Kind::Unsupported, format!("the image's node has no egress for {class}"))
                 .with("field", "network"));
         }
