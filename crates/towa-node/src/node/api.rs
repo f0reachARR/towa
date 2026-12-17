@@ -424,9 +424,19 @@ fn declared_again(
         }
         return Ok(Declared::Newer { deleted: true });
     }
-    if spec.desired() != DesiredState::Deleted {
-        check_change(st, r, spec)?;
+    if spec.desired() == DesiredState::Deleted {
+        return Ok(Declared::Newer { deleted: false });
     }
+    // Once a deletion is accepted, the machine goes: a newer declaration to keep it (running,
+    // stopped or suspended) would make it again from its image, which is not what the deletion
+    // asked for. Refused as after the deletion is carried out.
+    if r.spec.desired() == DesiredState::Deleted {
+        return Err(err(
+            ErrorKind::InvalidSpec,
+            "the machine is being deleted; forget it once deleted before reusing the id",
+        ));
+    }
+    check_change(st, r, spec)?;
     Ok(Declared::Newer { deleted: false })
 }
 
