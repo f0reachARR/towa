@@ -121,13 +121,19 @@ async fn down(
     mut rd: ReadHalf<'_>,
     tx: mpsc::Sender<Result<PortResponse, Status>>,
 ) -> Result<(), Stop> {
-    let mut buf = vec![0; CHUNK];
+    // Read into a buffer whose filled part leaves as the message, uncopied.
+    let mut buf = bytes::BytesMut::new();
     loop {
-        let n = rd.read(&mut buf).await.map_err(|e| Some(reset(e)))?;
+        buf.reserve(CHUNK);
+        let n = (&mut rd)
+            .take(CHUNK as u64)
+            .read_buf(&mut buf)
+            .await
+            .map_err(|e| Some(reset(e)))?;
         let msg = if n == 0 {
             port_response::Msg::Eof(PortEof {})
         } else {
-            port_response::Msg::Data(buf[..n].to_vec())
+            port_response::Msg::Data(buf.split().freeze())
         };
         tx.send(response(msg)).await.map_err(|_| None)?;
         if n == 0 {

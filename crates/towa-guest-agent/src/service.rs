@@ -116,7 +116,7 @@ fn response(ev: Event) -> ExecResponse {
                 exec::Stream::Stderr => OutputStream::Stderr,
             } as i32,
             offset,
-            data,
+            data: data.into(),
         }),
         Event::Exit(exit) => exec_response::Msg::Exit(exit_message(exit)),
     };
@@ -431,7 +431,8 @@ impl guest_server::Guest for GuestService {
         let (tx, rx) = mpsc::channel(4);
         tokio::task::spawn_blocking(move || {
             let res = crate::files::read_from(file, &r.path, r.length, |data| {
-                tx.blocking_send(Ok(FileChunk { data })).is_ok()
+                tx.blocking_send(Ok(FileChunk { data: data.into() }))
+                    .is_ok()
             });
             if let Err(e) = res {
                 let _ = tx.blocking_send(Err(e.into()));
@@ -458,7 +459,7 @@ impl guest_server::Guest for GuestService {
         // One blocking writer for the whole file, a few chunks behind: a disk write may block,
         // and the exec and PTY pumps go on. Dropping `tx` ends it; a write that failed ends it
         // early, and its error is the call's.
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
+        let (tx, mut rx) = mpsc::channel::<bytes::Bytes>(4);
         let declared = h.size;
         let writer = tokio::task::spawn_blocking(move || {
             let mut w = w;

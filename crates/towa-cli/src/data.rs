@@ -217,14 +217,14 @@ async fn relay_stdin(tx: mpsc::Sender<ExecRequest>, detached: Arc<Notify>, tty: 
                 if let Some(at) = data.iter().position(|b| tty && *b == DETACH) {
                     // What was typed before it still goes.
                     if at > 0 {
-                        let m = exec_request::Msg::Stdin(data[..at].to_vec());
+                        let m = exec_request::Msg::Stdin(data[..at].to_vec().into());
                         tx.send(ExecRequest { msg: Some(m) }).await.ok();
                     }
                     // Ending our side ends the stream; the session runs on in the machine.
                     detached.notify_one();
                     return;
                 }
-                let m = exec_request::Msg::Stdin(data.to_vec());
+                let m = exec_request::Msg::Stdin(data.to_vec().into());
                 if tx.send(ExecRequest { msg: Some(m) }).await.is_err() {
                     return;
                 }

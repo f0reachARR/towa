@@ -3216,6 +3216,7 @@ dependencies = [
 name = "towa-guest-agent"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "libc",
  "serde_json",
  "tempfile",

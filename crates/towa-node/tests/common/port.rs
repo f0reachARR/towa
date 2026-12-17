@@ -68,7 +68,7 @@ impl Conn {
     pub async fn send(&mut self, data: &[u8]) {
         let tx = self.tx.as_ref().expect("still writing");
         for c in data.chunks(CHUNK) {
-            let m = port_request::Msg::Data(c.to_vec());
+            let m = port_request::Msg::Data(c.to_vec().into());
             tx.send(PortRequest { msg: Some(m) }).await.unwrap();
         }
     }

@@ -10,6 +10,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for f in &files {
         println!("cargo:rerun-if-changed={}", f.display());
     }
-    tonic_prost_build::configure().compile_protos(&files, &[root])?;
+    // The data relayed (exec output and stdin, file chunks, port data) as `bytes::Bytes`:
+    // decoded without a copy from the received buffer, and passed on as it is.
+    let mut build = tonic_prost_build::configure();
+    for field in [
+        ".towa.node.v1.ExecRequest.stdin",
+        ".towa.node.v1.Output.data",
+        ".towa.node.v1.FileChunk.data",
+        ".towa.node.v1.WriteFileRequest.data",
+        ".towa.node.v1.PortRequest.data",
+        ".towa.node.v1.PortResponse.data",
+    ] {
+        build = build.bytes(field);
+    }
+    build.compile_protos(&files, &[root])?;
     Ok(())
 }

@@ -311,7 +311,7 @@ fn opening(
 async fn feed(tx: tokio::sync::mpsc::Sender<ExecRequest>, input: Option<Option<Vec<u8>>>) {
     if let Some(input) = input {
         for chunk in input.unwrap_or_default().chunks(client::FILE_CHUNK) {
-            let m = exec_request::Msg::Stdin(chunk.to_vec());
+            let m = exec_request::Msg::Stdin(chunk.to_vec().into());
             if tx.send(ExecRequest { msg: Some(m) }).await.is_err() {
                 return;
             }

@@ -245,7 +245,7 @@ async fn data_over_64_kib_in_one_message_is_refused() {
     let (l, port) = listener().await;
     let mut c = connect(&mut h.data, "m", port).await.unwrap();
     let (sock, _) = l.accept().await.unwrap();
-    let big = port_request::Msg::Data(vec![1; towa_node_proto::PORT_DATA_MAX + 1]);
+    let big = port_request::Msg::Data(vec![1; towa_node_proto::PORT_DATA_MAX + 1].into());
     let tx = c.tx.as_ref().unwrap();
     tx.send(PortRequest { msg: Some(big) }).await.unwrap();
     let e = c.next().await.err().unwrap();
@@ -264,7 +264,7 @@ async fn data_over_64_kib_in_one_message_is_refused() {
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     for m in [
         guest::port_request::Msg::Open(guest::PortOpen { port }),
-        guest::port_request::Msg::Data(vec![3; towa_guest_proto::PORT_DATA_MAX + 1]),
+        guest::port_request::Msg::Data(vec![3; towa_guest_proto::PORT_DATA_MAX + 1].into()),
     ] {
         tx.send(guest::PortRequest { msg: Some(m) }).await.unwrap();
     }

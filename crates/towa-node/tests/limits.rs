@@ -28,10 +28,12 @@ async fn data_beyond_a_chunk_is_refused() {
     // Exec stdin: the stream ends with the error.
     let mut s = open(&mut h.data, start("m", &["cat"])).await.unwrap();
     s.started().await;
-    s.send(exec_request::Msg::Stdin(vec![b'x'; DATA_CHUNK_MAX]))
+    s.send(exec_request::Msg::Stdin(vec![b'x'; DATA_CHUNK_MAX].into()))
         .await;
-    s.send(exec_request::Msg::Stdin(vec![b'x'; DATA_CHUNK_MAX + 1]))
-        .await;
+    s.send(exec_request::Msg::Stdin(
+        vec![b'x'; DATA_CHUNK_MAX + 1].into(),
+    ))
+    .await;
     // Bounded: a node that took it would have cat echo without end.
     let e = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -58,7 +60,9 @@ async fn data_beyond_a_chunk_is_refused() {
             })),
         },
         WriteFileRequest {
-            msg: Some(write_file_request::Msg::Data(vec![0; DATA_CHUNK_MAX + 1])),
+            msg: Some(write_file_request::Msg::Data(
+                vec![0; DATA_CHUNK_MAX + 1].into(),
+            )),
         },
     ];
     let mut req = tonic::Request::new(tokio_stream::iter(msgs));

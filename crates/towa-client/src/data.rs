@@ -268,7 +268,7 @@ pub async fn write_file(
             }
         })
         .map(|d| WriteFileRequest {
-            msg: Some(write_file_request::Msg::Data(d)),
+            msg: Some(write_file_request::Msg::Data(d.into())),
         });
     let msgs = tokio_stream::once(header).chain(data);
     let req = authorized(token, msgs).map_err(WriteError::Status)?;

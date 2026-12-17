@@ -88,7 +88,7 @@ async fn a_stream_opened_with_a_token_outlives_towa_api() {
         );
         let (tx, mut rx) = exec(&endpoint, &token, &id, &["cat"]).await;
         tx.send(ExecRequest {
-            msg: Some(exec_request::Msg::Stdin(b"before\n".to_vec())),
+            msg: Some(exec_request::Msg::Stdin(b"before\n".to_vec().into())),
         })
         .await
         .unwrap();
@@ -98,7 +98,7 @@ async fn a_stream_opened_with_a_token_outlives_towa_api() {
         // opens new ones (towa-node checks it alone).
         api.down().await;
         tx.send(ExecRequest {
-            msg: Some(exec_request::Msg::Stdin(b"while-down\n".to_vec())),
+            msg: Some(exec_request::Msg::Stdin(b"while-down\n".to_vec().into())),
         })
         .await
         .unwrap();
@@ -107,7 +107,7 @@ async fn a_stream_opened_with_a_token_outlives_towa_api() {
         output_until(&mut rx2, "new").await;
         api.up().await;
         tx.send(ExecRequest {
-            msg: Some(exec_request::Msg::Stdin(b"after\n".to_vec())),
+            msg: Some(exec_request::Msg::Stdin(b"after\n".to_vec().into())),
         })
         .await
         .unwrap();

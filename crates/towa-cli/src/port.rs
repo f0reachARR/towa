@@ -191,7 +191,7 @@ async fn up(mut rd: ReadHalf<'_>, tx: mpsc::Sender<PortRequest>) -> Result<(), S
         let msg = if n == 0 {
             port_request::Msg::CloseWrite(PortCloseWrite {})
         } else {
-            port_request::Msg::Data(buf[..n].to_vec())
+            port_request::Msg::Data(buf[..n].to_vec().into())
         };
         if tx.send(PortRequest { msg: Some(msg) }).await.is_err() {
             // The stream ended; the other direction says why.

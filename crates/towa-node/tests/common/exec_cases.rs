@@ -163,7 +163,7 @@ pub async fn exec_rejects_bad_requests(data: &mut Data, m: &str) {
         assert_eq!(e.kind(), ErrorKind::Unauthenticated, "token {token:?}");
     }
 
-    let e = open(data, exec_request::Msg::Stdin(b"x".to_vec()))
+    let e = open(data, exec_request::Msg::Stdin(b"x".to_vec().into()))
         .await
         .err()
         .unwrap();
@@ -311,7 +311,7 @@ pub async fn files_are_written_whole_and_read_in_parts(data: &mut Data, m: &str)
     };
     tx.send(header).await.unwrap();
     tx.send(towa_node_proto::v1::WriteFileRequest {
-        msg: Some(write_file_request::Msg::Data(b"partial".to_vec())),
+        msg: Some(write_file_request::Msg::Data(b"partial".to_vec().into())),
     })
     .await
     .unwrap();

@@ -152,7 +152,7 @@ impl Session {
     }
 
     pub async fn stdin(&mut self, data: &str) {
-        self.send(exec_request::Msg::Stdin(data.as_bytes().to_vec()))
+        self.send(exec_request::Msg::Stdin(data.as_bytes().to_vec().into()))
             .await;
     }
 
@@ -194,7 +194,7 @@ impl Session {
                         OutputStream::Stderr => &mut r.stderr,
                         OutputStream::Unspecified => panic!("output without a stream"),
                     };
-                    chunks.push((o.offset, o.data));
+                    chunks.push((o.offset, o.data.to_vec()));
                 }
                 Some(exec_response::Msg::Exit(e)) => {
                     r.exit = e.status;
@@ -287,7 +287,7 @@ pub async fn write_file(
     }];
     for c in content.chunks(towa_node_proto::DATA_CHUNK_MAX) {
         msgs.push(WriteFileRequest {
-            msg: Some(write_file_request::Msg::Data(c.to_vec())),
+            msg: Some(write_file_request::Msg::Data(c.to_vec().into())),
         });
     }
     let req = authorized(data, machine, tokio_stream::iter(msgs));
