@@ -14,7 +14,7 @@ use crate::store::MachineRecord;
 
 impl Node {
     /// Waits `wait` at most for a wake, or for the machine's run to end (watched from now if
-    /// the step just taken saw it running at its end, `running`, and it was not watched yet: a
+    /// the step just taken saw it running at its end, `seen`, and it was not watched yet: a
     /// machine the step stopped is not watched, nor is its end a death). An end lets
     /// go of the machine's guest at once; a run that ended soon after it was watched (a crash
     /// loop) is looked at again only after a wait that grows with each such end.
@@ -24,10 +24,10 @@ impl Node {
         wait: Duration,
         notify: &Notify,
         run: &mut RunWatch,
-        running: bool,
+        seen: &Seen,
     ) {
         let id = record.id();
-        if run.ended.is_none() && running {
+        if run.ended.is_none() && seen.running {
             // Already resolved if the run ended since the step saw it: looked at at once.
             run.ended = self.ended_of(record).await;
             run.since = tokio::time::Instant::now();
@@ -60,9 +60,12 @@ impl Node {
             self.refresh_phase(record).await;
             const WHY: &str =
                 "the machine's run ended soon after it started; starting it again after a wait";
-            self.update_status(id, |s| {
-                set_condition(s, COND_RECONCILING, true, condition::Reason::Retrying, WHY);
-            });
+            // A machine given up on keeps its Failed condition: it is only looked at.
+            if !seen.given_up {
+                self.update_status(id, |s| {
+                    set_condition(s, COND_RECONCILING, true, condition::Reason::Retrying, WHY);
+                });
+            }
             tracing::info!(machine = %id, wait = ?w, "{WHY}");
             self.crash_wait(record, w, notify).await;
         }
@@ -152,4 +155,6 @@ pub(super) struct Seen {
     pub(super) acted: bool,
     /// Its last observation (of its own) found the machine running.
     pub(super) running: bool,
+    /// The declaration was given up on: the step only observed.
+    pub(super) given_up: bool,
 }

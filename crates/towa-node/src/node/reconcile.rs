@@ -98,6 +98,7 @@ impl Node {
                 Some((g, detail)) if *g == generation => {
                     // Keep the phase true without acting.
                     seen.running = self.refresh_phase(&record).await == Some(Observed::Running);
+                    seen.given_up = true;
                     Err(Failure {
                         detail: detail.clone(),
                         permanent: true,
@@ -183,7 +184,7 @@ impl Node {
             };
             // A permanent failure is not retried until the declaration changes,
             // but the machine is still looked at so its phase stays true.
-            self.wait_or_end(&record, wait, notify, &mut run, seen.running)
+            self.wait_or_end(&record, wait, notify, &mut run, &seen)
                 .await;
         }
     }
