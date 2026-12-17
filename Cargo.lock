@@ -3201,6 +3201,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "towa-client"
+version = "0.0.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "towa-node-proto",
+]
+
+[[package]]
 name = "towa-guest-agent"
 version = "0.0.0"
 dependencies = [
@@ -3235,8 +3249,6 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.23.1",
- "getrandom 0.4.4",
- "hex",
  "http",
  "reqwest",
  "rmcp",
@@ -3244,9 +3256,9 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tokio-stream",
  "toml",
  "tonic",
+ "towa-client",
  "towa-node-proto",
  "tracing",
  "tracing-subscriber",

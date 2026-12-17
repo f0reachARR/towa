@@ -1,13 +1,15 @@
 //! towa-mcp: MCP for AI agents that use towa's machines (docs/design/mcp.md).
 //!
 //! A Streamable HTTP server whose tools call towa-api and the nodes' data plane with the
-//! token the MCP client sends on each request. towa-mcp holds no authority and no state of its
-//! own: what a caller may do is what its token may do.
+//! token the MCP client sends on each request. towa-mcp holds no authority of its own (what a
+//! caller may do is what its token may do) and keeps nothing between calls but its connections
+//! to the nodes.
 
 pub mod api;
 pub mod data;
+pub mod params;
+mod wait;
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use axum::http::{HeaderValue, StatusCode, header};
@@ -20,11 +22,11 @@ use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabiliti
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use api::{Api, Refused};
+pub use params::*;
 use towa_node_proto::data_token::Op;
 
 /// The path the MCP endpoint is served at.
@@ -39,24 +41,6 @@ const MAX_READ_BYTES: usize = 4 * 1024 * 1024;
 /// The largest request towa-mcp takes (a file written whole, in base64).
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
-/// How a file's content is spelled in a tool's input or output.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum Encoding {
-    #[default]
-    Utf8,
-    Base64,
-}
-
-/// A machine's desired state, as towa-api spells it.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum Desired {
-    Running,
-    Stopped,
-    Suspended,
-}
-
 #[derive(Clone)]
 pub struct Settings {
     /// towa-api's base URL, `http://127.0.0.1:8080`.
@@ -68,6 +52,7 @@ pub struct Settings {
 #[derive(Clone)]
 pub struct Towa {
     api: Api,
+    channels: data::Channels,
     tool_router: ToolRouter<Self>,
 }
 
@@ -81,9 +66,10 @@ fn bearer(parts: &http::request::Parts) -> Result<String, ErrorData> {
         .ok_or_else(|| ErrorData::invalid_request("no bearer token", None))
 }
 
+/// Compact: the model reads JSON as well without the indentation, which only costs tokens.
 fn json_result(v: &impl Serialize) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(
-        serde_json::to_string_pretty(v).unwrap_or_default(),
+        serde_json::to_string(v).unwrap_or_default(),
     )])
 }
 
@@ -130,177 +116,38 @@ fn reply(r: Result<Value, Refused>) -> Result<CallToolResult, ErrorData> {
     })
 }
 
-#[derive(Deserialize, JsonSchema)]
-pub struct ProjectParam {
-    /// The project's ID or name.
-    pub project: String,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct MachineParam {
-    /// The machine's ID.
-    pub machine: String,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct EgressStatus {
-    /// The machine's ID.
-    pub machine: String,
-    /// The `cursor` of an earlier answer: only what happened since. Without it, the latest.
-    pub after: Option<i64>,
-}
-
 /// The events egress_status shows: a machine's refusals, and grants made, in effect, expired
 /// or revoked (towa-api's `machine.egress_*` and `egress.denials_*` kinds).
 const EGRESS_EVENT_PREFIXES: &[&str] = &["machine.egress_", "egress.denials_"];
 const EGRESS_EVENTS: usize = 200;
 
-#[derive(Deserialize, JsonSchema)]
-pub struct CreateMachine {
-    /// The project's ID or name.
-    pub project: String,
-    /// The template's ID or name: the image, runtime class and size.
-    pub template: String,
-    /// A name for the machine, unique in the project.
-    pub name: Option<String>,
-    /// The machine's egress (profile, rulesets, credentials by slot), as towa-api takes it;
-    /// omitted, the project's defaults.
-    pub egress: Option<Value>,
-    /// Who else may operate it: principals (IDs or names), or "project" for everyone in the
-    /// project. Omitted or empty, it is personal (the caller's principal alone, which may
-    /// bind its own credentials). A machine made with a machine's token follows its root's
-    /// and takes none.
-    pub shared_with: Option<Vec<String>>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct SetState {
-    /// The machine's ID.
-    pub machine: String,
-    pub state: Desired,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct Commit {
-    /// The machine's ID. It must be stopped.
-    pub machine: String,
-    /// A name for the new image.
-    pub name: Option<String>,
-    /// A tag of the project to point at the new image once it is ready.
-    pub tag: Option<String>,
-    /// The new image's default user for exec and file writes (name, uid, name:group or
-    /// uid:gid), in place of the machine's image's.
-    pub user: Option<String>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct Exec {
-    /// The machine's ID.
-    pub machine: String,
-    /// A command line for `sh -c`. Give this or argv.
-    pub command: Option<String>,
-    /// The program and its arguments, without a shell. Give this or command.
-    pub argv: Option<Vec<String>>,
-    /// Working directory; the user's home when omitted.
-    pub cwd: Option<String>,
-    /// More environment variables.
-    pub env: Option<HashMap<String, String>>,
-    /// The user to run as; the image's default when omitted.
-    pub user: Option<String>,
-    /// Text for standard input, which is then closed.
-    pub stdin: Option<String>,
-    /// How long to wait for it to exit (default 60, at most 600). An exec still running then
-    /// goes on in the machine; read on with exec_output.
-    pub wait_secs: Option<u64>,
-    /// The most bytes of each output stream to return, its last ones (default 32768, at most
-    /// 1048576).
-    pub max_output_bytes: Option<usize>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct ExecOutput {
-    /// The machine's ID.
-    pub machine: String,
-    /// What exec answered as exec_id.
-    pub exec_id: String,
-    /// Read standard output from here (what exec or exec_output answered as stdout.offset).
-    pub stdout_offset: u64,
-    /// Read standard error from here.
-    pub stderr_offset: u64,
-    /// How long to wait for it to exit (default 60, at most 600).
-    pub wait_secs: Option<u64>,
-    /// The most bytes of each stream to return (default 32768, at most 1048576).
-    pub max_output_bytes: Option<usize>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct ListExecs {
-    /// The machine's ID.
-    pub machine: String,
-    /// Only the execs still running.
-    pub running: Option<bool>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct ReadFile {
-    /// The machine's ID.
-    pub machine: String,
-    /// An absolute path.
-    pub path: String,
-    /// Where to start reading.
-    pub offset: Option<u64>,
-    /// The most bytes to return (default 262144, at most 4194304).
-    pub max_bytes: Option<usize>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct WriteFile {
-    /// The machine's ID.
-    pub machine: String,
-    /// An absolute path; its directory must exist. The file is replaced whole.
-    pub path: String,
-    pub content: String,
-    /// How content is spelled (default utf8).
-    pub encoding: Option<Encoding>,
-    /// Permission bits, 0644 when omitted (as a number, 420 for 0644).
-    pub mode: Option<u32>,
-    /// The file's owner; the image's default user (as for exec) when omitted.
-    pub user: Option<String>,
-}
-
-#[derive(Serialize)]
-struct FileContent {
-    content: String,
-    encoding: Encoding,
-    /// Where the next byte is, when there is more.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    next_offset: Option<u64>,
-}
-
 impl Towa {
     pub fn new(api_url: &str) -> Towa {
         Towa {
             api: Api::new(api_url),
+            channels: data::Channels::default(),
             tool_router: Self::tool_router(),
         }
     }
 
-    /// A data plane token for one machine, for the caller's token.
-    async fn access(&self, token: &str, machine: &str, op: Op) -> Result<data::Access, Refused> {
-        let v = self
-            .api
-            .call(
-                token,
-                Method::POST,
-                &format!("/v1/machines/{machine}/connect"),
-                Some(json!({"ops": [op.as_str()]})),
-                false,
-            )
-            .await?;
-        Ok(data::Access {
-            endpoint: v["endpoint"].as_str().unwrap_or_default().to_owned(),
-            token: v["token"].as_str().unwrap_or_default().to_owned(),
-        })
+    /// A machine's answer (`r`), read again with `token` until it settles if `secs` asks for a
+    /// wait (`wait::machine`).
+    async fn settled(
+        &self,
+        token: &str,
+        r: Result<Value, Refused>,
+        secs: Option<u64>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let secs = secs.unwrap_or(0).min(MAX_WAIT_SECS);
+        let m = match r {
+            Ok(m) if secs > 0 => m,
+            r => return reply(r),
+        };
+        let Some(id) = m["id"].as_str().map(str::to_owned) else {
+            return reply(Ok(m));
+        };
+        let id = take!(seg(&id)).to_owned();
+        reply(wait::machine(&self.api, token, &id, m, Duration::from_secs(secs)).await)
     }
 }
 
@@ -355,15 +202,17 @@ impl Towa {
     }
 
     #[tool(
-        description = "One machine: its desired state, what the node observed (observed.phase is running once it can run commands), its egress and conditions."
+        description = "One machine: its desired state, what the node observed (observed.phase is running once it can run commands), its egress and conditions. With wait_secs, answers once observed.phase is the desired state (or observed.error says why not), or when the wait ends."
     )]
     async fn get_machine(
         &self,
         Extension(parts): Extension<http::request::Parts>,
-        Parameters(p): Parameters<MachineParam>,
+        Parameters(p): Parameters<GetMachine>,
     ) -> Result<CallToolResult, ErrorData> {
+        let token = bearer(&parts)?;
         let path = format!("/v1/machines/{}", take!(seg(&p.machine)));
-        reply(self.api.get(&bearer(&parts)?, &path).await)
+        let r = self.api.get(&token, &path).await;
+        self.settled(&token, r, p.wait_secs).await
     }
 
     #[tool(
@@ -376,21 +225,19 @@ impl Towa {
     ) -> Result<CallToolResult, ErrorData> {
         let token = bearer(&parts)?;
         let id = take!(seg(&p.machine));
-        let egress = match self
-            .api
-            .get(&token, &format!("/v1/machines/{id}/egress"))
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => return Ok(refused(e)),
-        };
         let mut path = format!("/v1/events?machine={id}&limit={EGRESS_EVENTS}");
         if let Some(a) = p.after {
             path.push_str(&format!("&after={a}"));
         }
-        let events = match self.api.get(&token, &path).await {
-            Ok(v) => v,
-            Err(e) => return Ok(refused(e)),
+        // Both at once.
+        let egress_path = format!("/v1/machines/{id}/egress");
+        let (egress, events) = tokio::join!(
+            self.api.get(&token, &egress_path),
+            self.api.get(&token, &path)
+        );
+        let (egress, events) = match (egress, events) {
+            (Ok(g), Ok(e)) => (g, e),
+            (Err(e), _) | (_, Err(e)) => return Ok(refused(e)),
         };
         let picked: Vec<&Value> = events["events"]
             .as_array()
@@ -414,7 +261,7 @@ impl Towa {
     }
 
     #[tool(
-        description = "Creates a machine from a template. It starts running; poll get_machine until observed.phase is running before exec."
+        description = "Creates a machine from a template. It starts running: give wait_secs (60 is ample) to answer once observed.phase is running and exec can be used; without it, wait with get_machine's wait_secs."
     )]
     async fn create_machine(
         &self,
@@ -433,15 +280,16 @@ impl Towa {
             body["shared_with"] = json!(l);
         }
         let path = format!("/v1/projects/{}/machines", take!(seg(&p.project)));
-        reply(
-            self.api
-                .call(&bearer(&parts)?, Method::POST, &path, Some(body), true)
-                .await,
-        )
+        let token = bearer(&parts)?;
+        let r = self
+            .api
+            .call(&token, Method::POST, &path, Some(body), true)
+            .await;
+        self.settled(&token, r, p.wait_secs).await
     }
 
     #[tool(
-        description = "Sets a machine's desired state: running, stopped, or suspended (memory kept, resumed on running)."
+        description = "Sets a machine's desired state: running, stopped, or suspended (memory kept, resumed on running). With wait_secs, answers once observed.phase is that state (or observed.error says why not), or when the wait ends."
     )]
     async fn set_machine_state(
         &self,
@@ -449,17 +297,13 @@ impl Towa {
         Parameters(p): Parameters<SetState>,
     ) -> Result<CallToolResult, ErrorData> {
         let path = format!("/v1/machines/{}", take!(seg(&p.machine)));
-        reply(
-            self.api
-                .call(
-                    &bearer(&parts)?,
-                    Method::PATCH,
-                    &path,
-                    Some(json!({"desired_state": p.state})),
-                    false,
-                )
-                .await,
-        )
+        let token = bearer(&parts)?;
+        let body = Some(json!({"desired_state": p.state}));
+        let r = self
+            .api
+            .call(&token, Method::PATCH, &path, body, false)
+            .await;
+        self.settled(&token, r, p.wait_secs).await
     }
 
     #[tool(description = "Deletes a machine and its disk.")]
@@ -520,7 +364,7 @@ impl Towa {
             }
         };
         let machine = take!(seg(&p.machine)).to_owned();
-        let access = match self.access(&bearer(&parts)?, &machine, Op::Exec).await {
+        let access = match self.api.access(&bearer(&parts)?, &machine, Op::Exec).await {
             Ok(a) => a,
             Err(e) => return Ok(refused(e)),
         };
@@ -533,8 +377,8 @@ impl Towa {
         };
         Ok(
             match data::exec(
+                &self.channels,
                 &access,
-                &machine,
                 Ok(run),
                 wait(p.wait_secs),
                 output_limit(p.max_output_bytes),
@@ -556,14 +400,14 @@ impl Towa {
         Parameters(p): Parameters<ExecOutput>,
     ) -> Result<CallToolResult, ErrorData> {
         let machine = take!(seg(&p.machine)).to_owned();
-        let access = match self.access(&bearer(&parts)?, &machine, Op::Exec).await {
+        let access = match self.api.access(&bearer(&parts)?, &machine, Op::Exec).await {
             Ok(a) => a,
             Err(e) => return Ok(refused(e)),
         };
         Ok(
             match data::exec(
+                &self.channels,
                 &access,
-                &machine,
                 Err((p.exec_id, p.stdout_offset, p.stderr_offset)),
                 wait(p.wait_secs),
                 output_limit(p.max_output_bytes),
@@ -585,12 +429,12 @@ impl Towa {
         Parameters(p): Parameters<ListExecs>,
     ) -> Result<CallToolResult, ErrorData> {
         let machine = take!(seg(&p.machine)).to_owned();
-        let access = match self.access(&bearer(&parts)?, &machine, Op::Exec).await {
+        let access = match self.api.access(&bearer(&parts)?, &machine, Op::Exec).await {
             Ok(a) => a,
             Err(e) => return Ok(refused(e)),
         };
         Ok(
-            match data::list_execs(&access, &machine, p.running.unwrap_or(false)).await {
+            match data::list_execs(&self.channels, &access, p.running.unwrap_or(false)).await {
                 Ok(execs) => json_result(&json!({ "execs": execs })),
                 Err(e) => failed(e),
             },
@@ -606,7 +450,7 @@ impl Towa {
         Parameters(p): Parameters<ReadFile>,
     ) -> Result<CallToolResult, ErrorData> {
         let machine = take!(seg(&p.machine)).to_owned();
-        let access = match self.access(&bearer(&parts)?, &machine, Op::Files).await {
+        let access = match self.api.access(&bearer(&parts)?, &machine, Op::Files).await {
             Ok(a) => a,
             Err(e) => return Ok(refused(e)),
         };
@@ -616,7 +460,7 @@ impl Towa {
             .unwrap_or(DEFAULT_READ_BYTES)
             .clamp(1, MAX_READ_BYTES);
         Ok(
-            match data::read_file(&access, &machine, &p.path, offset, limit).await {
+            match data::read_file(&self.channels, &access, &p.path, offset, limit).await {
                 Ok((mut bytes, mut more)) => {
                     // A character cut at the end of the page goes to the next one.
                     if more
@@ -649,7 +493,7 @@ impl Towa {
     }
 
     #[tool(
-        description = "Writes a file in a running machine, replacing it whole. It belongs to the image's default user (the one exec runs as) unless user is given, with mode 0644 unless mode is given."
+        description = "Writes a file in a running machine, replacing it whole. It belongs to the image's default user (the one exec runs as) unless user is given, with the mode given, else 0644 for a new file and its own mode for a file replaced."
     )]
     async fn write_file(
         &self,
@@ -665,17 +509,19 @@ impl Towa {
             ),
         };
         let machine = take!(seg(&p.machine)).to_owned();
-        let access = match self.access(&bearer(&parts)?, &machine, Op::Files).await {
+        let access = match self.api.access(&bearer(&parts)?, &machine, Op::Files).await {
             Ok(a) => a,
             Err(e) => return Ok(refused(e)),
         };
         Ok(
             match data::write_file(
+                &self.channels,
                 &access,
-                &machine,
-                &p.path,
-                p.mode.unwrap_or(0),
-                p.user.as_deref().unwrap_or_default(),
+                towa_client::data::Header {
+                    path: p.path,
+                    mode: p.mode.unwrap_or(0),
+                    user: p.user.unwrap_or_default(),
+                },
                 data,
             )
             .await
@@ -694,8 +540,8 @@ impl ServerHandler for Towa {
             .with_server_info(Implementation::new("towa-mcp", env!("CARGO_PKG_VERSION")))
             .with_instructions(
                 "Machines (Firecracker VMs and gVisor sandboxes) from towa. Make one from a \
-                 template with create_machine, wait until get_machine shows observed.phase \
-                 running, then use exec, read_file and write_file. Long commands go on after \
+                 template with create_machine (with wait_secs, it answers once the machine \
+                 runs), then use exec, read_file and write_file. Long commands go on after \
                  exec returns; read on with exec_output, and find them again with list_execs.",
             )
     }
