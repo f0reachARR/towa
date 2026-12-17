@@ -300,9 +300,18 @@ async fn a_deleted_machine_takes_its_line_and_changes_no_more() {
     }
 }
 
+/// Waits until the machine is forgotten (its node let go of it).
+async fn forgotten(api: &TestApi, id: &str) {
+    api.wait("forgotten", &format!("/v1/machines/{id}"), |m| {
+        m["forgotten"] == true
+    })
+    .await;
+}
+
 /// Deleting a tree bumps the egress version for what the deletions change only: once for its
-/// root (egress, its token's Credential), not again for each child without egress or
-/// Credentials, each deleted in its own transaction (every bump pushes every egress node).
+/// root's token's Credential, not again for each child with egress, each deleted in its own
+/// transaction (every bump pushes every egress node); a machine with egress leaves what is
+/// assembled when it is forgotten, which bumps the version once for each.
 #[tokio::test]
 async fn a_tree_deleted_bumps_the_egress_version_once() {
     for (name, db, _d) in common::dbs().await {
@@ -327,10 +336,14 @@ async fn a_tree_deleted_bumps_the_egress_version_once() {
                 &rtoken,
                 Method::POST,
                 &machines,
-                Some(json!({"template": "small"})),
+                Some(json!({"template": "net"})),
             )
             .await;
             assert_eq!(st, 201, "{name}: {child}");
+            api.wait("running", &format!("/v1/machines/{}", id(&child)), |v| {
+                observed(v, "running", 1)
+            })
+            .await;
             children.push(id(&child));
         }
         let before = egress_version(&api).await;
@@ -347,12 +360,28 @@ async fn a_tree_deleted_bumps_the_egress_version_once() {
             let m = api.get(&format!("/v1/machines/{c}")).await;
             assert_eq!(m["desired_state"], "deleted", "{name}: {m}");
         }
-        assert_eq!(egress_version(&api).await, before + 1, "{name}");
+        forgotten(&api, &id(&root)).await;
+        for c in &children {
+            forgotten(&api, c).await;
+        }
+        assert_eq!(
+            egress_version(&api).await,
+            before + 1 + 4,
+            "{name}: the root's Credential, then the four machines forgotten"
+        );
 
-        // A machine without egress or Credentials, alone: no bump.
+        // A machine with egress but no Credentials, alone: only its forgetting bumps.
         let lone = api
-            .post(&machines, "lone", json!({"template": "small"}))
+            .post(
+                &machines,
+                "lone",
+                json!({"template": "net", "egress": {"profile": "agent"}}),
+            )
             .await;
+        api.wait("running", &format!("/v1/machines/{}", id(&lone)), |v| {
+            observed(v, "running", 1)
+        })
+        .await;
         let before = egress_version(&api).await;
         let (st, v) = call(
             &api,
@@ -363,6 +392,24 @@ async fn a_tree_deleted_bumps_the_egress_version_once() {
         )
         .await;
         assert_eq!(st, 202, "{name}: {v}");
+        forgotten(&api, &id(&lone)).await;
+        assert_eq!(egress_version(&api).await, before + 1, "{name}");
+
+        // A machine without egress or Credentials: no bump at all.
+        let small = api
+            .post(&machines, "small", json!({"template": "small"}))
+            .await;
+        let before = egress_version(&api).await;
+        let (st, v) = call(
+            &api,
+            &api.token,
+            Method::DELETE,
+            &format!("/v1/machines/{}", id(&small)),
+            None,
+        )
+        .await;
+        assert_eq!(st, 202, "{name}: {v}");
+        forgotten(&api, &id(&small)).await;
         assert_eq!(egress_version(&api).await, before, "{name}");
     }
 }

@@ -42,7 +42,8 @@ async fn delete_one(db: &Db, id: &str, ancestor: &str) -> anyhow::Result<bool> {
     };
     let (project, generation, policy): (String, i64, String) = (m.get(0), m.get(1), m.get(2));
     let mut tx = db.begin().await?;
-    // It and its token's Credentials leave the nodes' egress configuration: the version first.
+    // Its token's Credentials leave the nodes' egress configuration: the version first (the
+    // machine itself leaves when it is forgotten).
     crate::egress::bump_for_deletion(&mut tx, id, false).await?;
     let n = sqlx::query(
         "UPDATE machines SET desired = $1, generation = generation + 1, updated_ms = $2 \

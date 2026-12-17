@@ -276,8 +276,8 @@ struct Current {
     hello: Hello,
 }
 
-/// The machine's row locked for `change`, after the egress version if deleting it revokes its
-/// Credentials (which changes what is assembled; the order every writer takes), and the list
+/// The machine's row locked for `change`, after the egress version's row for a deletion (bumped
+/// if it changes what is assembled; the order every writer takes), and the list
 /// read again: it may have changed since `Change::target`. None: deleted already, and `change`
 /// is a DELETE, which then changes nothing; a PATCH of a deleted machine is refused.
 async fn hold(
@@ -287,9 +287,9 @@ async fn hold(
     change: &Change,
 ) -> ApiResult<Option<Current>> {
     // A deletion revokes the machine's token's Credentials and disables the principals of
-    // every machine below it: the egress version first when that changes what is assembled
-    // (a tree's machines are deleted one by one, each in its own transaction; a bump each
-    // would push every egress node the same configuration as many times).
+    // every machine below it: the egress version first, bumped when that changes what is
+    // assembled (a tree's machines are deleted one by one, each in its own transaction; a bump
+    // each would push every egress node the same configuration as many times).
     if change.desired == Some(Desired::Deleted) {
         crate::egress::bump_for_deletion(tx, id, true).await?;
     }

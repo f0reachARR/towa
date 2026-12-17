@@ -188,6 +188,16 @@ pub struct Assembly {
     pub machines: BTreeMap<String, MachineEgress>,
 }
 
+/// Takes the egress version's row without changing the version: for a transaction that changes
+/// nothing assembled but must queue with the writers that do (one that deletes what it names,
+/// say), in the order every writer takes (the version first).
+pub(crate) async fn hold_version(tx: &mut Tx<'_>) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE counters SET n = n WHERE id = 'egress'")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 /// Bumps the egress version: first in a transaction that changes what is assembled.
 pub async fn bump(tx: &mut Tx<'_>) -> Result<i64, sqlx::Error> {
     Ok(
@@ -198,21 +208,25 @@ pub async fn bump(tx: &mut Tx<'_>) -> Result<i64, sqlx::Error> {
     )
 }
 
-/// Bumps the egress version if deleting `machine` changes what is assembled: it has egress,
-/// its token's Credentials (revoked with it) are in use, or a principal disabled with it owns
-/// Credentials not revoked. With `lineage` (the API's deletion, which disables the principals of
-/// every machine below it and revokes their tokens: `crate::auth::end_machine_principal`), the
-/// principals are those of the whole line, and a machine below it with egress counts too (it
-/// follows in its own transaction, which checks itself again). A machine deleted already
-/// counts for nothing: its deletion changed what is assembled when it was made. A principal
-/// disabled already changes nothing by being disabled again, so that the deletions of a tree's
-/// machines one by one do not each push the nodes a configuration that did not change. Read
-/// before the deletion's own writes, and first in its transaction, as `bump`.
+/// Bumps the egress version if deleting `machine` changes what is assembled: its token's
+/// Credentials (revoked with it) are in use, or a principal disabled with it owns Credentials
+/// not revoked. With `lineage` (the API's deletion, which disables the principals of every
+/// machine below it: `crate::auth::end_machine_principal`), the principals are those of the
+/// whole line. The machine itself leaves what is assembled only when it is forgotten (a
+/// deleted machine with egress is still assembled until its node let go of it), and that bumps
+/// the version then (`control::machines::forget`); so a tree deleted one machine at a time does
+/// not push the nodes a configuration that did not change, once per machine. A principal
+/// disabled already changes nothing by being disabled again.
+///
+/// First in the deletion's transaction, before its own writes: the version's row is held
+/// before the check, so a Credential made or bound for a principal of the line meanwhile
+/// (which holds the row too) is either seen here or made after this transaction.
 pub async fn bump_for_deletion(
     tx: &mut Tx<'_>,
     machine: &str,
     lineage: bool,
 ) -> Result<(), sqlx::Error> {
+    hold_version(tx).await?;
     let line = if lineage {
         crate::tree::self_and_below("$1")
     } else {
@@ -220,14 +234,10 @@ pub async fn bump_for_deletion(
     };
     // Only the two fixed forms of `line` above.
     let assembled = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT 1 FROM machines WHERE id IN ({line}) AND network = $2 AND forgotten = 0 \
-         AND desired <> $3 \
-         UNION ALL SELECT 1 FROM credentials WHERE revoked = 0 AND (machine = $1 \
+        "SELECT 1 FROM credentials WHERE revoked = 0 AND (machine = $1 \
          OR owner IN (SELECT id FROM principals WHERE disabled = 0 AND machine IN ({line})))"
     )))
     .bind(machine)
-    .bind(Network::Egress.as_str())
-    .bind(crate::states::Desired::Deleted.as_str())
     .fetch_optional(&mut **tx)
     .await?
     .is_some();
