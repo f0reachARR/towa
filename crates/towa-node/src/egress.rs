@@ -165,6 +165,21 @@ impl Kanata for HttpKanata {
     }
 }
 
+/// The longest the applier waits between two attempts.
+pub const REAPPLY: Duration = Duration::from_secs(60);
+/// The pause after a failed attempt.
+const RETRY: Duration = Duration::from_secs(2);
+
+/// How long the applier waits after an attempt: a pause after a failure; otherwise until the
+/// next grant expires (`Ok(Some(at))`, in ms), but never longer than [`REAPPLY`].
+fn next_attempt(attempt: Result<Option<i64>, ()>, now: i64) -> Duration {
+    match attempt {
+        Err(()) => RETRY,
+        Ok(Some(at)) => Duration::from_millis((at - now).max(0) as u64 + 1).min(REAPPLY),
+        Ok(None) => REAPPLY,
+    }
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -428,15 +443,11 @@ impl Egress {
     }
 
     /// Applies the configuration whenever it changes, a grant expires, or an attempt failed
-    /// (again after a pause).
+    /// (again after a pause), and at least every [`REAPPLY`] (kanata may have restarted).
     pub async fn run(self) {
         loop {
             let next = self.apply_once().await;
-            let wait = match next {
-                Err(()) => Duration::from_secs(2),
-                Ok(Some(at)) => Duration::from_millis((at - now_ms()).max(0) as u64 + 1),
-                Ok(None) => Duration::from_secs(60),
-            };
+            let wait = next_attempt(next, now_ms());
             let _ = tokio::time::timeout(wait, self.inner.changed.notified()).await;
         }
     }
@@ -509,6 +520,20 @@ impl Egress {
 mod tests {
     use super::*;
     use towa_node_proto::v1::{EgressRulesetRef, MachineEgress};
+
+    #[test]
+    fn the_applier_waits_for_the_next_grant_but_at_most_a_minute() {
+        assert_eq!(next_attempt(Err(()), 0), RETRY);
+        assert_eq!(next_attempt(Ok(None), 0), REAPPLY);
+        assert_eq!(
+            next_attempt(Ok(Some(10_000)), 1_000),
+            Duration::from_millis(9_001)
+        );
+        // A grant a day away: kanata is still looked at every minute.
+        assert_eq!(next_attempt(Ok(Some(86_400_000)), 0), REAPPLY);
+        // Already past: at once.
+        assert_eq!(next_attempt(Ok(Some(5)), 10), Duration::from_millis(1));
+    }
 
     #[test]
     fn addresses_are_slash_30s_of_the_range() {
