@@ -156,14 +156,14 @@ impl Caller {
         Ok(())
     }
 
-    /// An operator's action that makes another operator: from a token that
-    /// is neither narrowed to projects nor expiring, since what it makes
-    /// outlives it (a new principal's token has no parent to revoke with).
+    /// An operator's action that makes a principal: from a token that is neither narrowed to
+    /// projects nor expiring, since what it makes outlives it (a new principal's token has no
+    /// parent to revoke with, no expiry and every scope).
     pub fn require_full_operator(&self) -> ApiResult<()> {
         self.require_operator()?;
         if self.projects.is_some() || self.expires_ms.is_some() {
             return Err(ApiError::denied(
-                "only a token neither narrowed to projects nor expiring may make an operator",
+                "only a token neither narrowed to projects nor expiring may make a principal",
             ));
         }
         Ok(())
@@ -586,6 +586,16 @@ pub async fn create_principal(
         return Err(ApiError::invalid(
             "name",
             "1 to 100 of letters, digits, '-', '.' and '@'",
+        ));
+    }
+    // A machine's list names principals and this keyword in one place (crate::sharing).
+    if name.eq_ignore_ascii_case(crate::sharing::PROJECT) {
+        return Err(ApiError::invalid(
+            "name",
+            format!(
+                "{} is reserved (a machine's list uses it for the whole project)",
+                crate::sharing::PROJECT
+            ),
         ));
     }
     let id = new_id("prn");

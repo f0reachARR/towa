@@ -38,13 +38,15 @@ async fn whoami(caller: Caller) -> Json {
 
 type Json = axum::Json<Value>;
 
-/// An operator makes a principal and gets its first token, to hand over.
+/// An operator makes a principal and gets its first token, to hand over. From a token neither
+/// narrowed to projects nor expiring, operator or not: the new principal's token has every
+/// scope, no expiry and no parent, so it outlives the token that made it.
 async fn create_principal(
     State(s): State<AppState>,
     caller: Caller,
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult<Reply> {
-    caller.require_operator()?;
+    caller.require_full_operator()?;
     let name = field(&body, "name")?.to_owned();
     let kind = match opt_field(&body, "kind")? {
         None => PrincipalKind::Human,
@@ -61,9 +63,6 @@ async fn create_principal(
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(ApiError::invalid("operator", "true or false")),
     };
-    if operator {
-        caller.require_full_operator()?;
-    }
     // Not idempotent: the answer holds a token, which is not kept.
     let mut tx = s.db.begin().await?;
     let id = auth::create_principal(&mut tx, &name, kind, operator).await?;

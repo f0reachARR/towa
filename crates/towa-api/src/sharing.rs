@@ -177,31 +177,26 @@ pub async fn resolve(
     Ok(out)
 }
 
-/// A principal a list may name, by ID or name.
+/// A principal a list may name, by ID or name: a member of the project, not disabled, no
+/// machine's. One answer for every other case, so that a member learns nothing of the
+/// principals outside the project.
 async fn principal(tx: &mut Tx<'_>, project: &str, entry: &str) -> ApiResult<String> {
-    let unfit = |why: &str| ApiError::invalid(FIELD, format!("{entry}: {why}"));
-    let r = sqlx::query("SELECT id, kind, disabled FROM principals WHERE id = $1 OR name = $1")
-        .bind(entry)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or_else(|| unfit("no such principal"))?;
-    let id: String = r.get(0);
-    if r.get::<String, _>(1) == PrincipalKind::Machine.as_str() {
-        return Err(unfit("a machine's principal operates no machine by a list"));
-    }
-    if r.get::<i64, _>(2) != 0 {
-        return Err(unfit("disabled"));
-    }
-    let member = sqlx::query("SELECT 1 FROM members WHERE project = $1 AND principal = $2")
-        .bind(project)
-        .bind(&id)
-        .fetch_optional(&mut **tx)
-        .await?
-        .is_some();
-    if !member {
-        return Err(unfit("not a member of the machine's project"));
-    }
-    Ok(id)
+    sqlx::query(
+        "SELECT p.id FROM principals p JOIN members m ON m.principal = p.id AND m.project = $2 \
+         WHERE (p.id = $1 OR p.name = $1) AND p.disabled = 0 AND p.kind <> $3",
+    )
+    .bind(entry)
+    .bind(project)
+    .bind(PrincipalKind::Machine.as_str())
+    .fetch_optional(&mut **tx)
+    .await?
+    .map(|r| r.get(0))
+    .ok_or_else(|| {
+        ApiError::invalid(
+            FIELD,
+            format!("{entry}: no member of the machine's project (enabled, no machine's) has this ID or name"),
+        )
+    })
 }
 
 #[cfg(test)]
