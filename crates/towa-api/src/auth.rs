@@ -5,7 +5,8 @@
 //! the token may do, and the holder, who presents it (the same for an
 //! ordinary token; a service holding a user's delegation for a delegated
 //! one). A token made from a token only narrows: scopes a subset, expiry no
-//! later, projects a subset; the holder may change, the authority never.
+//! later, projects a subset; the holder may change (from an operator's token only), the
+//! authority never.
 //! Revoking a token ends every token made from it: the chain is walked at
 //! every use.
 
@@ -445,6 +446,13 @@ pub async fn issue(tx: &mut Tx<'_>, caller: &Caller, spec: TokenSpec) -> ApiResu
     };
     let holder = spec.holder.unwrap_or_else(|| caller.holder.clone());
     if holder != caller.holder {
+        // Another principal is named the holder (and so in the events) by an operator only;
+        // asked before the lookup, so that no one learns which principals exist.
+        if !caller.is_operator() {
+            return Err(ApiError::denied(
+                "only an operator names another principal as a token's holder",
+            ));
+        }
         // A machine's principal holds its own token only.
         let exists = sqlx::query(
             "SELECT id FROM principals WHERE id = $1 AND disabled = 0 AND machine IS NULL",

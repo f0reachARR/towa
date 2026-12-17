@@ -143,7 +143,7 @@ pub enum TokenCmd {
         projects: Vec<String>,
         #[arg(long)]
         expires_in_secs: Option<i64>,
-        /// Delegate: another principal holds it.
+        /// Delegate: another principal holds it (from an operator's token only).
         #[arg(long)]
         holder: Option<String>,
         #[arg(long, default_value = "")]

@@ -101,17 +101,57 @@ async fn tokens_narrow_delegate_and_die_with_their_parent() {
             Some(set(&["prj_a"]))
         );
 
-        // Delegation: a service holds the admin's narrowed authority.
+        // Delegation: a service holds the admin's narrowed authority. Only an operator's token
+        // names another holder (S28), and a narrowed one is none (S24); asked of a principal
+        // that is not there, it answers the same.
         let mut tx = db.begin().await.unwrap();
         let svc = auth::create_principal(&mut tx, "slack-bot", auth::PrincipalKind::Service, false)
             .await
             .unwrap();
         tx.commit().await.unwrap();
-        let delegated = issue(
+        for who in [svc.as_str(), "prn_aaaaaaaaaaaaaaaaaaaa"] {
+            let e = issue(
+                &db,
+                &narrow,
+                TokenSpec {
+                    scopes: scopes(&["machines:read"]),
+                    holder: Some(who.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e.kind, Kind::PermissionDenied, "{name}: {who}");
+        }
+        let operator_narrow = issue(
             &db,
-            &narrow,
+            &root.token,
+            TokenSpec {
+                scopes: scopes(&["machines:read", "tokens:write", "operator"]),
+                projects: Some(set(&["prj_a"])),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let e = issue(
+            &db,
+            &operator_narrow,
             TokenSpec {
                 scopes: scopes(&["machines:read"]),
+                holder: Some(svc.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.kind, Kind::PermissionDenied, "{name}");
+        let delegated = issue(
+            &db,
+            &root.token,
+            TokenSpec {
+                scopes: scopes(&["machines:read"]),
+                projects: Some(set(&["prj_a"])),
                 holder: Some(svc.clone()),
                 ..Default::default()
             },
@@ -179,7 +219,7 @@ async fn tokens_narrow_delegate_and_die_with_their_parent() {
         );
         auth::revoke(&mut tx, &nc, &nc.token).await.unwrap();
         tx.commit().await.unwrap();
-        for t in [&narrow, &delegated, &inherits, &short, &shorter] {
+        for t in [&narrow, &inherits, &short, &shorter] {
             assert!(
                 authenticate(&db, t).await.is_err(),
                 "{name}: a token outlived its revoked parent"

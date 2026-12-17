@@ -2265,6 +2265,8 @@ paths:
 
         projects は呼び出し元の範囲の部分集合、期限は親より後にならない（親の期限で切られる）。
 
+        holder を替える（委任）のは運用者のトークンだけ。
+
         '
       x-towa-scope: tokens:write
       requestBody:
@@ -2776,7 +2778,7 @@ components:
           type:
           - string
           - 'null'
-          description: 持つ主体の ID（既定は呼び出し元の holder）。無効な主体や機械の主体は不可。
+          description: 持つ主体の ID（既定は呼び出し元の holder）。呼び出し元の holder 以外を指定できるのは運用者のトークンだけ（ほかは、主体があるかどうかにかかわらず 403）。無効な主体や機械の主体は不可。
         description:
           type:
           - string
