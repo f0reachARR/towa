@@ -10,7 +10,7 @@
 //!
 //! Extended attributes in the layers (PAX `SCHILY.xattr.*`, which is how file
 //! capabilities travel) are set on the files and carried into the ext4 by
-//! `mkfs.ext4 -d`.
+//! `cp --preserve=xattr` into the mounted filesystem (see `ext4`).
 //!
 //! Adapted from sandstorm `crates/sandstorm-core/src/node/images.rs`
 //! (commit f9b5a4f, Apache-2.0; see NOTICE): `Reference`, the registry
