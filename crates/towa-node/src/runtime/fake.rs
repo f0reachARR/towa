@@ -402,6 +402,10 @@ impl Runtime for FakeRuntime {
     }
 
     async fn start(&self, spec: &MachineSpec, net: Option<&super::Net>) -> Result<()> {
+        // As the real classes: a machine that runs already is left as it is.
+        if self.observed(&spec.id) == Observed::Running {
+            return Ok(());
+        }
         if let Some(n) = net {
             self.nets.lock().unwrap().insert(spec.id.clone(), n.addr);
         }
@@ -444,13 +448,14 @@ impl Runtime for FakeRuntime {
         Ok(())
     }
 
+    /// As the real classes: refused while it runs; a suspended machine goes with its image.
     async fn delete(&self, id: &str) -> Result<()> {
         let mut m = self.machines.lock().unwrap();
-        if matches!(m.get(id), Some(Observed::Running | Observed::Suspended)) {
-            return Err(Failure::retry(
-                ErrorKind::Internal,
-                "delete while running or suspended",
-            ));
+        if m.get(id) == Some(&Observed::Running) {
+            return Err(Failure::retry(ErrorKind::Internal, "delete while running"));
+        }
+        if let Some((execs, _)) = self.suspended.lock().unwrap().remove(id) {
+            execs.kill_all();
         }
         m.remove(id);
         Ok(())

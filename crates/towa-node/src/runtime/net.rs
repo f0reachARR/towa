@@ -13,7 +13,7 @@ use std::path::Path;
 
 use towa_node_proto::v1::ErrorKind;
 
-use super::disk::run;
+use super::disk::{internal, run};
 use super::{Failure, Result};
 use crate::egress::{Address, GUEST_CIDR, GUEST_GATEWAY, GUEST_NET};
 
@@ -69,8 +69,44 @@ pub async fn check_devices(ns: &str, want: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// The uplink and the SNAT of a machine's netns (made already, empty but for `lo`).
-async fn uplink(ns: &str, prefix: &str, addr: Address) -> Result<()> {
+/// Runs `ip` commands (one per line, without the `ip`) in one `ip -batch -`, in netns `ns`
+/// when given: one process, where each command would be one. The first that fails stops it.
+async fn ip_batch(ns: Option<&str>, lines: &[String]) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = tokio::process::Command::new("ip");
+    if let Some(ns) = ns {
+        cmd.args(["-n", ns]);
+    }
+    let mut ip = cmd
+        .args(["-batch", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| internal(format!("ip: {e}")))?;
+    let mut stdin = ip.stdin.take().expect("piped");
+    let script = lines.join("\n") + "\n";
+    let written = stdin.write_all(script.as_bytes()).await;
+    drop(stdin);
+    let done = tokio::time::timeout(std::time::Duration::from_secs(60), ip.wait_with_output())
+        .await
+        .map_err(|_| internal("ip -batch: no answer"))?
+        .map_err(|e| internal(format!("ip: {e}")))?;
+    if !done.status.success() || written.is_err() {
+        return Err(internal(format!(
+            "ip{} -batch [{}]: {}",
+            ns.map(|n| format!(" -n {n}")).unwrap_or_default(),
+            lines.join("; "),
+            String::from_utf8_lossy(&done.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// The uplink and the SNAT of a machine's netns (made already, empty but for `lo`), with
+/// `devices`: the commands, in the netns, that make the guest's side.
+async fn uplink(ns: &str, prefix: &str, addr: Address, devices: Vec<String>) -> Result<()> {
     let host = host_link(prefix, addr);
     if host.len() > 15 {
         return Err(Failure::permanent(
@@ -78,26 +114,29 @@ async fn uplink(ns: &str, prefix: &str, addr: Address) -> Result<()> {
             format!("{host}: interface names are at most 15 bytes (shorten the prefix)"),
         ));
     }
-    // A pair left by an earlier start goes first (its netns is gone, or this one).
+    // A pair left by an earlier start goes first (its netns is gone, or this one). Alone: in a
+    // batch, its failure would stop the rest.
     let _ = run("ip", &["link", "del", &host]).await;
-    run(
-        "ip",
+    ip_batch(
+        None,
         &[
-            "link", "add", &host, "type", "veth", "peer", "name", UPLINK, "netns", ns,
+            format!("link add {host} type veth peer name {UPLINK} netns {ns}"),
+            format!("addr add {}/30 dev {host}", addr.host()),
         ],
     )
     .await?;
-    let host_cidr = format!("{}/30", addr.host());
-    run("ip", &["addr", "add", &host_cidr, "dev", &host]).await?;
-    // No IPv6 on the host side: kanata's rules drop it, and no address to reach.
+    // No IPv6 on the host side: kanata's rules drop it, and no address to reach. Before the
+    // link is up, which would give it one.
     let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{host}/disable_ipv6"), "1");
     run("ip", &["link", "set", &host, "up"]).await?;
-    let up_cidr = format!("{}/30", addr.source());
-    run("ip", &["-n", ns, "link", "set", "lo", "up"]).await?;
-    run("ip", &["-n", ns, "addr", "add", &up_cidr, "dev", UPLINK]).await?;
-    run("ip", &["-n", ns, "link", "set", UPLINK, "up"]).await?;
-    let gw = addr.host().to_string();
-    run("ip", &["-n", ns, "route", "add", "default", "via", &gw]).await?;
+    let mut inside = vec![
+        "link set lo up".to_owned(),
+        format!("addr add {}/30 dev {UPLINK}", addr.source()),
+        format!("link set {UPLINK} up"),
+        format!("route add default via {}", addr.host()),
+    ];
+    inside.extend(devices);
+    ip_batch(Some(ns), &inside).await?;
     run(
         "ip",
         &[
@@ -133,24 +172,16 @@ async fn uplink(ns: &str, prefix: &str, addr: Address) -> Result<()> {
         .map_err(unhealthy)
 }
 
-/// A Firecracker machine's network: the uplink, and a tap owned by the jailed user.
+/// A Firecracker machine's network: the uplink, and a tap owned by the jailed user. The netns
+/// is checked to hold nothing but `lo` before (by the caller) and exactly these after.
 pub async fn attach_firecracker(ns: &str, prefix: &str, addr: Address, uid: u32) -> Result<()> {
-    check_devices(ns, &[]).await?;
-    uplink(ns, prefix, addr).await?;
-    let uid = uid.to_string();
-    run(
-        "ip",
-        &["-n", ns, "tuntap", "add", TAP, "mode", "tap", "user", &uid],
-    )
-    .await?;
-    let gw = format!("{GUEST_GATEWAY}/24");
-    run(
-        "ip",
-        &["-n", ns, "link", "set", TAP, "address", GATEWAY_MAC],
-    )
-    .await?;
-    run("ip", &["-n", ns, "addr", "add", &gw, "dev", TAP]).await?;
-    run("ip", &["-n", ns, "link", "set", TAP, "up"]).await?;
+    let tap = vec![
+        format!("tuntap add {TAP} mode tap user {uid}"),
+        format!("link set {TAP} address {GATEWAY_MAC}"),
+        format!("addr add {GUEST_GATEWAY}/24 dev {TAP}"),
+        format!("link set {TAP} up"),
+    ];
+    uplink(ns, prefix, addr, tap).await?;
     check_devices(ns, &[UPLINK, TAP]).await
 }
 
@@ -164,48 +195,26 @@ pub fn sandbox_netns(ns: &str) -> String {
 /// fixed address. The machine's netns is made here.
 pub async fn attach_gvisor(ns: &str, prefix: &str, addr: Address) -> Result<()> {
     detach(ns).await?;
+    // Each alone: `netns add` unshares the netns of the `ip` that runs it, so in a batch
+    // what followed would run in the new netns.
     run("ip", &["netns", "add", ns]).await?;
     let inner = sandbox_netns(ns);
     run("ip", &["netns", "add", &inner]).await?;
-    uplink(ns, prefix, addr).await?;
-    run(
-        "ip",
+    let pair = vec![
+        format!("link add {GV_LINK} type veth peer name eth0 netns {inner}"),
+        format!("link set {GV_LINK} address {GATEWAY_MAC}"),
+        format!("addr add {GUEST_GATEWAY}/24 dev {GV_LINK}"),
+        format!("link set {GV_LINK} up"),
+    ];
+    uplink(ns, prefix, addr, pair).await?;
+    ip_batch(
+        Some(&inner),
         &[
-            "-n", ns, "link", "add", GV_LINK, "type", "veth", "peer", "name", "eth0", "netns",
-            &inner,
-        ],
-    )
-    .await?;
-    let gw = format!("{GUEST_GATEWAY}/24");
-    run(
-        "ip",
-        &["-n", ns, "link", "set", GV_LINK, "address", GATEWAY_MAC],
-    )
-    .await?;
-    run("ip", &["-n", ns, "addr", "add", &gw, "dev", GV_LINK]).await?;
-    run("ip", &["-n", ns, "link", "set", GV_LINK, "up"]).await?;
-    run("ip", &["-n", &inner, "link", "set", "lo", "up"]).await?;
-    run(
-        "ip",
-        &["-n", &inner, "link", "set", "eth0", "address", GUEST_MAC],
-    )
-    .await?;
-    run(
-        "ip",
-        &["-n", &inner, "addr", "add", GUEST_CIDR, "dev", "eth0"],
-    )
-    .await?;
-    run("ip", &["-n", &inner, "link", "set", "eth0", "up"]).await?;
-    run(
-        "ip",
-        &[
-            "-n",
-            &inner,
-            "route",
-            "add",
-            "default",
-            "via",
-            GUEST_GATEWAY,
+            "link set lo up".to_owned(),
+            format!("link set eth0 address {GUEST_MAC}"),
+            format!("addr add {GUEST_CIDR} dev eth0"),
+            "link set eth0 up".to_owned(),
+            format!("route add default via {GUEST_GATEWAY}"),
         ],
     )
     .await?;
@@ -342,5 +351,26 @@ mod tests {
         let r = towa_rules("towa-egress", "tw", &[8000, 8053]);
         assert!(r.contains("iifname \"tw*\" counter drop"), "{r}");
         assert!(r.contains("th dport { 8000, 8053 } accept"), "{r}");
+    }
+
+    #[tokio::test]
+    async fn a_batch_runs_its_lines_and_fails_on_one() {
+        if std::process::Command::new("ip").arg("-V").output().is_err() {
+            return;
+        }
+        ip_batch(None, &["link show lo".into(), "addr show lo".into()])
+            .await
+            .unwrap();
+        let e = ip_batch(
+            None,
+            &["link show lo".into(), "link show towa-none0".into()],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            e.detail.message.contains("towa-none0"),
+            "{}",
+            e.detail.message
+        );
     }
 }

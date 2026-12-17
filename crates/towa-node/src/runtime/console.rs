@@ -13,7 +13,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use super::Result;
-use super::disk::{internal, is_mounted, unmount};
+use super::disk::{internal, is_mounted, mount, unmount};
 
 /// The tmpfs: room for the console, nothing else.
 pub const SIZE: &str = "4m";
@@ -37,28 +37,13 @@ pub fn open(log_dir: &Path, name: &str) -> Result<(File, File)> {
     std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))
         .map_err(|e| internal(format!("console: {e}")))?;
     if !is_mounted(&d) {
-        let src = c"towa-console";
-        let fstype = c"tmpfs";
-        let target = std::ffi::CString::new(d.as_os_str().as_encoded_bytes())
-            .map_err(|_| internal("console: a path with a NUL"))?;
-        let data =
-            std::ffi::CString::new(format!("size={SIZE},nr_inodes=4,mode=700")).expect("no NUL");
-        // SAFETY: NUL-terminated strings that outlive the call.
-        let rc = unsafe {
-            libc::mount(
-                src.as_ptr(),
-                target.as_ptr(),
-                fstype.as_ptr(),
-                libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-                data.as_ptr().cast(),
-            )
-        };
-        if rc != 0 {
-            return Err(internal(format!(
-                "mounting the console of {name}: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
+        mount(
+            "towa-console",
+            &d,
+            "tmpfs",
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            &format!("size={SIZE},nr_inodes=4,mode=700"),
+        )?;
     }
     let f = OpenOptions::new()
         .write(true)

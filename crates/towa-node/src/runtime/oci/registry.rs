@@ -9,16 +9,57 @@ use sha2::{Digest, Sha256};
 use super::{ACCEPT, MAX_IMAGE_BYTES, RETRY_PAUSE, Reference, TRIES, internal, unavailable};
 use crate::runtime::{Failure, Result};
 
+/// The most bytes read of a manifest, and of a token answer.
+const MAX_MANIFEST_BYTES: usize = 4 << 20;
+const MAX_TOKEN_BYTES: usize = 1 << 20;
+/// Redirects followed for one request (a blob goes to a CDN, once or twice).
+const MAX_REDIRECTS: usize = 5;
+
+fn is_local(host: &str) -> bool {
+    host == "localhost" || host == "127.0.0.1"
+}
+
 /// Plain HTTP only to this machine, as Docker treats a local registry.
 fn base(r: &Reference) -> String {
     let host = r.registry.split(':').next().unwrap_or("");
-    let local = host == "localhost" || host == "127.0.0.1";
     format!(
         "{}://{}/v2/{}",
-        if local { "http" } else { "https" },
+        if is_local(host) { "http" } else { "https" },
         r.registry,
         r.repository
     )
+}
+
+/// Whether the node may go to `url` for a registry: over https, or plain HTTP to this machine
+/// only for a local registry (`local`, itself over plain HTTP). A registry's token realm and
+/// its redirects are where it says, not where the reference names: a public one must not send
+/// the node, root, to a plain-HTTP service of its own host or network.
+fn may_go(url: &reqwest::Url, local: bool) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => local && url.host_str().is_some_and(is_local),
+        _ => false,
+    }
+}
+
+/// Reads the body, at most `max` bytes: a larger one is refused while it is read, not once
+/// it is all in memory.
+async fn read_bounded(
+    mut res: reqwest::Response,
+    max: usize,
+    what: &str,
+) -> std::result::Result<Vec<u8>, Why> {
+    if res.content_length().is_some_and(|n| n > max as u64) {
+        return Err(Why::Answer(format!("{what} is too large")));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|e| Why::Dropped(e.to_string()))? {
+        if out.len() + chunk.len() > max {
+            return Err(Why::Answer(format!("{what} is too large")));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 // ---- the registry ----------------------------------------------------------
@@ -98,22 +139,65 @@ impl Why {
     }
 }
 
+/// Registries kept between requests (a resolve and the fetch after it), by their base: their
+/// connections, and the token they were given.
+static KEPT: std::sync::Mutex<Vec<Registry>> = std::sync::Mutex::new(Vec::new());
+const KEPT_MAX: usize = 4;
+
 pub(super) struct Registry {
     http: reqwest::Client,
     base: String,
+    /// A local registry, over plain HTTP.
+    local: bool,
     bearer: Option<String>,
 }
 
 impl Registry {
     pub(super) fn new(r: &Reference) -> Result<Self> {
+        let base = base(r);
+        let local = base.starts_with("http://");
+        // Redirects (a blob to a CDN) only where the node may go; reqwest drops the token on
+        // the way to another host.
+        let redirects = reqwest::redirect::Policy::custom(move |a| {
+            // previous() holds the first URL too.
+            if a.previous().len() > MAX_REDIRECTS {
+                a.error("too many redirects")
+            } else if !may_go(a.url(), local) {
+                a.error("a redirect to where the node does not go")
+            } else {
+                a.follow()
+            }
+        });
         Ok(Self {
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(15))
+                .redirect(redirects)
                 .build()
                 .map_err(internal)?,
-            base: base(r),
+            base,
+            local,
             bearer: None,
         })
+    }
+
+    /// One kept for `r`'s registry and repository, else a new one.
+    pub(super) fn reuse(r: &Reference) -> Result<Self> {
+        let want = base(r);
+        let mut kept = KEPT.lock().unwrap();
+        match kept.iter().position(|k| k.base == want) {
+            Some(i) => Ok(kept.remove(i)),
+            None => Self::new(r),
+        }
+    }
+
+    /// Keeps it for the next request to the same registry and repository.
+    pub(super) fn keep(self) {
+        let mut kept = KEPT.lock().unwrap();
+        kept.retain(|k| k.base != self.base);
+        kept.push(self);
+        if kept.len() > KEPT_MAX {
+            kept.remove(0);
+        }
     }
 
     /// A GET that takes the anonymous token a public registry asks for.
@@ -140,6 +224,14 @@ impl Registry {
                     "{url} needs a login, and private registries are not supported"
                 )));
             };
+            let realm = reqwest::Url::parse(&realm)
+                .ok()
+                .filter(|r| may_go(r, self.local))
+                .ok_or_else(|| {
+                    Why::Answer(format!(
+                        "{url}: the token realm {realm:?} is not over https"
+                    ))
+                })?;
             let mut q = Vec::new();
             for key in ["service", "scope"] {
                 if let Some(v) = challenge(&header, key) {
@@ -155,7 +247,7 @@ impl Registry {
             }
             let got = self
                 .http
-                .get(&realm)
+                .get(realm)
                 .query(&q)
                 .send()
                 .await
@@ -166,7 +258,9 @@ impl Registry {
                     got.status()
                 )));
             }
-            let t: Token = got.json().await.map_err(dropped)?;
+            let body = read_bounded(got, MAX_TOKEN_BYTES, "the token answer").await?;
+            let t: Token = serde_json::from_slice(&body)
+                .map_err(|e| Why::Answer(format!("reading the token answer: {e}")))?;
             let token = if t.token.is_empty() {
                 t.access_token
             } else {
@@ -239,12 +333,9 @@ impl Registry {
         reference: &str,
     ) -> std::result::Result<(Vec<u8>, String), Why> {
         let res = self.get(&format!("manifests/{reference}")).await?;
-        let bytes = res.bytes().await.map_err(|e| Why::Dropped(e.to_string()))?;
-        if bytes.len() > 4 << 20 {
-            return Err(Why::Answer("the manifest is too large".into()));
-        }
+        let bytes = read_bounded(res, MAX_MANIFEST_BYTES, "the manifest").await?;
         let digest = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
-        Ok((bytes.to_vec(), digest))
+        Ok((bytes, digest))
     }
 
     /// Into `to`, refused unless it hashes to its digest: a blob is named by
@@ -275,13 +366,15 @@ impl Registry {
         to: &Path,
         seen: &mut (dyn FnMut(u64) + Send),
     ) -> std::result::Result<(), Why> {
-        use std::io::Write;
+        use tokio::io::AsyncWriteExt;
         let Some(want) = digest.strip_prefix("sha256:") else {
             return Err(Why::Answer(format!("unsupported digest {digest}")));
         };
         let mut res = self.get(&format!("blobs/{digest}")).await?;
         let io = |e: std::io::Error| Why::Dropped(format!("writing {}: {e}", to.display()));
-        let mut file = std::io::BufWriter::new(std::fs::File::create(to).map_err(io)?);
+        // Written through tokio's blocking pool, not on this async thread.
+        let file = tokio::fs::File::create(to).await.map_err(io)?;
+        let mut file = tokio::io::BufWriter::with_capacity(1 << 20, file);
         let mut sha = Sha256::new();
         let mut size = 0u64;
         while let Some(chunk) = res.chunk().await.map_err(|e| Why::Dropped(e.to_string()))? {
@@ -293,10 +386,10 @@ impl Registry {
                 )));
             }
             sha.update(&chunk);
-            file.write_all(&chunk).map_err(io)?;
+            file.write_all(&chunk).await.map_err(io)?;
             seen(chunk.len() as u64);
         }
-        file.flush().map_err(io)?;
+        file.flush().await.map_err(io)?;
         if hex::encode(sha.finalize()) != want {
             // A proxy on the way may have broken it: worth another try.
             return Err(Why::Dropped(format!(
@@ -333,5 +426,68 @@ mod tests {
         assert!(base(&r).starts_with("http://"));
         assert!(Reference::parse("a/../b").is_none());
         assert!(Reference::parse("").is_none());
+    }
+
+    #[test]
+    fn realms_and_redirects_go_over_https_or_to_a_local_registry() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        assert!(may_go(&u("https://auth.docker.io/token"), false));
+        assert!(!may_go(&u("http://auth.docker.io/token"), false));
+        assert!(!may_go(&u("http://127.0.0.1:9000/token"), false));
+        assert!(!may_go(&u("file:///etc/passwd"), false));
+        assert!(may_go(&u("http://127.0.0.1:5001/token"), true));
+        assert!(!may_go(&u("http://10.0.0.1/token"), true));
+    }
+
+    /// Serves one answer to each connection: `status`, the headers and the body.
+    async fn serve(answers: Vec<(u16, String, Vec<u8>)>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            for (status, headers, body) in answers {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+            }
+        });
+        format!("{at}")
+    }
+
+    #[tokio::test]
+    async fn an_overlong_manifest_is_refused() {
+        let at = serve(vec![(
+            200,
+            String::new(),
+            vec![b' '; MAX_MANIFEST_BYTES + 1],
+        )])
+        .await;
+        let mut reg = Registry::new(&Reference::parse(&format!("{at}/x")).unwrap()).unwrap();
+        let Err(Why::Answer(m)) = reg.manifest_bytes("latest").await else {
+            panic!("an overlong manifest was taken");
+        };
+        assert!(m.contains("too large"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn a_realm_that_is_not_https_is_not_asked() {
+        // A local registry may name a local realm, never one elsewhere over plain HTTP.
+        let at = serve(vec![(
+            401,
+            "WWW-Authenticate: Bearer realm=\"http://10.0.0.1/token\"\r\n".into(),
+            vec![],
+        )])
+        .await;
+        let mut reg = Registry::new(&Reference::parse(&format!("{at}/x")).unwrap()).unwrap();
+        let Err(Why::Answer(m)) = reg.manifest_bytes("latest").await else {
+            panic!("the realm was asked");
+        };
+        assert!(m.contains("not over https"), "{m}");
     }
 }

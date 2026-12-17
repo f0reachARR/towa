@@ -3,15 +3,14 @@
 //! `api` is adapted from sandstorm `crates/sandstorm-core/src/node/firecracker.rs`
 //! (commit f9b5a4f, Apache-2.0; see NOTICE).
 
-use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
 use towa_node_proto::v1::MachineSpec;
 
 use super::Firecracker;
+use crate::runtime::beneath::Socket;
 use crate::runtime::disk::internal;
 use crate::runtime::{MIB, Result};
 
@@ -51,20 +50,22 @@ impl SnapshotType {
 
 /// One call to Firecracker's API over its Unix socket. Any status outside
 /// 2xx is an error carrying Firecracker's own message.
-pub(super) async fn api(sock: &Path, method: &str, path: &str, body: &Value) -> Result<String> {
+pub(super) async fn api(sock: &Socket, method: &str, path: &str, body: &Value) -> Result<String> {
     api_within(sock, method, path, body, Duration::from_secs(10)).await
 }
 
 /// `api` with its own deadline (writing a snapshot takes long).
 pub(super) async fn api_within(
-    sock: &Path,
+    sock: &Socket,
     method: &str,
     path: &str,
     body: &Value,
     within: Duration,
 ) -> Result<String> {
     let call = async {
-        let mut s = UnixStream::connect(sock)
+        // Not through a link the VM's user put in its jail.
+        let mut s = sock
+            .connect()
             .await
             .map_err(|e| internal(format!("connecting to {}: {e}", sock.display())))?;
         // Firecracker refuses a GET with a body.
@@ -145,22 +146,9 @@ pub(super) async fn api_within(
 }
 
 impl Firecracker {
-    /// What Firecracker says of its VM (`Running`, `Paused`, `Not started`), if it answers.
-    pub(super) async fn vm_state(&self, jail: &str) -> Option<String> {
-        let info = tokio::time::timeout(
-            Duration::from_secs(2),
-            api(&self.sock(jail), "GET", "/", &json!({})),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        let v: Value = serde_json::from_str(&info).ok()?;
-        v["state"].as_str().map(str::to_owned)
-    }
-
     pub(super) async fn configure_and_boot(
         &self,
-        sock: &Path,
+        sock: &Socket,
         spec: &MachineSpec,
         net: bool,
     ) -> Result<()> {

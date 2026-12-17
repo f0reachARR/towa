@@ -10,21 +10,9 @@ use towa_node_proto::v1::{ErrorKind, MachineSpec};
 use super::{Gvisor, RUNSC_DEADLINE, SENTRY_OVERHEAD_MIB, SLOT_KIND};
 use crate::runtime::console;
 use crate::runtime::disk::{self, internal, run_within, unmount};
-use crate::runtime::thin;
 use crate::runtime::{Failure, MIB, Result};
 
 impl Gvisor {
-    /// The processes in the sandbox's cgroup: the Sentry and the gofer. A
-    /// cgroup that is not there has none; any other failure to read it is
-    /// an error, never "none" (which would tear down a live sandbox).
-    pub(super) fn processes(&self, sandbox: &str) -> Result<Vec<i32>> {
-        match std::fs::read_to_string(self.cgroup(sandbox).join("cgroup.procs")) {
-            Ok(s) => Ok(s.lines().filter_map(|l| l.trim().parse().ok()).collect()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
-            Err(e) => Err(internal(format!("reading {sandbox}'s processes: {e}"))),
-        }
-    }
-
     fn runsc_args<'a>(&'a self, root: &'a str, rest: &[&'a str]) -> Vec<&'a str> {
         let mut a = vec![
             "--root",
@@ -60,7 +48,7 @@ impl Gvisor {
             return Ok(None);
         };
         let sandbox = self.sandbox_id(slot);
-        if self.processes(&sandbox)?.is_empty() {
+        if !self.cgroup(&sandbox).populated()? {
             return Ok(None);
         }
         let state = self
@@ -82,7 +70,8 @@ impl Gvisor {
         use std::os::unix::fs::MetadataExt;
         let ns = |p: &str| std::fs::metadata(p).map(|m| (m.dev(), m.ino()));
         let host = ns("/proc/1/ns/net").map_err(|e| internal(format!("the host's netns: {e}")))?;
-        let pids = self.processes(sandbox)?;
+        // The Sentry and the gofer.
+        let pids = self.cgroup(sandbox).procs()?;
         let unhealthy = |m: String| Failure::retry(ErrorKind::NodeUnhealthy, m);
         // Fails closed: a process whose netns cannot be read counts against
         // the sandbox unless it is gone, and at least one must be checked.
@@ -198,31 +187,21 @@ impl Gvisor {
         // Room for the Sentry and the gofer above the guest's memory, which
         // the Sentry has read from the limit at its start.
         let res = spec.resources.unwrap_or_default();
+        let cg = self.cgroup(sandbox);
         std::fs::write(
-            self.cgroup(sandbox).join("memory.max"),
+            cg.path().join("memory.max"),
             (res.memory_bytes + SENTRY_OVERHEAD_MIB * MIB).to_string(),
         )
         .map_err(|e| internal(format!("raising {sandbox}'s memory ceiling: {e}")))?;
         // No host swap beyond the ceiling (a kernel without swap has no
         // such file, and nothing to limit).
-        match std::fs::write(self.cgroup(sandbox).join("memory.swap.max"), "0") {
+        match std::fs::write(cg.path().join("memory.swap.max"), "0") {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(internal(format!("limiting {sandbox}'s swap: {e}")));
             }
             _ => {}
         }
         Ok(())
-    }
-
-    pub(super) async fn wait_empty(&self, sandbox: &str, within: Duration) -> bool {
-        let deadline = tokio::time::Instant::now() + within;
-        while tokio::time::Instant::now() < deadline {
-            if self.processes(sandbox).is_ok_and(|p| p.is_empty()) {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        self.processes(sandbox).is_ok_and(|p| p.is_empty())
     }
 
     /// Runs the sandbox made by `make_sandbox` (with `image`, restored from it), checks it is
@@ -246,9 +225,7 @@ impl Gvisor {
     /// Kills and tears down what a failed `what` (start, restore) left of the machine; if that
     /// fails too, the failure is only logged.
     pub(super) async fn clean_up_failed(&self, id: &str, slot: u64, what: crate::runtime::Attempt) {
-        if let Err(t) = self.kill_and_teardown(id, slot).await {
-            tracing::warn!(machine = %id, error = %t.detail.message, "cleaning up a failed {what}");
-        }
+        what.warn_if_failed(id, self.kill_and_teardown(id, slot).await);
     }
 
     /// Kills whatever the sandbox has left and removes the rest: runsc's
@@ -256,11 +233,10 @@ impl Gvisor {
     pub(super) async fn kill_and_teardown(&self, id: &str, slot: u64) -> Result<()> {
         let sandbox = self.sandbox_id(slot);
         let cg = self.cgroup(&sandbox);
-        if !self.processes(&sandbox)?.is_empty() {
+        if cg.populated()? {
             // Works on a stopped (SIGSTOP) sandbox too, where runsc hangs.
-            std::fs::write(cg.join("cgroup.kill"), "1")
-                .map_err(|e| internal(format!("killing {sandbox}: {e}")))?;
-            if !self.wait_empty(&sandbox, Duration::from_secs(5)).await {
+            cg.kill()?;
+            if !cg.wait_empty(Duration::from_secs(5)).await {
                 return Err(internal(format!("{sandbox} survived cgroup.kill")));
             }
         }
@@ -289,13 +265,6 @@ impl Gvisor {
         rm(dir.join("rootfs"), false)?;
         rm(dir.clone(), false)?;
         crate::runtime::net::detach(&sandbox).await?;
-        if cg.exists() {
-            std::fs::remove_dir(&cg)
-                .map_err(|e| internal(format!("removing {}: {e}", cg.display())))?;
-        }
-        if let Some((thin_id, _)) = self.pool.volume(&thin::machine_owner(id))? {
-            self.pool.deactivate(thin_id).await?;
-        }
-        disk::release_slot(&self.store, SLOT_KIND, slot)
+        disk::release_machine(&self.pool, &self.store, (SLOT_KIND, slot), id, &cg).await
     }
 }

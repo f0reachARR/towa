@@ -1,5 +1,6 @@
-//! Images from OCI registries (ADR 4): pull the manifest and the layers,
-//! unpack them into a directory, and make an ext4 file of it.
+//! Images from OCI registries (ADR 4): pull the manifest and the layers and
+//! unpack them into a directory, of which an ext4 is made on the image's thin
+//! volume (`ext4`, called by `thin_images`).
 //!
 //! **An image is not trusted.** Layers are unpacked by root, so `tar` is not
 //! used: it guards an archive against itself, not against the layer before.
@@ -10,7 +11,7 @@
 //!
 //! Extended attributes in the layers (PAX `SCHILY.xattr.*`, which is how file
 //! capabilities travel) are set on the files and carried into the ext4 by
-//! `mkfs.ext4 -d`.
+//! `cp --preserve=xattr` into the mounted filesystem (see `ext4`).
 //!
 //! Adapted from sandstorm `crates/sandstorm-core/src/node/images.rs`
 //! (commit f9b5a4f, Apache-2.0; see NOTICE): `Reference`, the registry
@@ -23,14 +24,13 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use towa_node_proto::v1::{ErrorKind, OciSource};
 
-use super::thin_images::{Fetch, Fetched, Resolved};
+use super::thin_images::{Fetch, Fetched, Made, Resolved};
 use super::{Failure, Result};
 
-mod ext4;
+pub(crate) mod ext4;
 mod registry;
 mod unpack;
 
-use ext4::make_ext4;
 use registry::{Blob, ConfigFile, Registry};
 pub use unpack::Budget;
 use unpack::unpack;
@@ -54,7 +54,8 @@ const MAX_ENTRIES: u64 = 5_000_000;
 /// ([`Resolved::key`]). Raise it when the same layers would make a different file (how they
 /// are unpacked, `EXT4_ROOM`, how `make_ext4` runs): an image made the old way is then not
 /// shared with new imports.
-const BUILD: u32 = 1;
+/// 2: checked by e2fsck once made (disks of it grow without a check). 3: made on the volume.
+const BUILD: u32 = 3;
 /// Progress is reported at most this often.
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
@@ -115,8 +116,11 @@ impl Fetch for Oci {
     /// access to this one's layers.
     async fn resolve(&self, source: &OciSource) -> Result<Option<Resolved>> {
         let (r, platform) = parse(source)?;
-        let mut reg = Registry::new(&r)?;
-        let (_, digest) = reg.manifest(&r.reference, &platform).await?;
+        let mut reg = Registry::reuse(&r)?;
+        let found = reg.manifest(&r.reference, &platform).await;
+        // For the fetch that follows: its connections and its token.
+        reg.keep();
+        let (_, digest) = found?;
         Ok(Some(Resolved {
             key: format!(
                 "oci/{BUILD}/{platform}/{}/{}@{digest}",
@@ -134,7 +138,7 @@ impl Fetch for Oci {
         progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<Fetched> {
         let (r, platform) = parse(source)?;
-        let mut reg = Registry::new(&r)?;
+        let mut reg = Registry::reuse(&r)?;
         let (manifest, digest) = reg
             .manifest(pinned.unwrap_or(&r.reference), &platform)
             .await?;
@@ -167,32 +171,22 @@ impl Fetch for Oci {
         std::fs::set_permissions(work, std::fs::Permissions::from_mode(0o700)).map_err(internal)?;
         let rootfs = dir.join("rootfs");
         std::fs::create_dir(&rootfs).map_err(internal)?;
-        let ext4 = work.join(format!(
-            "{}.ext4",
-            dir.file_name().unwrap().to_string_lossy()
-        ));
         let result = async {
             let user = read_config(&mut reg, &config, &dir, &platform).await?;
             pull_layers(&mut reg, &manifest.layers, &dir, &rootfs, total, progress).await?;
             progress(total, total);
-            let (root, to) = (rootfs.clone(), ext4.clone());
-            tokio::task::spawn_blocking(move || make_ext4(&root, &to))
-                .await
-                .map_err(internal)?
-                .map_err(internal)?;
             Ok::<_, Failure>(user)
         }
         .await;
-        let _ = std::fs::remove_dir_all(&dir);
+        reg.keep();
         match result {
             Ok(user) => Ok(Fetched {
-                ext4,
+                made: Made::Tree { rootfs, dir },
                 digest,
                 user,
-                temporary: true,
             }),
             Err(e) => {
-                let _ = std::fs::remove_file(&ext4);
+                let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
                 Err(e)
             }
         }
