@@ -111,6 +111,17 @@ async fn tokens_narrow_delegate_and_die_with_their_parent() {
         let bob = auth::create_principal(&mut tx, "bob", auth::PrincipalKind::Human, false)
             .await
             .unwrap();
+        let agent = auth::create_principal(&mut tx, "helper", auth::PrincipalKind::Agent, false)
+            .await
+            .unwrap();
+        let gone = auth::create_principal(&mut tx, "old-bot", auth::PrincipalKind::Service, false)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE principals SET disabled = 1 WHERE id = $1")
+            .bind(&gone)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
         let to_service = issue(
             &db,
@@ -125,7 +136,12 @@ async fn tokens_narrow_delegate_and_die_with_their_parent() {
         .unwrap();
         let d = authenticate(&db, &to_service).await.unwrap();
         assert_eq!(d.holder, svc, "{name}");
-        for who in [bob.as_str(), "prn_aaaaaaaaaaaaaaaaaaaa"] {
+        for who in [
+            bob.as_str(),
+            agent.as_str(),
+            gone.as_str(),
+            "prn_aaaaaaaaaaaaaaaaaaaa",
+        ] {
             let e = issue(
                 &db,
                 &narrow,

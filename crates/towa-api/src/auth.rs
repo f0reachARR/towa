@@ -457,7 +457,8 @@ pub async fn issue(tx: &mut Tx<'_>, caller: &Caller, spec: TokenSpec) -> ApiResu
     let holder = spec.holder.unwrap_or_else(|| caller.holder.clone());
     if holder != caller.holder {
         // Another principal is named the holder (and so in the events): any by an operator,
-        // a service only by anyone else (a user delegating to an agent, never to a person).
+        // a service only by anyone else (a user delegating to a service; to a person or a
+        // principal of kind agent, never).
         // Refused alike whether the principal is missing or of another kind, so that no one
         // learns which principals exist.
         if !caller.is_operator() {
