@@ -24,9 +24,9 @@ use crate::db::{Counter, Db, flag, now_ms};
 /// The key of `event_prune_marks` for the events of no project (no project's ID is empty).
 pub const NO_PROJECT: &str = "";
 
-/// Beyond this many projects, a reader's marks are picked here from all of them rather than by
-/// the database.
-const MAX_BINDS: usize = 1000;
+/// Beyond this many values to bind (projects, or machines in a line), rows are picked here from
+/// all of them rather than by the database (crate::api::events too).
+pub(crate) const MAX_BINDS: usize = 1000;
 
 /// Rows deleted per transaction.
 pub const BATCH: i64 = 1000;

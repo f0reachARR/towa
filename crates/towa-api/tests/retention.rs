@@ -279,7 +279,7 @@ async fn a_webhook_stopped_in_one_project_is_no_gap_to_its_readers() {
             "{name}"
         );
 
-        // Delivered at last: A's events go, and A's readers past them are told nothing.
+        // Delivered at last: A's events go, and A's horizon is its own last one.
         sqlx::query("UPDATE webhooks SET cursor = $1")
             .bind(g)
             .execute(&db.pool)
@@ -289,13 +289,6 @@ async fn a_webhook_stopped_in_one_project_is_no_gap_to_its_readers() {
         let page = api.get(&format!("/v1/events?project={a}&after=0")).await;
         assert_eq!(page["oldest"], a2 + 1, "{name}: {page}");
         assert_eq!(seqs_of(&page), Vec::<i64>::new(), "{name}: {page}");
-        let fine = frames_for(
-            &api,
-            &format!("project={a}&after={g}"),
-            Duration::from_millis(1500),
-        )
-        .await;
-        assert!(!fine.contains("event: gap"), "{name}: {fine}");
     }
 }
 

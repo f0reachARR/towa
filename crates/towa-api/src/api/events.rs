@@ -18,7 +18,7 @@ use crate::auth::{Caller, Scope, still_valid};
 use crate::db::Db;
 use crate::error::{ApiError, ApiResult};
 use crate::events::{Event, EventKind, from_row};
-use crate::retention::{head, oldest_event};
+use crate::retention::{MAX_BINDS, head, oldest_event};
 use sqlx::Row;
 
 pub fn routes() -> Router<AppState> {
@@ -124,10 +124,6 @@ impl Filter {
         lineage.contains(&e.subject)
     }
 }
-
-/// Beyond this many machines in a line, or projects, the events are picked here from the
-/// whole log rather than by the database.
-const MAX_BINDS: usize = 1000;
 
 /// The query for the next events the filter may allow after the cursor (`$1`), and the values
 /// of its other placeholders: the database picks the caller's projects (and the events of no
