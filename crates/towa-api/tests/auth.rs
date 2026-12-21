@@ -101,15 +101,31 @@ async fn tokens_narrow_delegate_and_die_with_their_parent() {
             Some(set(&["prj_a"]))
         );
 
-        // Delegation: a service holds the admin's narrowed authority. Only an operator's token
-        // names another holder (S28), and a narrowed one is none (S24); asked of a principal
-        // that is not there, it answers the same.
+        // Delegation: a service holds the admin's narrowed authority. Any token names a
+        // service the holder; only an operator's names anyone else (S28), and a narrowed one is
+        // none (S24); asked of a principal that is not there, it answers the same.
         let mut tx = db.begin().await.unwrap();
         let svc = auth::create_principal(&mut tx, "slack-bot", auth::PrincipalKind::Service, false)
             .await
             .unwrap();
+        let bob = auth::create_principal(&mut tx, "bob", auth::PrincipalKind::Human, false)
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
-        for who in [svc.as_str(), "prn_aaaaaaaaaaaaaaaaaaaa"] {
+        let to_service = issue(
+            &db,
+            &narrow,
+            TokenSpec {
+                scopes: scopes(&["machines:read"]),
+                holder: Some(svc.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let d = authenticate(&db, &to_service).await.unwrap();
+        assert_eq!(d.holder, svc, "{name}");
+        for who in [bob.as_str(), "prn_aaaaaaaaaaaaaaaaaaaa"] {
             let e = issue(
                 &db,
                 &narrow,
@@ -139,7 +155,7 @@ async fn tokens_narrow_delegate_and_die_with_their_parent() {
             &operator_narrow,
             TokenSpec {
                 scopes: scopes(&["machines:read"]),
-                holder: Some(svc.clone()),
+                holder: Some(bob.clone()),
                 ..Default::default()
             },
         )

@@ -361,8 +361,16 @@ async fn personal_machines_are_their_principals_and_shared_ones_their_lists() {
             .as_str()
             .unwrap()
             .to_owned();
-        // Only an operator names another holder (S28): alice's delegation is one made before,
-        // written here straight into her narrowed token.
+        // A user names a service the holder (S28); a person, never.
+        let (st, d) = call(
+            &t.api,
+            alice,
+            Method::POST,
+            "/v1/tokens",
+            Some(json!({"scopes": ["machines:read"], "holder": t.bob.id})),
+        )
+        .await;
+        assert_eq!(st, 403, "{name}: alice names bob: {d}");
         let (st, d) = call(
             &t.api,
             alice,
@@ -371,22 +379,7 @@ async fn personal_machines_are_their_principals_and_shared_ones_their_lists() {
             Some(json!({"scopes": ["machines:read", "machines:exec"], "holder": svc})),
         )
         .await;
-        assert_eq!(st, 403, "{name}: {d}");
-        let (st, d) = call(
-            &t.api,
-            alice,
-            Method::POST,
-            "/v1/tokens",
-            Some(json!({"scopes": ["machines:read", "machines:exec"]})),
-        )
-        .await;
         assert_eq!(st, 201, "{name}: {d}");
-        sqlx::query("UPDATE tokens SET holder = $1 WHERE id = $2")
-            .bind(&svc)
-            .bind(d["id"].as_str().unwrap())
-            .execute(&t.api.db.pool)
-            .await
-            .unwrap();
         let delegated = d["token"].as_str().unwrap().to_owned();
         assert_eq!(t.exec(&delegated, &a1).await, 200, "{name}: the bot in a-1");
 
