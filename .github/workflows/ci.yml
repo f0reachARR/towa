@@ -1,0 +1,85 @@
+# What needs no KVM: lint, the tests on SQLite and PostgreSQL, proto compatibility, and the
+# OpenAPI document against the routes. The KVM tests run from a developer's machine
+# (scripts/fc-test.sh, scripts/e2e-test.sh).
+#
+# The secret KANATA_DEPLOY_KEY is a read-only deploy key of f0reachARR/kanata, which is private:
+# towa-api takes kanata-policy from it.
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: lint
+            run: scripts/lint.sh
+          - name: test
+            run: scripts/pg.sh up && cargo test --locked --workspace
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Access to kanata
+        env:
+          KANATA_DEPLOY_KEY: ${{ secrets.KANATA_DEPLOY_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -n "$KANATA_DEPLOY_KEY" ] || { echo "::error::the secret KANATA_DEPLOY_KEY is not set"; exit 1; }
+          install -d -m 0700 ~/.ssh
+          (umask 077; printf '%s\n' "$KANATA_DEPLOY_KEY" > ~/.ssh/kanata)
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > ~/.ssh/known_hosts
+          git config --global core.sshCommand "ssh -i ~/.ssh/kanata -o IdentitiesOnly=yes"
+          git config --global url."ssh://git@github.com/f0reachARR/kanata".insteadOf \
+            https://github.com/f0reachARR/kanata
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ matrix.name }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: ${{ matrix.name }}-
+      - name: ${{ matrix.name }}
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+        run: |
+          rustup toolchain install
+          ${{ matrix.run }}
+
+  interfaces:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: OpenAPI against the routes
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y --no-install-recommends python3-yaml
+          python3 scripts/check-openapi.py
+      - name: proto compatibility
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # A push that made the branch or rewrote it has no commit to compare with here.
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || BASE=$(git rev-parse HEAD^)
+          scripts/proto-check.sh "$BASE"

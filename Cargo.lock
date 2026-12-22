@@ -1376,6 +1376,7 @@ dependencies = [
 [[package]]
 name = "kanata-policy"
 version = "0.1.0"
+source = "git+https://github.com/f0reachARR/kanata?rev=c0cb2b72e601a880985905a2436e3257e79df80f#c0cb2b72e601a880985905a2436e3257e79df80f"
 dependencies = [
  "base64 0.23.1",
  "ipnet",

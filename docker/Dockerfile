@@ -38,8 +38,9 @@ RUN rustup toolchain install && rustc --version
 
 # ---- towa and kanata ------------------------------------------------------------------------
 FROM rust AS build
-# towa-api uses kanata-policy by path (../../../kanata from crates/towa-api): the same layout.
-# Only kanata's sources: its target/ is not part of the context.
+# Only kanata's sources: its target/ is not part of the context. towa-api's kanata-policy comes
+# from them too, in place of the commit that Cargo.toml names: kanata's repository is private,
+# and the build has no credentials for it. The checkout should be at that commit.
 COPY --from=kanata Cargo.toml Cargo.lock rust-toolchain.toml /src/kanata/
 COPY --from=kanata crates /src/kanata/crates
 COPY --from=kanata proto /src/kanata/proto
@@ -47,6 +48,10 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml /src/towa/
 COPY crates /src/towa/crates
 COPY proto /src/towa/proto
 COPY images/guest/initramfs /src/towa/images/guest/initramfs
+RUN set -eu; mkdir -p /src/towa/.cargo; \
+    printf '%s\n' '[patch."https://github.com/f0reachARR/kanata"]' \
+        'kanata-policy = { path = "/src/kanata/crates/kanata-policy" }' > /src/towa/.cargo/config.toml; \
+    sed -i '/^source = "git+https:\/\/github.com\/f0reachARR\/kanata/d' /src/towa/Cargo.lock
 RUN --mount=type=cache,id=towa-docker-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=towa-docker-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=towa-docker-target,target=/src/towa/target \

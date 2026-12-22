@@ -22,8 +22,8 @@ ring = "0.17.14"
 # too, and rustls then cannot choose by itself).
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
 # kanata's validation, the same version as the nodes' kanata (docs/design/egress.md, "検証"):
-# the towa-1e branch of the kanata checkout beside this one, not pushed yet.
-kanata-policy = { path = "../../../kanata/crates/kanata-policy" }
+# a commit of its towa-1e branch. The repository is private: git needs access to it.
+kanata-policy = { git = "https://github.com/f0reachARR/kanata", rev = "c0cb2b72e601a880985905a2436e3257e79df80f" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"

@@ -33,7 +33,9 @@ device-mapper とループデバイスは、名前空間で分かれていませ
 
 ## ビルド
 
-kanata のチェックアウトを、名前つきのビルドコンテキスト `kanata` で渡します（towa-api は kanata-policy をパスで参照します）。
+kanata のチェックアウトを、名前つきのビルドコンテキスト `kanata` で渡します。
+kanata の本体と、towa-api が使う kanata-policy を、どちらもここからビルドします（kanata のリポジトリは非公開で、ビルドの中からは取得できないため）。
+チェックアウトは、`crates/towa-api/Cargo.toml` の `rev` と同じコミットにします。
 
 ```sh
 docker buildx build --build-context kanata=../kanata -f docker/Dockerfile -t towa:dev .
