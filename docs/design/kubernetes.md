@@ -15,13 +15,13 @@
 
 マシンを Pod にする形（KubeVirt、Kata Containers、agent-sandbox）は取らない。
 マシンの状態の持ち主が二か所になるためである。
-agent-sandbox は、suspend で Pod を消し、メモリの状態は GKE の Pod snapshots のような別の仕組みがなければ残らない。
+agent-sandbox は、suspend で Pod を消し、メモリの状態は GKE の Pod snapshots のような別の仕組みがなければ残らない（<https://github.com/kubernetes-sigs/agent-sandbox> の Go のクライアントの README）。
 
 ## 共通の前提
 
 - **TLS**：今の towa-api と towa-node は、ループバック以外で待ち受けない。
 - **ノードの認証**：towa-broker は、問い合わせたノードを確かめない。ノードが複数になると、侵害された一台が、別のノードのマシンに結びついた Credential の値を引ける。証明書のノードと、マシンを置いたノードを照らし合わせる。
-- **接続の向き**：今は towa-api からノードにつなぐ。NAT の内側にノードを置くなら、ノードから towa-api につなぐ形が要る。
+- **接続の向き**：今は towa-api からノードにつなぐ。別のホストに置く段階で、ノードから towa-api につなぐ形に替える（2026-12-22 に決定）。端末や exec の中継の形は決めていない。
 - **towa-api は一つだけ**：制御ループに担当の取り合いがないので、Deployment は `replicas: 1` と `Recreate` にする（[towa-api の設計](api.md)）。
 - **kanata の鍵**：assertion の署名鍵は全ノードで共通である（[ADR 2](../adr/0002-egress-identity.md)）。ノードごとに分けるなら、ADR 2 の決定を改める。
 
@@ -42,7 +42,7 @@ agent-sandbox は、suspend で Pod を消し、メモリの状態は GKE の Po
 
 ### 資源の会計
 
-マシンの cgroup を Pod の中に置くと、Pod を消したときにマシンも終わる。
+マシンの cgroup を Pod の中に置くと、Pod を消したときにマシンも終わると見ている（コンテナのランタイムが cgroup の中のプロセスを終わらせるため。まだ試していない）。
 外に置くと、スケジューラからメモリの使用が見えない。
 
 マシンを残すために外に置き、ノードを towa の専用にする。

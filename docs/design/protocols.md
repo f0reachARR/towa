@@ -12,6 +12,7 @@
 どちらも protobuf で定義し、gRPC（Rust では tonic）で話す。
 
 - ノードのプロトコルは、mTLS の上の gRPC にする。towa-node が待ち受け、towa-api が接続する。towa-node から towa-api への登録（段階 1c）は、別の小さな呼び出しにする。
+  2026-12-22 に、ノードを towa-api と別のホストに置く段階では、towa-node の側からつなぐ形に替えると決めた。つないだ後の呼び出しの向きと、データプレーンの中継の形は、そのときに設計する。
 - ゲストのプロトコルは、Firecracker では vsock、gVisor では Unix ソケットの上の gRPC にする（[ADR 4](../adr/0004-images.md)）。towa-guest-agent が待ち受け、towa-node が接続する。
 
 gRPC にするのは、二つのプロトコルで同じ道具（スキーマの互換の検査、ストリーム、期限、取り消し）を使え、exec の入出力のような双方向のストリームを自前の枠組みなしに書けるためである。

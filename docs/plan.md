@@ -92,7 +92,7 @@ SSH は上位層の一つのアプリとして、同じ API の PTY セッショ
 towa を構成する部品は次のとおりである。
 
 - **towa-api**：制御プレーン。望む状態と操作を DB に持ち、ノードの報告と突き合わせる制御ループを回す（[ADR 3](adr/0003-state-and-operations.md)）。アイドルでの suspend などの期限も DB に持ち、プロセスのタイマーには頼らない。kanata の設定の正もここに持つ。
-- **towa-node**：ノードのデーモン。VMM の API ソケットを直接握り、マシンごとの状態機械を Rust で持つ（起動をシェルスクリプトに任せない）。Firecracker と gVisor を同じデーモンが扱い、どちらを使うかはマシンのランタイムクラスで決める。運用者が宛先を towa-api に登録し、towa-api の側からつなぐ。towa-node は容量と状態を報告する（ノードの側からつなぐ形は、段階 4 で決める）。VM は towa-node の子にせず、再起動のあとは引き取る。
+- **towa-node**：ノードのデーモン。VMM の API ソケットを直接握り、マシンごとの状態機械を Rust で持つ（起動をシェルスクリプトに任せない）。Firecracker と gVisor を同じデーモンが扱い、どちらを使うかはマシンのランタイムクラスで決める。運用者が宛先を towa-api に登録し、towa-api の側からつなぐ。towa-node は容量と状態を報告する。ノードを towa-api と別のホストに置く段階で、ノードの側からつなぐ形に替える（段階 4。2026-12-22 に決定）。VM は towa-node の子にせず、再起動のあとは引き取る。
 - **データプレーンの入口**：towa-node の中の、端末、exec のストリーム、ポートの転送の入口。上位層は towa-api が発行した短い期限のトークンで、ここに直接つなぐ。こうすると、towa-api を再起動しても端末は切れない。
 - **towa-guest-agent**：マシンの中で、exec、PTY セッション、ファイル、時刻合わせ、プレースホルダーの読み込み（kanata の `proxy.internal` から）を担う。PTY セッションの実体（PTY と出力のバッファ）はここが持ち、出力の位置を指定して再開できるようにする。Image に焼き込まず、Firecracker では initramfs、gVisor では版ごとの不変のパスの bind mount で渡す。towa-node とは vsock か Unix ソケットで話す。プレースホルダー、CA のバンドル、ファイルの形のプレースホルダーは `/run` の下に用意する（[ADR 4](adr/0004-images.md)）。
 - **towa-build**：ビルド用のマシン（Firecracker、Docker 入り）を作り、その中で Dockerfile を `docker build` して `docker export` し、tar を API で取り込んで Image にする。Docker のキャッシュは Project ごとの Volume に置く。
@@ -347,7 +347,7 @@ towa-broker と towa-mcp を先に作り、その上に、マシンの中のエ�
 
 #### 2h より後
 
-- GitHub 以外の device flow の相手（2026-12-11 に後に回した）。OAuth App に `scope` と追加のパラメーター（`audience` など）を足し、`verification_uri_complete` を利用者に渡す。client secret を要する相手（Google）は、運用者が秘密を預ける仕組みと合わせて考える。
+- GitHub 以外の device flow の相手（2026-12-11 に後に回した）。OAuth App に `scope` と追加のパラメーター（`audience` など）を足し、`verification_uri_complete` を利用者に渡す。client secret を要する相手（Google）は、運用者が秘密を預ける仕組みと合わせて考える。2026-12-22 に、内蔵のログインには足さず、外の broker で扱うことにした（下の「次に進める順」）。
 - assertion を受けたサービスが、マシンの egress の Principal を引ける API（使い手のサービスが決まるまで後に回す。スコープの届く範囲と返す内容は、その使い手に合わせて決める。2026-12-11 に決めた）。
 - 上位層のアプリとして、SSH の入口を別リポジトリで作る（当面は進めない）。
 
@@ -362,7 +362,8 @@ towa-broker と towa-mcp を先に作り、その上に、マシンの中のエ�
 4. **段階 3**：上位アプリで要ると分かったものから作る。
 
 このあいだのノードの置き場所は、一台のホストか、すべての部品を載せた一台の EC2 とする。
-ノードをまたぐ mTLS、接続の向き、Kubernetes への対応は、towa-api とノードを別のホストに置くときまで進めない。
+ノードをまたぐ mTLS、接続の向きの変更、Kubernetes への対応は、towa-api とノードを別のホストに置くときまで進めない。
+kanata の `towa-1e` ブランチが公開されたら、towa の参照を git のコミットの指定に替え、段階 1a で挙げた CI を作る。
 Project の中のサービス名（[案 A](design/services.md)、[案 B](design/services-kanata.md)）は保留し、試験用の DB は、データを入れた Image から各マシンに持たせる形を先に試す。
 
 ### 段階 3：資源を広げる
@@ -391,7 +392,7 @@ Project の中のサービス名（[案 A](design/services.md)、[案 B](design/
 段階 4 で作るもの：
 
 - 配置（指紋、容量、隔離の強さと同居させる相手の制約）。
-- ノードの登録と障害の判定。NAT の内側にノードを置くなら、ノードの側から towa-api につなぐ形にする。towa-api の中の一か所に閉じ込め、後から k8s の Node の状態を判定の材料に使えるようにする。
+- ノードの登録と障害の判定。ノードの側から towa-api につなぐ形にし、NAT の内側にもノードを置けるようにする（2026-12-22 に決定）。端末や exec は、towa-api を再起動しても切れないように、別の中継のプロセスを通す形を設計する。towa-api の中の一か所に閉じ込め、後から k8s の Node の状態を判定の材料に使えるようにする。
 - データプレーンの入口の振り分け（ノードの宛先の解決、ノードごとの TLS の証明書、外に公開するポート）。
 - Image を OCI のアーティファクトとしてレジストリに書き出し、ノードが取り込むこと。その Image を持つノードを配置の条件にすること。
 - ノードをまたいだ restore を、二台のノードで確かめる PoC。
