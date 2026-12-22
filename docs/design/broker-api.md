@@ -3,6 +3,10 @@
 マシンの中での OAuth のログイン（Claude Code の PKCE など）は、towa の外の broker が受け持つ。
 towa は、その broker が頼ってよい約束と、broker が呼ぶ gRPC の API を用意する。
 
+2026-12-22 に、マシンの外での GitHub のログイン（[段階 2g](logins.md)）も、外の broker に移すことを決めた（[ADR 6](../adr/0006-machine-authority-and-broker.md#改訂の記録)）。
+下の設計はマシンの中でのログインだけを扱っている。
+マシンごとではなく利用者ごとに持つログインに足りるかは、移すときに確かめる。
+
 ## 外に置く理由
 
 マシンの中でのログインで broker が行うのは、次のことである。

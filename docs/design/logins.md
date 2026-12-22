@@ -1,5 +1,8 @@
 # マシンの外でのログイン（段階 2g）
 
+> 2026-12-22 に、このログインを towa の外の broker に移すことを決めた（[ADR 6](../adr/0006-machine-authority-and-broker.md#改訂の記録)）。
+> 最初の上位アプリを作るまでは今の実装を使い、機能を足さない。
+
 利用者が GitHub に、マシンの外でログインし、マシンの中ではそのトークンを本物を持たずに使う。
 ログインには GitHub App の device flow を使い、towa-api が行う。
 得たトークンは Credential の値として towa-broker の鍵で封じて置き、期限の前に towa-api が更新する。

@@ -15,6 +15,9 @@ towa 自身はエージェントの段取り（どのエージェントに何を
 - [ADR 5：誰のために動いているかを egress に反映すること](adr/0005-principal-egress.md)
 - [egress の設定がマシンにどう効くか](design/egress-config.md)
 - [段階 0 の PoC の記録](design/poc/README.md)
+- [設計のレビューと判断（2026-12-22）](review/2026-12-22-design-review.md)
+- [ノードの容量の数え方（案）](design/capacity.md)
+- [Kubernetes に載せる方法（案）](design/kubernetes.md)
 
 ## 責務の線引き
 
@@ -89,7 +92,7 @@ SSH は上位層の一つのアプリとして、同じ API の PTY セッショ
 towa を構成する部品は次のとおりである。
 
 - **towa-api**：制御プレーン。望む状態と操作を DB に持ち、ノードの報告と突き合わせる制御ループを回す（[ADR 3](adr/0003-state-and-operations.md)）。アイドルでの suspend などの期限も DB に持ち、プロセスのタイマーには頼らない。kanata の設定の正もここに持つ。
-- **towa-node**：ノードのデーモン。VMM の API ソケットを直接握り、マシンごとの状態機械を Rust で持つ（起動をシェルスクリプトに任せない）。Firecracker と gVisor を同じデーモンが扱い、どちらを使うかはマシンのランタイムクラスで決める。towa-node の側から登録、ハートビート、容量の報告を送る。VM は towa-node の子にせず、再起動のあとは引き取る。
+- **towa-node**：ノードのデーモン。VMM の API ソケットを直接握り、マシンごとの状態機械を Rust で持つ（起動をシェルスクリプトに任せない）。Firecracker と gVisor を同じデーモンが扱い、どちらを使うかはマシンのランタイムクラスで決める。運用者が宛先を towa-api に登録し、towa-api の側からつなぐ。towa-node は容量と状態を報告する（ノードの側からつなぐ形は、段階 4 で決める）。VM は towa-node の子にせず、再起動のあとは引き取る。
 - **データプレーンの入口**：towa-node の中の、端末、exec のストリーム、ポートの転送の入口。上位層は towa-api が発行した短い期限のトークンで、ここに直接つなぐ。こうすると、towa-api を再起動しても端末は切れない。
 - **towa-guest-agent**：マシンの中で、exec、PTY セッション、ファイル、時刻合わせ、プレースホルダーの読み込み（kanata の `proxy.internal` から）を担う。PTY セッションの実体（PTY と出力のバッファ）はここが持ち、出力の位置を指定して再開できるようにする。Image に焼き込まず、Firecracker では initramfs、gVisor では版ごとの不変のパスの bind mount で渡す。towa-node とは vsock か Unix ソケットで話す。プレースホルダー、CA のバンドル、ファイルの形のプレースホルダーは `/run` の下に用意する（[ADR 4](adr/0004-images.md)）。
 - **towa-build**：ビルド用のマシン（Firecracker、Docker 入り）を作り、その中で Dockerfile を `docker build` して `docker export` し、tar を API で取り込んで Image にする。Docker のキャッシュは Project ごとの Volume に置く。
@@ -97,7 +100,9 @@ towa を構成する部品は次のとおりである。
 
 ノードとのプロトコルとゲストとのプロトコルは、どちらも自己記述の形式（protobuf など）で別のクレートに定義し、接続の最初に版と capability を交換する。
 誤りには種類を持たせる（「すでに動いている」「容量がない」「イメージがない」を区別する）。
-スナップショットから戻したマシンは古い towa-guest-agent を抱え続けるので、版のずれは普通の状態として扱う。
+スナップショットから戻したマシンは古い towa-guest-agent を抱え続けるので、ゲストとの版のずれは普通の状態として扱う。
+towa-api と towa-node は、最初のリリースまで同じ版の組み合わせだけを認め、違えば接続を断る（2026-12-22 に決定。照合はまだ作っていない）。
+一台の構成では両方を同時に更新でき、機能ごとに古いノードへの対応を作って試験する手間に見合わないためである。
 towa-guest-agent はテナントが置き換えられる場所で動くので、ゲストが報告する版や状態をセキュリティの判断に使わない。
 
 差し替えの境界は、towa-api の中のトレイトではなく、ノードのプロトコルに置く。
@@ -226,8 +231,10 @@ gVisor のファイルシステムのスナップショットも、作った run
 towa は sandstorm のような自動の追い出しを持たないので、ノードが running のマシンで埋まると、そこで眠っているマシンを戻せなくなる。
 
 - 復元の受け付けを制御し、一度に戻す数を絞る（sandstorm は絞らずにノードを長時間メモリ不足にした。ADR 0009）。
-- suspended のマシンを戻すためのメモリをどう確保するか（予約するか、戻すときに別のノードを選べるようにするか）は未決事項とする。
-- dm-thin の pool の空きを監視し、閾値を下回ったら新しい作成と suspend を断る（[ADR 1](adr/0001-disk-model.md)）。
+- suspended のマシンを戻すためのメモリは予約しない。空きがなければ復元を待たせ、待っていることをイベントで知らせる（2026-12-22 に決定）。
+- vCPU は、ノードの設定の倍率まで超過して割り当ててよい。メモリの超過は認めない（2026-12-22 に決定）。
+- 今の towa-api は stopped と suspended のマシンの vCPU とメモリも数えるので、数え方を改める（[容量の数え方の案](design/capacity.md)）。
+- dm-thin の pool の空きを監視し、閾値を下回ったら新しい作成と suspend を断る（[ADR 1](adr/0001-disk-model.md)）。まだ実装していない。
 
 ## 段階
 
@@ -342,7 +349,21 @@ towa-broker と towa-mcp を先に作り、その上に、マシンの中のエ�
 
 - GitHub 以外の device flow の相手（2026-12-11 に後に回した）。OAuth App に `scope` と追加のパラメーター（`audience` など）を足し、`verification_uri_complete` を利用者に渡す。client secret を要する相手（Google）は、運用者が秘密を預ける仕組みと合わせて考える。
 - assertion を受けたサービスが、マシンの egress の Principal を引ける API（使い手のサービスが決まるまで後に回す。スコープの届く範囲と返す内容は、その使い手に合わせて決める。2026-12-11 に決めた）。
-- 上位層の最初のアプリとして、SSH の入口を別リポジトリで作る（当面は進めない）。
+- 上位層のアプリとして、SSH の入口を別リポジトリで作る（当面は進めない）。
+
+#### 次に進める順
+
+段階 2 までの機能には、まだ使い手の上位アプリがない。
+段階 3 で資源を広げる前に、実際に使って API の過不足を確かめる（2026-12-22 に決定）。
+
+1. **容量と pool**：容量の数え方を改め、thin pool の空きを監視する（[容量の数え方の案](design/capacity.md)）。
+2. **薄い上位アプリ**：別リポジトリで、依頼を一つ最後まで処理するものを作る。マシンは作業場所（リポジトリや用件）ごとに一台とし、複数のセッションで使い回す。同時に使うときの衝突は上位アプリが防ぐ。
+3. **ログインの移動**：内蔵の GitHub のログイン（2g）を外の broker に移す（[ADR 6](adr/0006-machine-authority-and-broker.md#改訂の記録)）。それまで、内蔵のログインと外の broker 向けの API には機能を足さない。
+4. **段階 3**：上位アプリで要ると分かったものから作る。
+
+このあいだのノードの置き場所は、一台のホストか、すべての部品を載せた一台の EC2 とする。
+ノードをまたぐ mTLS、接続の向き、Kubernetes への対応は、towa-api とノードを別のホストに置くときまで進めない。
+Project の中のサービス名（[案 A](design/services.md)、[案 B](design/services-kanata.md)）は保留し、試験用の DB は、データを入れた Image から各マシンに持たせる形を先に試す。
 
 ### 段階 3：資源を広げる
 
@@ -369,15 +390,15 @@ towa-broker と towa-mcp を先に作り、その上に、マシンの中のエ�
 
 段階 4 で作るもの：
 
-- 配置（指紋、容量、隔離の強さと同居させる相手の制約）。suspended のマシンを戻すためのメモリの確保。
-- ノードの登録と障害の判定。towa-api の中の一か所に閉じ込め、後から k8s の Node の状態を判定の材料に使えるようにする。
+- 配置（指紋、容量、隔離の強さと同居させる相手の制約）。
+- ノードの登録と障害の判定。NAT の内側にノードを置くなら、ノードの側から towa-api につなぐ形にする。towa-api の中の一か所に閉じ込め、後から k8s の Node の状態を判定の材料に使えるようにする。
 - データプレーンの入口の振り分け（ノードの宛先の解決、ノードごとの TLS の証明書、外に公開するポート）。
 - Image を OCI のアーティファクトとしてレジストリに書き出し、ノードが取り込むこと。その Image を持つノードを配置の条件にすること。
 - ノードをまたいだ restore を、二台のノードで確かめる PoC。
 
 後から k8s に寄せられるように、段階 1 から次を守る。
 
-- towa-node を DaemonSet でも動かせる形にする。ホストの init を前提にせず、設定は towa-api から受け取る。VM を towa-node の子にしない（[ADR 3](adr/0003-state-and-operations.md)）ので、Pod を入れ替えても VM は止まらない。
+- towa-node を DaemonSet でも動かせる形にする。ホストの init を前提にせず、設定は towa-api から受け取る。VM を towa-node の子にしない（[ADR 3](adr/0003-state-and-operations.md)）ので、Pod を入れ替えても VM は止まらない見込みである。これはマシンの cgroup を Pod の外に置くなどの条件つきで、まだ確かめていない（[Kubernetes の案](design/kubernetes.md#poc-の合格の条件)）。
 - storage backend の interface を、外から渡されたブロックデバイスでも実装できる形にする（[ADR 1](adr/0001-disk-model.md)）。
 
 ## 未決事項
@@ -388,7 +409,6 @@ towa-broker と towa-mcp を先に作り、その上に、マシンの中のエ�
 - Git over SSH の代わり。任意の OCI イメージには、chloe の専用の rootfs にあった `/etc/gitconfig`（`git@github.com:` を `https://github.com/` に書き換え、`$GH_TOKEN` を使う helper）がない。towa-guest-agent が `/run` の設定（`GIT_CONFIG_GLOBAL` など）で補うか、上位層か Image の責務にするか。
 - suspend のイメージのメモリのファイルを暗号化するか。
 - ノードの VMM や runsc を上げるときの、suspended のマシンの扱い。
-- suspended のマシンを戻すためのメモリの確保の方法。
 - 上位層のリポジトリの切り方（SSH の入口、Slack、Web を一つにするか分けるか）。
 
 ## 今は扱わないこと

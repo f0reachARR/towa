@@ -37,7 +37,8 @@ Firecracker の microVM と gVisor のサンドボックスを、API で貸し�
 ## コードの決まり
 
 - **固定の文字列は enum にする**：誤りの種類、scope、イベントの種類、状態などは、towa-api の `crate::str_enum!`（src/names.rs）で作る。SQL にも `.as_str()` で束縛し、リテラルを書かない。
-- **capability は const**：開いた集合（Hello の capability など）は、proto の crate の const にする。新しい機能をノードや agent に足すときは capability を足し、古い版のノードや agent を相手にしたときの振る舞いを決めて試験する。
+- **capability は const**：開いた集合（Hello の capability など）は、proto の crate の const にする。新しい機能を agent に足すときは capability を足し、古い版の agent を相手にしたときの振る舞いを決めて試験する（suspend から戻したマシンに古い agent が残るため）。
+- **ノードと towa-api は同じ版だけ**：最初のリリースまで、版の違う組み合わせには対応しない（2026-12-22 に決定）。版の照合はまだないので、照合を作るまでは、ノードの新しい機能にも capability を足す。照合ができたら、版のずれのための capability と試験は足さない。ランタイムや設定で変わる能力の capability は残す。
 - **DB の移行**：towa-api の `MIGRATIONS`（src/db.rs）に追記する。既存の移行は書き換えない。
 - **ノードの store**：`SCHEMA_VERSION`（towa-node/src/store.rs）は、気軽に上げない。store に移行の仕組みはなく、版が違うと開くときに誤りになるので、上げると既存のノードが起動しなくなる。表や列は、古い store でも動く形（`CREATE TABLE IF NOT EXISTS` など）で足す。
 - **コードのコメントとコミットのメッセージは英語**、docs/ の文書は日本語で書く。
