@@ -164,6 +164,95 @@ async fn a_start_that_fails_lets_the_next_run() {
         .await;
 }
 
+#[tokio::test]
+async fn a_passing_error_does_not_lose_a_place() {
+    let mut h = Harness::with_config(no_resync()).await;
+    h.import("img").await;
+    run(&mut h, "a", 1, 2).await;
+    run(&mut h, "b", 1, 2).await;
+    queue(&mut h, "large", 1, 4).await;
+    // Held up by something else: the small one does not wait for it.
+    h.runtime.set_unseen("large", true);
+    h.put(sized("large", 2, DesiredState::Running, 4))
+        .await
+        .unwrap();
+    h.wait_machine("large", "failing", |m| {
+        m.error
+            .as_ref()
+            .is_some_and(|e| e.kind() == ErrorKind::Internal)
+    })
+    .await;
+    h.put(sized("b", 2, DesiredState::Stopped, 2))
+        .await
+        .unwrap();
+    run(&mut h, "small", 1, 1).await;
+    queue(&mut h, "medium", 1, 2).await;
+    // Back in its place, before the one that asked later.
+    h.runtime.set_unseen("large", false);
+    h.wait_machine("large", "waiting again", waits).await;
+    h.put(sized("a", 2, DesiredState::Stopped, 2))
+        .await
+        .unwrap();
+    h.wait_machine("a", "stopped", |m| reconciled(m, 2, Phase::Stopped))
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(waits(machine(&h.state().await, "medium").unwrap()));
+    h.put(sized("small", 2, DesiredState::Stopped, 1))
+        .await
+        .unwrap();
+    let m = h
+        .wait_machine("large", "running", |m| reconciled(m, 2, Phase::Running))
+        .await;
+    assert_eq!(m.error, None);
+}
+
+#[tokio::test]
+async fn memory_is_not_given_twice_even_to_a_machine_out_of_sight() {
+    let mut c = no_resync();
+    c.capacity.memory_bytes = 1024 << 20;
+    c.max_backoff = Duration::from_millis(100);
+    let mut h = Harness::with_config(c).await;
+    h.import("img").await;
+    let mut big = spec("big", 1, DesiredState::Running);
+    big.resources.as_mut().unwrap().memory_bytes = 1024 << 20;
+    h.put(big).await.unwrap();
+    h.wait_machine("big", "running", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    // A new towa-node cannot tell whether it runs.
+    h.runtime.set_unseen("big", true);
+    h.restart().await;
+    queue(&mut h, "next", 1, 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(waits(machine(&h.state().await, "next").unwrap()));
+    h.runtime.set_unseen("big", false);
+    h.wait_machine("big", "seen", |m| reconciled(m, 1, Phase::Running))
+        .await;
+    assert!(waits(machine(&h.state().await, "next").unwrap()));
+}
+
+#[tokio::test]
+async fn an_import_begun_before_a_restart_is_refused_on_low_storage() {
+    let mut h = Harness::with_config(config()).await;
+    let held = h.images.hold().await;
+    h.start_op("import", import_op("img", "docker.io/library/x:1"))
+        .await
+        .unwrap();
+    h.wait_for("running", |s| {
+        op(s, "import").is_some_and(|o| o.state() == OperationState::Running)
+    })
+    .await;
+    h.images.set_free_percent(5);
+    h.restart().await;
+    drop(held);
+    let s = h
+        .wait_for("refused", |s| {
+            op(s, "import").is_some_and(|o| o.error.is_some())
+        })
+        .await;
+    let e = op(&s, "import").unwrap().error.clone().unwrap();
+    assert_eq!(e.kind(), ErrorKind::NoCapacity);
+}
+
 fn accepting(s: &NodeState) -> Option<bool> {
     let st: StorageStatus = s.node.as_ref()?.storage?;
     Some(st.accepting)
@@ -245,7 +334,12 @@ async fn low_storage_takes_nothing_new_but_lets_machines_go() {
         .unwrap();
     h.wait_machine("sleeps", "restored", |m| reconciled(m, 3, Phase::Running))
         .await;
-    h.put(spec("stopped", 3, DesiredState::Deleted))
+    h.put(spec("stopped", 3, DesiredState::Running))
+        .await
+        .unwrap();
+    h.wait_machine("stopped", "started", |m| reconciled(m, 3, Phase::Running))
+        .await;
+    h.put(spec("stopped", 4, DesiredState::Deleted))
         .await
         .unwrap();
     h.wait_machine("stopped", "deleted", |m| m.phase() == Phase::Deleted)

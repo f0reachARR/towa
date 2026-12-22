@@ -118,8 +118,12 @@ impl Node {
                 run.recheck = Duration::from_millis(200);
             }
             if !matches!(outcome, Ok(Step::Waiting(condition::Reason::RoomPending))) {
-                // Something else holds it up, or nothing does: it does not hold up the others.
-                self.leave_queue(id);
+                let still_to_run = record.spec.desired() == DesiredState::Running
+                    && match &outcome {
+                        Ok(step) => matches!(step, Step::Waiting(_)),
+                        Err(f) => !f.permanent,
+                    };
+                self.step_aside(id, still_to_run);
             }
             let wait = match outcome {
                 Ok(step @ (Step::Done | Step::Recheck)) => {
@@ -189,6 +193,8 @@ impl Node {
         self.update_status(id, |s| {
             if reason == condition::Reason::RoomPending {
                 s.error = Some(waiting_for_room());
+            } else if s.error == Some(waiting_for_room()) {
+                s.error = None;
             }
             set_condition(s, COND_RECONCILING, true, reason, "");
         });
@@ -241,6 +247,8 @@ impl Node {
         let mut observed = rt.observe(id).await?;
         seen.running = observed == Observed::Running;
         self.update_status(id, |s| s.phase = phase_of(observed) as i32);
+        // Left by a step whose end was not seen: the phase tells now.
+        self.release(id);
         for _ in 0..MAX_ACTIONS {
             let decided = match self.decide(&rt, record, observed).await {
                 Ok(d) => d,
@@ -256,9 +264,9 @@ impl Node {
             if self.state().committing.values().any(|m| m == id) {
                 return Ok(Step::Waiting(condition::Reason::Committing));
             }
-            if !matches!(action, Action::Create) {
-                self.inner.egress_checked.lock().unwrap().remove(id);
-                self.inner.clock_checked.lock().unwrap().remove(id);
+            // A suspend may be refused, and then the machine runs on as it was checked.
+            if !matches!(action, Action::Create | Action::Suspend) {
+                self.forget_checks(id);
             }
             seen.acted = true;
             let result = match action {
@@ -276,7 +284,13 @@ impl Node {
                     };
                     self.start_machine(&rt, record, net).await
                 }
-                Action::Suspend => self.suspend(&rt, id).await,
+                Action::Suspend => {
+                    let r = self.suspend(&rt, id).await;
+                    if !matches!(&r, Err(f) if f.detail.kind() == ErrorKind::NoCapacity) {
+                        self.forget_checks(id);
+                    }
+                    r
+                }
                 Action::Restore => match self.restore(&rt, record).await {
                     Ok(Some(waiting)) => return Ok(waiting),
                     Ok(None) => Ok(()),
@@ -298,9 +312,9 @@ impl Node {
             if let Ok(o) = after {
                 observed = o;
                 self.update_status(id, |s| s.phase = phase_of(observed) as i32);
+                // The reservation ends once the phase shows what it was for.
+                self.release(id);
             }
-            // The reservation ends once the phase shows what it was for.
-            self.release(id);
             result?;
             after?;
         }
@@ -388,14 +402,20 @@ impl Node {
                 "the guest agent cannot be restored (too old): stop and start the machine to update it",
             ));
         }
-        self.check_storage().await?;
         let _turn = self
             .inner
             .suspends
             .acquire()
             .await
             .map_err(|_| Failure::retry(ErrorKind::Internal, "the node is shutting down"))?;
+        self.check_storage().await?;
         rt.suspend(id).await
+    }
+
+    /// What was checked of the machine's run is to be checked again.
+    fn forget_checks(&self, id: &str) {
+        self.inner.egress_checked.lock().unwrap().remove(id);
+        self.inner.clock_checked.lock().unwrap().remove(id);
     }
 
     /// Restores a suspended machine, or by its restore policy boots it from its disk when its
@@ -411,16 +431,17 @@ impl Node {
             // Observed stopped next: started from its disk.
             return Ok(None);
         }
+        let net = match self.reserve_and_attach(spec).await? {
+            Attached::Ready(net) => net,
+            Attached::Pending(why) => return Ok(Some(Step::Waiting(why))),
+        };
+        // The turn after the room: it holds its place in the queue while others restore.
         let _turn = self
             .inner
             .restores
             .acquire()
             .await
             .map_err(|_| Failure::retry(ErrorKind::Internal, "the node is shutting down"))?;
-        let net = match self.reserve_and_attach(spec).await? {
-            Attached::Ready(net) => net,
-            Attached::Pending(why) => return Ok(Some(Step::Waiting(why))),
-        };
         if let Err(f) = rt.restore(spec, net.as_ref()).await {
             self.restore_failed(rt, record, &f).await;
             return Err(f);

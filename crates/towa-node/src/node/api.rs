@@ -478,7 +478,9 @@ fn check_change(st: &State, r: &MachineRecord, spec: &MachineSpec) -> Result<(),
     // Not while suspended either: the image holds the old resources until the
     // declaration to stop it has discarded it.
     let stopped = r.spec.desired() == DesiredState::Stopped
-        && matches!(phase, Phase::Stopped | Phase::Absent);
+        && matches!(phase, Phase::Stopped | Phase::Absent)
+        // Nor while an earlier declaration's start is in progress, with what that one said.
+        && !matches!(st.reserved.get(&spec.id), Some(super::Reservation::Start(_)));
     for (field, same) in [
         ("resources", r.spec.resources == spec.resources),
         ("network", r.spec.network == spec.network),

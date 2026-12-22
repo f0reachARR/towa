@@ -12,6 +12,23 @@ use super::status::allocated;
 use super::{Node, Reservation, State, err};
 use crate::runtime::Failure;
 
+/// A machine in the queue.
+pub(super) struct Waiting {
+    id: String,
+    /// False while something else than room holds it up: it keeps its place, and the others
+    /// do not wait for it.
+    ready: bool,
+}
+
+impl Waiting {
+    fn new(id: &str) -> Self {
+        Waiting {
+            id: id.to_owned(),
+            ready: true,
+        }
+    }
+}
+
 /// What a machine waiting for room says (its status's error). Always the same text: towa-api
 /// tells every change of it as an event.
 pub(super) fn waiting_for_room() -> ErrorDetail {
@@ -33,20 +50,29 @@ impl Node {
                 "the machine is larger than the node",
             ));
         }
-        {
+        let waited = {
             let mut st = self.state();
+            // One left by a step whose end was not seen: not counted against itself.
+            st.reserved.remove(&spec.id);
+            match st.waiting.iter_mut().find(|w| w.id == spec.id) {
+                Some(w) => w.ready = true,
+                None => st.waiting.push(Waiting::new(&spec.id)),
+            }
             let used = allocated(&st);
-            let first = st.waiting.first().is_none_or(|w| *w == spec.id);
+            let first = st.waiting.iter().find(|w| w.ready);
             let fits = used.vcpus.saturating_add(res.vcpus) <= cap.vcpus
                 && used.memory_bytes.saturating_add(res.memory_bytes) <= cap.memory_bytes;
-            if !(first && fits) {
-                if !st.waiting.contains(&spec.id) {
-                    st.waiting.push(spec.id.clone());
-                }
+            if first.is_none_or(|w| w.id != spec.id) || !fits {
                 return Ok(false);
             }
-            st.waiting.retain(|w| *w != spec.id);
+            st.waiting.retain(|w| w.id != spec.id);
             st.reserved.insert(spec.id.clone(), Reservation::Start(res));
+            st.statuses
+                .get(&spec.id)
+                .is_some_and(|s| s.error == Some(waiting_for_room()))
+        };
+        if waited {
+            self.update_status(&spec.id, |s| s.error = None);
         }
         // There may be room for the next one too.
         self.wake_first_waiting();
@@ -67,13 +93,29 @@ impl Node {
         }
     }
 
-    /// The machine no longer waits for room (it is to stop, it was deleted, or something else
-    /// holds it up): the next one is first.
+    /// After a step of the machine that did not end waiting for room. One still to run that
+    /// was held up by something else (its egress configuration, an error that may pass) keeps
+    /// its place, but the others do not wait for it until it asks again. Any other leaves.
+    pub(super) fn step_aside(&self, id: &str, still_to_run: bool) {
+        if !still_to_run {
+            return self.leave_queue(id);
+        }
+        let aside = match self.state().waiting.iter_mut().find(|w| w.id == id) {
+            Some(w) => std::mem::replace(&mut w.ready, false),
+            None => false,
+        };
+        if aside {
+            self.wake_first_waiting();
+        }
+    }
+
+    /// The machine no longer waits for room (it is to stop, it was deleted, it runs, or it was
+    /// given up on): the next one is first.
     pub(super) fn leave_queue(&self, id: &str) {
         let left = {
             let mut st = self.state();
             let n = st.waiting.len();
-            st.waiting.retain(|w| w != id);
+            st.waiting.retain(|w| w.id != id);
             st.waiting.len() != n
         };
         if left {
@@ -91,14 +133,18 @@ impl Node {
             .get(id)
             .is_some_and(|r| !r.deleted && r.spec.desired() == DesiredState::Running);
         if coming_back {
-            st.waiting.retain(|w| w != id);
-            st.waiting.insert(0, id.to_owned());
+            st.waiting.retain(|w| w.id != id);
+            st.waiting.insert(0, Waiting::new(id));
         }
         !coming_back
     }
 
     pub(super) fn wake_first_waiting(&self) {
-        let Some(id) = self.state().waiting.first().cloned() else {
+        let first = {
+            let st = self.state();
+            st.waiting.iter().find(|w| w.ready).map(|w| w.id.clone())
+        };
+        let Some(id) = first else {
             return;
         };
         if let Some(n) = self.inner.wakers.lock().unwrap().get(&id) {

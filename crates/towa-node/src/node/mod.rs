@@ -183,7 +183,7 @@ struct State {
     /// Room taken by a create or start in progress.
     reserved: HashMap<String, Reservation>,
     /// Machines waiting for vCPUs and memory to run in, in the order they asked (see `room`).
-    waiting: Vec<String>,
+    waiting: Vec<room::Waiting>,
     /// The storage's use as last reported.
     storage: Option<StorageStatus>,
     /// Unfinished DeleteImage operations per image: the last one to fail puts the image back
@@ -286,6 +286,51 @@ fn images_in_progress(
     (importing, committing, deleting)
 }
 
+/// The machines as they are found when towa-node starts, and the room kept for those that could
+/// not be looked at.
+async fn look_at(
+    records: &[MachineRecord],
+    runtimes: &HashMap<String, Arc<dyn Runtime>>,
+) -> (HashMap<String, MachineStatus>, HashMap<String, Reservation>) {
+    let mut statuses = HashMap::new();
+    let mut reserved = HashMap::new();
+    for r in records {
+        let phase = if r.deleted {
+            Phase::Deleted
+        } else {
+            match runtimes.get(&r.spec.runtime_class) {
+                Some(rt) => match rt.observe(r.id()).await {
+                    Ok(o) => phase_of(o),
+                    Err(_) => {
+                        // It may run: its room is no other's until it is looked at.
+                        if r.spec.desired() == towa_node_proto::v1::DesiredState::Running {
+                            let res = r.spec.resources.unwrap_or_default();
+                            reserved.insert(r.id().to_owned(), Reservation::Start(res));
+                        }
+                        Phase::Absent
+                    }
+                },
+                None => Phase::Absent,
+            }
+        };
+        statuses.insert(
+            r.id().to_owned(),
+            MachineStatus {
+                id: r.id().to_owned(),
+                generation: r.generation(),
+                // Nothing is known to be reconciled until it is looked at again.
+                observed_generation: if r.deleted { r.generation() } else { 0 },
+                phase: phase as i32,
+                conditions: vec![],
+                error: None,
+                last_restore: None,
+                running_execs: 0,
+            },
+        );
+    }
+    (statuses, reserved)
+}
+
 impl Node {
     /// Opens the node on `store` (shared with its egress, if it has one), adopts what exists
     /// and starts reconciling.
@@ -299,35 +344,7 @@ impl Node {
         let (node_id, records, images, unfinished, revision) = load(&mut shared.lock())?;
         let runtimes: HashMap<_, _> = runtimes.into_iter().map(|r| (r.class().name, r)).collect();
 
-        let mut statuses = HashMap::new();
-        for r in &records {
-            let phase = if r.deleted {
-                Phase::Deleted
-            } else {
-                match runtimes.get(&r.spec.runtime_class) {
-                    Some(rt) => rt
-                        .observe(r.id())
-                        .await
-                        .map(phase_of)
-                        .unwrap_or(Phase::Absent),
-                    None => Phase::Absent,
-                }
-            };
-            statuses.insert(
-                r.id().to_owned(),
-                MachineStatus {
-                    id: r.id().to_owned(),
-                    generation: r.generation(),
-                    // Nothing is known to be reconciled until it is looked at again.
-                    observed_generation: if r.deleted { r.generation() } else { 0 },
-                    phase: phase as i32,
-                    conditions: vec![],
-                    error: None,
-                    last_restore: None,
-                    running_execs: 0,
-                },
-            );
-        }
+        let (statuses, reserved) = look_at(&records, &runtimes).await;
         let (importing, committing, deleting) = images_in_progress(&unfinished);
         let found_running = statuses
             .values()
@@ -355,7 +372,7 @@ impl Node {
                     images,
                     importing,
                     committing,
-                    reserved: HashMap::new(),
+                    reserved,
                     waiting: Vec::new(),
                     storage: None,
                     deleting,

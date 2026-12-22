@@ -113,8 +113,9 @@ impl Images {
     /// until the guard goes: suspends at once, of any runtime class, do not count the same free
     /// space twice. (What one has written so far counts twice then: refused, it is tried again.)
     pub fn hold_room(&self, bytes: u64) -> Result<Room> {
-        let (dev, free) = free_bytes(&self.dir)?;
+        // The lock first: room let go after the free space was read would count as free twice.
         let mut held = HELD.lock().unwrap();
+        let (dev, free) = free_bytes(&self.dir)?;
         let others = held.get(&dev).copied().unwrap_or(0);
         let want = bytes + 256 * 1024 * 1024;
         if free.saturating_sub(others) < want {

@@ -28,6 +28,8 @@ pub struct FakeRuntime {
     machines: Mutex<HashMap<String, Observed>>,
     /// Fail the next `start` calls with this.
     fail_start: Mutex<Vec<Failure>>,
+    /// Machines that cannot be observed.
+    unseen: Mutex<std::collections::HashSet<String>>,
     /// The spec of the last start of each machine.
     started_with: Mutex<HashMap<String, MachineSpec>>,
     starts: std::sync::atomic::AtomicUsize,
@@ -178,6 +180,16 @@ impl FakeRuntime {
             .unwrap()
             .get(id)
             .unwrap_or(&Observed::Absent)
+    }
+
+    /// The machine cannot be observed while `unseen`.
+    pub fn set_unseen(&self, id: &str, unseen: bool) {
+        let mut u = self.unseen.lock().unwrap();
+        if unseen {
+            u.insert(id.into());
+        } else {
+            u.remove(id);
+        }
     }
 
     pub fn fail_next_start(&self, failure: Failure) {
@@ -400,6 +412,12 @@ impl Runtime for FakeRuntime {
     }
 
     async fn observe(&self, id: &str) -> Result<Observed> {
+        if self.unseen.lock().unwrap().contains(id) {
+            return Err(Failure::retry(
+                ErrorKind::Internal,
+                "it cannot be looked at",
+            ));
+        }
         Ok(self.observed(id))
     }
 

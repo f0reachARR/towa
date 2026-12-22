@@ -385,7 +385,8 @@ async fn egress_settings(
 
 /// The vCPUs running machines may have between them: what the node reports as its capacity.
 fn vcpus_for_machines(c: &CapacityConfig) -> u32 {
-    (f64::from(c.vcpus) * c.vcpu_ratio) as u32
+    // 100 * 1.15 is a hair under 115 in floating point.
+    (f64::from(c.vcpus) * c.vcpu_ratio + 1e-6) as u32
 }
 
 fn node_config(cfg: &Config, egress: Option<node::EgressSettings>) -> node::Config {
@@ -429,5 +430,26 @@ async fn serve(cfg: &Config, node: &Node, keys: Vec<ed25519_dalek::VerifyingKey>
         r = data => if let Err(e) = r { fail(format!("data plane: {e}")) },
         _ = term.recv() => tracing::info!("stopping; the machines keep running"),
         _ = tokio::signal::ctrl_c() => tracing::info!("stopping; the machines keep running"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ratio_multiplies_vcpus_whole() {
+        let of = |vcpus, vcpu_ratio| {
+            vcpus_for_machines(&CapacityConfig {
+                vcpus,
+                vcpu_ratio,
+                memory_mib: 1,
+                disk_gib: 1,
+                machines: 1,
+            })
+        };
+        assert_eq!(of(8, 1.0), 8);
+        assert_eq!(of(100, 1.15), 115);
+        assert_eq!(of(3, 1.5), 4);
     }
 }
