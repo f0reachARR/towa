@@ -8,6 +8,7 @@ mod common;
 use common::stack::*;
 use reqwest::Method;
 use serde_json::{Value, json};
+use sqlx::Row;
 
 async fn make(api: &TestApi, s: &Setup, key: &str, desired: &str) -> (u16, Value) {
     let (st, v) = api
@@ -192,6 +193,31 @@ async fn a_node_low_on_storage_is_told_and_takes_no_new_machine() {
             (409, &json!("NO_CAPACITY")),
             "{name}: {v}"
         );
+
+        // A node that went back to a version that does not tell: what is kept is not trusted.
+        let hello: String = sqlx::query("SELECT hello FROM nodes")
+            .fetch_one(&api.db.pool)
+            .await
+            .unwrap()
+            .get(0);
+        let set_hello = |h: String| {
+            let db = api.db.clone();
+            async move {
+                sqlx::query("UPDATE nodes SET hello = $1")
+                    .bind(h)
+                    .execute(&db.pool)
+                    .await
+                    .unwrap();
+            }
+        };
+        let mut older: Value = serde_json::from_str(&hello).unwrap();
+        older["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|c| c != towa_node_proto::capability::NODE_STORAGE);
+        set_hello(older.to_string()).await;
+        assert_eq!(make(&api, &s, "older", "stopped").await.0, 201, "{name}");
+        set_hello(hello).await;
 
         // Fuller still: kept, not told again.
         node.images.set_free_percent(3);

@@ -173,7 +173,7 @@ pub async fn suspend_idle(db: &Db) -> anyhow::Result<usize> {
         }
         // Its node would refuse, and it would run on as one that is to be suspended, which
         // nobody can connect to.
-        if !storage_accepting(r.get::<Option<String>, _>(6).as_deref()) {
+        if !storage_accepting(&hello, r.get::<Option<String>, _>(6).as_deref()) {
             tracing::debug!(machine = %id, "idle, but its node's storage is almost full");
             continue;
         }

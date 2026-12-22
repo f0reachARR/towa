@@ -284,13 +284,7 @@ impl Node {
                     };
                     self.start_machine(&rt, record, net).await
                 }
-                Action::Suspend => {
-                    let r = self.suspend(&rt, id).await;
-                    if !matches!(&r, Err(f) if f.detail.kind() == ErrorKind::NoCapacity) {
-                        self.forget_checks(id);
-                    }
-                    r
-                }
+                Action::Suspend => self.suspend(&rt, id).await,
                 Action::Restore => match self.restore(&rt, record).await {
                     Ok(Some(waiting)) => return Ok(waiting),
                     Ok(None) => Ok(()),
@@ -409,7 +403,12 @@ impl Node {
             .await
             .map_err(|_| Failure::retry(ErrorKind::Internal, "the node is shutting down"))?;
         self.check_storage().await?;
-        rt.suspend(id).await
+        let r = rt.suspend(id).await;
+        // Refused for want of room, it was not touched.
+        if !matches!(&r, Err(f) if f.detail.kind() == ErrorKind::NoCapacity) {
+            self.forget_checks(id);
+        }
+        r
     }
 
     /// What was checked of the machine's run is to be checked again.
@@ -595,6 +594,8 @@ impl Node {
         let rt = self.inner.runtimes.get(&record.spec.runtime_class)?;
         let o = rt.observe(record.id()).await.ok()?;
         self.update_status(record.id(), |s| s.phase = phase_of(o) as i32);
+        // Left by a step whose end was not seen, of a machine given up on.
+        self.release(record.id());
         Some(o)
     }
 

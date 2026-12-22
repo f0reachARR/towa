@@ -93,6 +93,10 @@ pub mod capability {
     /// included), which hold it off idle suspend (an implicit Lease, ADR 3). A node without it
     /// leaves the field 0: towa-api ignores the field then and suspends as before.
     pub const MACHINE_EXECS: &str = "machine.execs";
+    /// The node: NodeStatus.storage tells how full its storage is and whether it takes new work.
+    /// From a node without it towa-api ignores what it may have kept, and places machines as
+    /// before.
+    pub const NODE_STORAGE: &str = "node.storage";
 }
 
 /// The longest hostname (one DNS label).

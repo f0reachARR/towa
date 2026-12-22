@@ -28,6 +28,7 @@ impl Node {
                 capability::IMAGE_USER,
                 capability::MACHINE_HOSTNAME,
                 capability::MACHINE_EXECS,
+                capability::NODE_STORAGE,
                 capability::DATA_EXEC_TTY,
                 capability::DATA_FILES,
                 capability::DATA_EXEC_LIST,

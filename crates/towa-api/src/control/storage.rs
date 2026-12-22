@@ -3,11 +3,13 @@
 
 use serde_json::{Value, json};
 use sqlx::Row;
+use towa_node_proto::capability::NODE_STORAGE;
 use towa_node_proto::v1::StorageStatus;
 
 use super::{View, Woke};
 use crate::db::Db;
 use crate::events::{Actor, EventKind, emit};
+use crate::hello::Hello;
 
 fn storage_json(s: &StorageStatus) -> Value {
     json!({
@@ -18,9 +20,14 @@ fn storage_json(s: &StorageStatus) -> Value {
     })
 }
 
-/// Whether a node with this `nodes.storage` takes new work. One that says nothing of its
-/// storage does.
-pub(crate) fn accepting(storage: Option<&str>) -> bool {
+/// Whether a node takes new work, by its hello and `nodes.storage`. One that says nothing of its
+/// storage does; and what is kept of one that no longer tells (it went back to a version
+/// without the capability) is not trusted.
+pub(crate) fn accepting(hello: &Hello, storage: Option<&str>) -> bool {
+    !hello.has_cap(NODE_STORAGE) || kept_accepting(storage)
+}
+
+fn kept_accepting(storage: Option<&str>) -> bool {
     storage
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .is_none_or(|v| v["accepting"] != false)
@@ -52,7 +59,7 @@ pub(super) async fn sync(db: &Db, node: &str, view: &View, woke: &mut Woke) -> a
             .execute(&mut *tx)
             .await?
             .rows_affected();
-    let (before, after) = (accepting(was.as_deref()), reported.accepting);
+    let (before, after) = (kept_accepting(was.as_deref()), reported.accepting);
     let told = n == 1 && before != after;
     if told {
         let kind = if after {

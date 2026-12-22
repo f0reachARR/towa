@@ -367,7 +367,7 @@ async fn place(
         .fetch_one(&mut **tx)
         .await?;
     let hello = Hello::parse(row.get::<Option<String>, _>(0).as_deref());
-    if !crate::control::storage_accepting(row.get::<Option<String>, _>(1).as_deref()) {
+    if !crate::control::storage_accepting(&hello, row.get::<Option<String>, _>(1).as_deref()) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             Kind::NoCapacity,
