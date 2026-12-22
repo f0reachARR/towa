@@ -61,6 +61,8 @@ jobs:
           CARGO_INCREMENTAL: "0"
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: |
+          # tonic's build scripts call protoc, and include google/protobuf.
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends protobuf-compiler libprotobuf-dev
           rustup toolchain install
           ${{ matrix.run }}
 
