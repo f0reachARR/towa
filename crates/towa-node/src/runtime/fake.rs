@@ -544,9 +544,20 @@ pub struct FakeImages {
     gate: Arc<tokio::sync::Mutex<()>>,
     /// The next deletion fails (a busy device, say).
     fail_delete: std::sync::atomic::AtomicBool,
+    /// How full the storage says it is.
+    storage: Mutex<Option<super::StorageUse>>,
 }
 
 impl FakeImages {
+    /// The storage has `free` percent of its data free from now on.
+    pub fn set_free_percent(&self, free: u64) {
+        *self.storage.lock().unwrap() = Some(super::StorageUse {
+            data: (100 - free, 100),
+            metadata: (0, 100),
+            writable: true,
+        });
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -616,5 +627,9 @@ impl ImageBackend for FakeImages {
         }
         self.images.lock().unwrap().remove(&image.id);
         Ok(())
+    }
+
+    async fn storage_use(&self) -> Result<Option<super::StorageUse>> {
+        Ok(*self.storage.lock().unwrap())
     }
 }

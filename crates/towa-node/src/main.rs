@@ -85,6 +85,10 @@ fn default_link_prefix() -> String {
 #[serde(deny_unknown_fields)]
 struct CapacityConfig {
     vcpus: u32,
+    /// Running machines may have this many times `vcpus` between them (at least 1): their
+    /// vCPUs then share the node's. Memory is never given out twice.
+    #[serde(default = "default_vcpu_ratio")]
+    vcpu_ratio: f64,
     memory_mib: u64,
     disk_gib: u64,
     machines: u32,
@@ -95,6 +99,17 @@ struct CapacityConfig {
 struct ThinConfig {
     /// The device-mapper name of the thin pool, made by the operator.
     pool: String,
+    /// New machines, images and suspends are refused while less than this much of the pool's
+    /// data or metadata is free: a full pool stops every machine's writes.
+    #[serde(default = "default_min_free_percent")]
+    min_free_percent: u32,
+}
+
+fn default_vcpu_ratio() -> f64 {
+    1.0
+}
+fn default_min_free_percent() -> u32 {
+    10
 }
 
 #[derive(Deserialize)]
@@ -234,6 +249,12 @@ fn read_config() -> Config {
     if !cfg.listen.ip().is_loopback() {
         fail("listen must be a loopback address until the node protocol has mTLS");
     }
+    if !(1.0..=64.0).contains(&cfg.capacity.vcpu_ratio) {
+        fail("capacity.vcpu_ratio: from 1 to 64");
+    }
+    if cfg.thin.min_free_percent > 90 {
+        fail("thin.min_free_percent: from 0 to 90");
+    }
     cfg
 }
 
@@ -362,11 +383,16 @@ async fn egress_settings(
     }
 }
 
+/// The vCPUs running machines may have between them: what the node reports as its capacity.
+fn vcpus_for_machines(c: &CapacityConfig) -> u32 {
+    (f64::from(c.vcpus) * c.vcpu_ratio) as u32
+}
+
 fn node_config(cfg: &Config, egress: Option<node::EgressSettings>) -> node::Config {
     node::Config {
         egress,
         capacity: Capacity {
-            vcpus: cfg.capacity.vcpus,
+            vcpus: vcpus_for_machines(&cfg.capacity),
             memory_bytes: cfg.capacity.memory_mib * MIB,
             disk_bytes: cfg.capacity.disk_gib * 1024 * MIB,
             machines: cfg.capacity.machines,
@@ -375,6 +401,7 @@ fn node_config(cfg: &Config, egress: Option<node::EgressSettings>) -> node::Conf
             .data_endpoint
             .clone()
             .unwrap_or_else(|| format!("http://{}", cfg.data_listen)),
+        min_free_percent: cfg.thin.min_free_percent,
         ..node::Config::default()
     }
 }

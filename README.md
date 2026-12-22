@@ -82,7 +82,7 @@ data_public_keys = ["<towa-api keygen が表示した公開鍵>"]
 prefix = "towa"
 
 [capacity]
-vcpus = 8
+vcpus = 8          # 動いているマシンの vCPU の合計の上限。vcpu_ratio = 2.0 を足すと、2 倍まで割り当てる（既定は 1）
 memory_mib = 8192
 disk_gib = 16
 machines = 8

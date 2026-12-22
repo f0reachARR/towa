@@ -7,7 +7,9 @@
 //! marker (`suspended.json`) is there, written last by a suspend (by a rename) and removed by a
 //! restore before the machine runs again: the image only holds against the disk as it was.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -107,21 +109,52 @@ impl Images {
     }
 
     /// Fails unless the images' filesystem has `bytes` free and some more: a suspend that ran
-    /// out of room halfway would only have to undo itself.
-    pub fn check_room(&self, bytes: u64) -> Result<()> {
-        let free = free_bytes(&self.dir)?;
+    /// out of room halfway would only have to undo itself. The room is held for the suspend
+    /// until the guard goes: suspends at once, of any runtime class, do not count the same free
+    /// space twice. (What one has written so far counts twice then: refused, it is tried again.)
+    pub fn hold_room(&self, bytes: u64) -> Result<Room> {
+        let (dev, free) = free_bytes(&self.dir)?;
+        let mut held = HELD.lock().unwrap();
+        let others = held.get(&dev).copied().unwrap_or(0);
         let want = bytes + 256 * 1024 * 1024;
-        if free < want {
+        if free.saturating_sub(others) < want {
+            tracing::warn!(
+                free_mib = free >> 20,
+                held_mib = others >> 20,
+                needed_mib = want >> 20,
+                "no room for a suspended machine's image"
+            );
+            // No figures that change by themselves: towa-api tells every change of the text as
+            // an event.
             return Err(Failure::retry(
                 ErrorKind::NoCapacity,
                 format!(
-                    "not enough room for the image: {} MiB free, {} MiB needed",
-                    free >> 20,
+                    "not enough room on the node for the suspended machine's image: {} MiB needed",
                     want >> 20
                 ),
             ));
         }
-        Ok(())
+        *held.entry(dev).or_default() += bytes;
+        Ok(Room { dev, bytes })
+    }
+}
+
+/// Room held by the suspends in progress, by filesystem.
+static HELD: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+/// Room on a filesystem held for a suspend ([`Images::hold_room`]).
+#[must_use = "the room is held only while this lives"]
+#[derive(Debug)]
+pub struct Room {
+    dev: u64,
+    bytes: u64,
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        if let Some(n) = HELD.lock().unwrap().get_mut(&self.dev) {
+            *n = n.saturating_sub(self.bytes);
+        }
     }
 }
 
@@ -131,7 +164,12 @@ fn sync_dir(dir: &Path) -> Result<()> {
         .map_err(|e| internal(format!("syncing {}: {e}", dir.display())))
 }
 
-fn free_bytes(path: &Path) -> Result<u64> {
+/// The filesystem `path` is on, and its free bytes.
+fn free_bytes(path: &Path) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = std::fs::metadata(path)
+        .map_err(|e| internal(format!("{}: {e}", path.display())))?
+        .dev();
     let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("no NUL in paths");
     // SAFETY: statvfs fills the struct; the path is NUL-terminated.
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -142,7 +180,7 @@ fn free_bytes(path: &Path) -> Result<u64> {
             std::io::Error::last_os_error()
         )));
     }
-    Ok(s.f_bavail as u64 * s.f_frsize as u64)
+    Ok((dev, s.f_bavail as u64 * s.f_frsize as u64))
 }
 
 /// What of the host a restore depends on: its kernel and its CPU's features. Hashed into the
@@ -208,6 +246,21 @@ mod tests {
         images.remove("m1").unwrap();
         images.remove("m1").unwrap();
         assert!(!images.of("m1").exists());
+    }
+
+    #[test]
+    fn room_held_for_one_suspend_is_not_another_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Images::new(dir.path().join("a")).unwrap();
+        let b = Images::new(dir.path().join("b")).unwrap();
+        // More than half of what is free: one fits, not two.
+        let (_, free) = free_bytes(dir.path()).unwrap();
+        let most = free / 10 * 6;
+        let held = a.hold_room(most).unwrap();
+        let e = b.hold_room(most).unwrap_err();
+        assert_eq!(e.detail.kind(), ErrorKind::NoCapacity);
+        drop(held);
+        drop(b.hold_room(most).unwrap());
     }
 
     #[test]

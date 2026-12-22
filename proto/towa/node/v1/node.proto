@@ -320,6 +320,18 @@ message NodeStatus {
   repeated Condition conditions = 1; // 例："StorageHealthy"、"Accepting"
   Capacity allocated = 2;
   EgressStatus egress = 3;
+  StorageStatus storage = 4;         // 分からなければない（この欄を知らないノードも同じ）。
+}
+
+// ノードのストレージの残り。割合が 1 ポイント以上変わったときと、accepting が変わったときに報告する。
+message StorageStatus {
+  uint32 data_used_percent = 1;      // 切り捨て。
+  uint32 metadata_used_percent = 2;  // 切り捨て。
+  bool writable = 3;                 // false なら、書き込みを受け付けない状態になっている。
+  // マシンの作成、Image の取り込みと commit、suspend を受けるか。残りがノードの設定の割合を
+  // 下回るか、書き込めないと false になり、これらを NO_CAPACITY か NODE_UNHEALTHY で断る。
+  // 起動、復元、停止、削除は断らない。
+  bool accepting = 4;
 }
 
 // ---- egress ----
@@ -404,6 +416,7 @@ enum ErrorKind {
   ERROR_KIND_STALE_GENERATION = 3;   // 受け付けたものより古い世代。
   ERROR_KIND_INVALID_SPEC = 4;       // 変えられないフィールドを変えた、値が範囲外など。
   ERROR_KIND_UNSUPPORTED = 5;        // 申告していない runtime class や capability。
+  // 足りない。MachineStatus.error なら、空くのを待っている（宣言を変えなければ、空きしだい続ける）。
   ERROR_KIND_NO_CAPACITY = 6;
   ERROR_KIND_IMAGE_NOT_FOUND = 7;
   reserved 8;

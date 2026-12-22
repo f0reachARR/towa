@@ -320,7 +320,7 @@ impl Runtime for Gvisor {
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(0);
-        self.images.check_room(limit)?;
+        let _room = self.images.hold_room(limit)?;
         let dir = self.images.make(id)?;
         let image = dir.join(IMAGE_NEW);
         let _ = std::fs::remove_dir_all(dir.join(IMAGE));

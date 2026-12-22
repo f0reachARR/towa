@@ -58,6 +58,8 @@ impl Node {
             .min(self.inner.config.max_backoff);
         if !w.is_zero() {
             self.refresh_phase(record).await;
+            // The others do not wait for it meanwhile: it asks for room again after the wait.
+            self.leave_queue(id);
             const WHY: &str =
                 "the machine's run ended soon after it started; starting it again after a wait";
             // A machine given up on keeps its Failed condition: it is only looked at.

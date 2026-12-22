@@ -221,9 +221,11 @@ OAuth App の宛先を `http://` にできるのは、`TOWA_LOGINS_ALLOW_HTTP=1`
 | `TOWA_GVISOR` | `1` | gVisor を使うか |
 | `TOWA_KERNEL` | `/opt/towa/guest/kernel/vmlinux` | ゲストのカーネル。起動のたびにボリュームに写す（jail が hard link するため） |
 | `TOWA_CAPACITY_VCPUS` | CPU の数 | ノードの容量 |
+| `TOWA_CAPACITY_VCPU_RATIO` | `1.0` | 動いているマシンの vCPU の合計を、`TOWA_CAPACITY_VCPUS` の何倍まで認めるか（1 から 64） |
 | `TOWA_CAPACITY_MEMORY_MIB` | メモリの半分 | ノードの容量 |
 | `TOWA_CAPACITY_DISK_GIB` | `TOWA_POOL_SIZE_GIB` | ノードの容量 |
 | `TOWA_CAPACITY_MACHINES` | `16` | ノードの容量 |
+| `TOWA_POOL_MIN_FREE_PERCENT` | `10` | pool のデータかメタデータの残りがこの割合を下回ると、新しいマシン、Image、suspend を断る（0 から 90） |
 | `TOWA_UID_BASE` | `100000` | Firecracker の jailer の uid の始まり |
 | `TOWA_LINK_PREFIX` | `tw` | マシンのホスト側のリンクの名前の接頭辞 |
 | `TOWA_EGRESS` | `1` | kanata を動かし、egress を使えるようにする |

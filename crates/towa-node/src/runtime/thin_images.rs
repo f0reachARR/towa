@@ -22,7 +22,7 @@ use towa_node_proto::v1::{ErrorKind, Image, OciSource};
 
 use super::oci::ext4;
 use super::thin::{self, ThinPool};
-use super::{Failure, ImageBackend, Imported, Result};
+use super::{Failure, ImageBackend, Imported, Result, StorageUse};
 use crate::store::Content;
 
 /// An image, fetched.
@@ -302,6 +302,15 @@ impl ImageBackend for ThinImages {
 
     async fn delete(&self, image: &Image) -> Result<()> {
         self.remove(&thin::image_owner(&image.id)).await
+    }
+
+    async fn storage_use(&self) -> Result<Option<StorageUse>> {
+        let s = self.pool.status().await?;
+        Ok(Some(StorageUse {
+            data: (s.used_data_blocks, s.total_data_blocks),
+            metadata: (s.used_metadata_blocks, s.total_metadata_blocks),
+            writable: s.mode == thin::MODE_RW,
+        }))
     }
 }
 

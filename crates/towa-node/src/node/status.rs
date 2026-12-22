@@ -43,6 +43,7 @@ pub(super) fn node_status(st: &State, config: &Config) -> NodeStatus {
         conditions: vec![],
         allocated: Some(allocated(st)),
         egress: config.egress.as_ref().map(|e| e.egress.status()),
+        storage: st.storage,
     }
 }
 

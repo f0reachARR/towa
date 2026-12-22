@@ -11,6 +11,7 @@ use towa_node_proto::v1::{
     event,
 };
 
+use super::room::waiting_for_room;
 use super::run_watch::{RunWatch, Seen};
 use super::status::{allocated, set_condition};
 use super::{COND_RECONCILING, MAX_ACTIONS, Node, Reservation, internal, now, phase_of};
@@ -89,6 +90,7 @@ impl Node {
         loop {
             let read = self.state().machines.get(id).cloned();
             let Some(record) = read.filter(|r| !r.deleted) else {
+                self.leave_queue(id);
                 return;
             };
             let generation = record.generation();
@@ -114,6 +116,10 @@ impl Node {
                 // or started here): its end is not a death, and the new run is watched anew.
                 run.ended = None;
                 run.recheck = Duration::from_millis(200);
+            }
+            if !matches!(outcome, Ok(Step::Waiting(condition::Reason::RoomPending))) {
+                // Something else holds it up, or nothing does: it does not hold up the others.
+                self.leave_queue(id);
             }
             let wait = match outcome {
                 Ok(step @ (Step::Done | Step::Recheck)) => {
@@ -146,9 +152,7 @@ impl Node {
                     }
                 }
                 Ok(Step::Waiting(reason)) => {
-                    self.update_status(id, |s| {
-                        set_condition(s, COND_RECONCILING, true, reason, "");
-                    });
+                    self.waiting(id, reason);
                     self.inner.config.resync
                 }
                 Err(f) if f.permanent => {
@@ -167,16 +171,7 @@ impl Node {
                     self.inner.config.resync
                 }
                 Err(f) => {
-                    self.update_status(id, |s| {
-                        s.error = Some(f.detail.clone());
-                        set_condition(
-                            s,
-                            COND_RECONCILING,
-                            true,
-                            condition::Reason::Retrying,
-                            &f.detail.message,
-                        );
-                    });
+                    self.retrying(id, &f);
                     let w = backoff;
                     backoff = (backoff * 2).min(self.inner.config.max_backoff);
                     w
@@ -187,6 +182,30 @@ impl Node {
             self.wait_or_end(&record, wait, notify, &mut run, &seen)
                 .await;
         }
+    }
+
+    /// The step waits for something: the status says for what.
+    fn waiting(&self, id: &str, reason: condition::Reason) {
+        self.update_status(id, |s| {
+            if reason == condition::Reason::RoomPending {
+                s.error = Some(waiting_for_room());
+            }
+            set_condition(s, COND_RECONCILING, true, reason, "");
+        });
+    }
+
+    /// The step failed and is tried again: the status says why.
+    fn retrying(&self, id: &str, f: &Failure) {
+        self.update_status(id, |s| {
+            s.error = Some(f.detail.clone());
+            set_condition(
+                s,
+                COND_RECONCILING,
+                true,
+                condition::Reason::Retrying,
+                &f.detail.message,
+            );
+        });
     }
 
     /// The step reached the declaration: the status says so.
@@ -244,6 +263,7 @@ impl Node {
             seen.acted = true;
             let result = match action {
                 Action::Create => {
+                    self.check_storage().await?;
                     if let Some(waiting) = self.reserve_create(&record.spec)? {
                         return Ok(waiting);
                     }
@@ -252,9 +272,7 @@ impl Node {
                 Action::Start => {
                     let net = match self.reserve_and_attach(&record.spec).await? {
                         Attached::Ready(net) => net,
-                        Attached::EgressPending => {
-                            return Ok(Step::Waiting(condition::Reason::EgressPending));
-                        }
+                        Attached::Pending(why) => return Ok(Step::Waiting(why)),
                     };
                     self.start_machine(&rt, record, net).await
                 }
@@ -282,7 +300,7 @@ impl Node {
                 self.update_status(id, |s| s.phase = phase_of(observed) as i32);
             }
             // The reservation ends once the phase shows what it was for.
-            self.state().reserved.remove(id);
+            self.release(id);
             result?;
             after?;
         }
@@ -370,6 +388,7 @@ impl Node {
                 "the guest agent cannot be restored (too old): stop and start the machine to update it",
             ));
         }
+        self.check_storage().await?;
         let _turn = self
             .inner
             .suspends
@@ -400,9 +419,7 @@ impl Node {
             .map_err(|_| Failure::retry(ErrorKind::Internal, "the node is shutting down"))?;
         let net = match self.reserve_and_attach(spec).await? {
             Attached::Ready(net) => net,
-            Attached::EgressPending => {
-                return Ok(Some(Step::Waiting(condition::Reason::EgressPending)));
-            }
+            Attached::Pending(why) => return Ok(Some(Step::Waiting(why))),
         };
         if let Err(f) = rt.restore(spec, net.as_ref()).await {
             self.restore_failed(rt, record, &f).await;
@@ -610,44 +627,21 @@ impl Node {
         Ok(None)
     }
 
-    /// Reserves room to run the machine.
-    fn reserve_start(&self, spec: &MachineSpec) -> Result<(), Failure> {
-        let mut st = self.state();
-        let used = allocated(&st);
-        let cap = &self.inner.config.capacity;
-        let res = spec.resources.unwrap_or_default();
-        if used.vcpus + res.vcpus > cap.vcpus
-            || used.memory_bytes + res.memory_bytes > cap.memory_bytes
-        {
-            return Err(Failure::retry(
-                ErrorKind::NoCapacity,
-                "not enough vcpus or memory on the node",
-            ));
-        }
-        st.reserved.insert(spec.id.clone(), Reservation::Start(res));
-        Ok(())
-    }
-
-    /// Reserves room to run the machine and attaches its egress, if it has one. The reservation
-    /// is let go again unless the machine is ready to run.
+    /// Attaches the machine's egress, if it has one, and reserves room to run it. The egress
+    /// first: a machine waiting for its configuration does not hold up those that could run.
     async fn reserve_and_attach(&self, spec: &MachineSpec) -> Result<Attached, Failure> {
-        self.reserve_start(spec)?;
-        let id = &spec.id;
         let net = match self.egress_of(spec) {
             None => None,
-            Some(e) => match self.egress_attach(e, id).await {
-                Ok(Some(n)) => Some(n),
-                Ok(None) => {
-                    self.state().reserved.remove(id);
-                    return Ok(Attached::EgressPending);
-                }
-                Err(f) => {
-                    self.state().reserved.remove(id);
-                    return Err(f);
-                }
+            Some(e) => match self.egress_attach(e, &spec.id).await? {
+                Some(n) => Some(n),
+                None => return Ok(Attached::Pending(condition::Reason::EgressPending)),
             },
         };
-        Ok(Attached::Ready(net))
+        Ok(if self.reserve_start(spec)? {
+            Attached::Ready(net)
+        } else {
+            Attached::Pending(condition::Reason::RoomPending)
+        })
     }
 
     /// Turns the machine into a tombstone, unless a newer declaration came
@@ -720,8 +714,8 @@ enum Action {
 }
 
 /// A machine about to run: ready, with its egress if it has one, or waiting for the egress
-/// configuration to name it.
+/// configuration to name it, or for room.
 enum Attached {
     Ready(Option<crate::runtime::Net>),
-    EgressPending,
+    Pending(condition::Reason),
 }

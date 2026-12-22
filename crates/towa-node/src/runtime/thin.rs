@@ -52,10 +52,15 @@ pub struct PoolStatus {
     pub transaction_id: u64,
     pub used_data_blocks: u64,
     pub total_data_blocks: u64,
+    pub used_metadata_blocks: u64,
+    pub total_metadata_blocks: u64,
     /// "rw", or "ro" / "out_of_data_space" / "Fail" when the pool cannot
     /// take new work.
     pub mode: String,
 }
+
+/// The mode of a pool that takes new work.
+pub const MODE_RW: &str = "rw";
 
 fn parse_status(line: &str) -> Option<PoolStatus> {
     // <start> <len> thin-pool <transaction id> <meta used>/<total>
@@ -69,14 +74,22 @@ fn parse_status(line: &str) -> Option<PoolStatus> {
             transaction_id: 0,
             used_data_blocks: 0,
             total_data_blocks: 0,
+            used_metadata_blocks: 0,
+            total_metadata_blocks: 0,
             mode: "Fail".into(),
         });
     }
-    let (used, total) = f.get(5)?.split_once('/')?;
+    let of = |i: usize| -> Option<(u64, u64)> {
+        let (used, total) = f.get(i)?.split_once('/')?;
+        Some((used.parse().ok()?, total.parse().ok()?))
+    };
+    let (metadata, data) = (of(4)?, of(5)?);
     Some(PoolStatus {
         transaction_id: f.get(3)?.parse().ok()?,
-        used_data_blocks: used.parse().ok()?,
-        total_data_blocks: total.parse().ok()?,
+        used_data_blocks: data.0,
+        total_data_blocks: data.1,
+        used_metadata_blocks: metadata.0,
+        total_metadata_blocks: metadata.1,
         mode: f.get(7)?.to_string(),
     })
 }
@@ -136,7 +149,7 @@ impl ThinPool {
     /// Fails with NODE_UNHEALTHY when the pool cannot take new work.
     pub async fn check_health(&self) -> Result<()> {
         let s = self.status().await?;
-        if s.mode != "rw" {
+        if s.mode != MODE_RW {
             return Err(Failure::retry(
                 ErrorKind::NodeUnhealthy,
                 format!("thin pool {} is {}", self.pool, s.mode),
@@ -363,6 +376,8 @@ mod tests {
                 transaction_id: 7,
                 used_data_blocks: 33,
                 total_data_blocks: 16384,
+                used_metadata_blocks: 120,
+                total_metadata_blocks: 4096,
                 mode: "rw".into()
             }
         );

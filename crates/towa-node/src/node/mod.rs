@@ -9,8 +9,8 @@ use prost_types::Timestamp;
 use tokio::sync::{Notify, watch};
 use towa_node_proto::condition;
 use towa_node_proto::v1::{
-    Capacity, ErrorDetail, ErrorKind, Event, Image, MachineStatus, Operation, Phase, event,
-    operation_spec,
+    Capacity, ErrorDetail, ErrorKind, Event, Image, MachineStatus, Operation, Phase, StorageStatus,
+    event, operation_spec,
 };
 
 use crate::events::EventLog;
@@ -23,8 +23,10 @@ mod execs;
 mod guests;
 mod operations;
 mod reconcile;
+mod room;
 mod run_watch;
 mod status;
+mod storage;
 
 pub use crate::runtime::MIB;
 pub use execs::ExecStream;
@@ -68,6 +70,11 @@ pub struct Config {
     /// How often the execs of a machine with running execs are listed again (an exec that ends
     /// with nobody attached is seen only so; until then it holds the machine off idle suspend).
     pub exec_poll: Duration,
+    /// New machines, images and suspends are refused while less than this much of the storage
+    /// (its data or its metadata) is free (ADR 1).
+    pub min_free_percent: u32,
+    /// How often the storage's use is read (and before each of what it may refuse).
+    pub storage_poll: Duration,
 }
 
 /// The node's egress: kanata, and what a machine's start needs.
@@ -116,6 +123,8 @@ impl Default for Config {
             max_suspends: 2,
             max_restores: 4,
             exec_poll: Duration::from_secs(10),
+            min_free_percent: 10,
+            storage_poll: Duration::from_secs(30),
         }
     }
 }
@@ -173,6 +182,10 @@ struct State {
     committing: HashMap<String, String>,
     /// Room taken by a create or start in progress.
     reserved: HashMap<String, Reservation>,
+    /// Machines waiting for vCPUs and memory to run in, in the order they asked (see `room`).
+    waiting: Vec<String>,
+    /// The storage's use as last reported.
+    storage: Option<StorageStatus>,
     /// Unfinished DeleteImage operations per image: the last one to fail puts the image back
     /// to ready.
     deleting: HashMap<String, usize>,
@@ -343,6 +356,8 @@ impl Node {
                     importing,
                     committing,
                     reserved: HashMap::new(),
+                    waiting: Vec::new(),
+                    storage: None,
                     deleting,
                     progress: HashMap::new(),
                     guests: guests::Guests::default(),
@@ -373,6 +388,7 @@ impl Node {
         }
         node.spawn(node.clone().prune_operations());
         node.spawn(node.clone().watch_execs());
+        node.spawn(node.clone().watch_storage());
         for r in records.iter().filter(|r| !r.deleted) {
             node.spawn_reconciler(r.id());
         }
@@ -447,7 +463,8 @@ impl Node {
         if new.phase() != Phase::Running {
             st.found_running.remove(id);
         }
-        if old.phase() == Phase::Running && new.phase() != Phase::Running {
+        let left_running = old.phase() == Phase::Running && new.phase() != Phase::Running;
+        if left_running {
             self.inner.execs.lock().unwrap().left_running(id);
         } else if old.phase() != Phase::Running && new.phase() == Phase::Running {
             // A restore brings back the execs that ran.
@@ -458,6 +475,11 @@ impl Node {
             revision,
             object: Some(event::Object::Machine(new)),
         });
+        let freed = left_running && Self::left_running(&mut st, id);
+        drop(st);
+        if freed {
+            self.wake_first_waiting();
+        }
     }
 
     /// Removes finished operations older than `operation_memory` (and `operation_retention`)

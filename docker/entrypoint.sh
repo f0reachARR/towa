@@ -242,11 +242,13 @@ data_public_keys = [$(q "$(cat $V/keys/data.pub)")]
 prefix = $(q "$PREFIX")
 [capacity]
 vcpus = $vcpus
+vcpu_ratio = ${TOWA_CAPACITY_VCPU_RATIO:-1.0}
 memory_mib = $mem
 disk_gib = ${TOWA_CAPACITY_DISK_GIB:-$POOL_GIB}
 machines = ${TOWA_CAPACITY_MACHINES:-16}
 [thin]
 pool = $(q "$POOL")
+min_free_percent = ${TOWA_POOL_MIN_FREE_PERCENT:-10}
 EOF
     [ $FIRECRACKER = 0 ] || cat <<EOF
 [firecracker]

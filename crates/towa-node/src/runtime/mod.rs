@@ -278,4 +278,19 @@ pub trait ImageBackend: Send + Sync + 'static {
 
     /// Removes an image no machine uses any more. Idempotent.
     async fn delete(&self, image: &Image) -> Result<()>;
+
+    /// How full the storage that holds the images and the machines' disks is. None: the
+    /// backend cannot tell.
+    async fn storage_use(&self) -> Result<Option<StorageUse>> {
+        Ok(None)
+    }
+}
+
+/// How full a storage is: used and total, in units of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageUse {
+    pub data: (u64, u64),
+    pub metadata: (u64, u64),
+    /// Whether it takes writes.
+    pub writable: bool,
 }

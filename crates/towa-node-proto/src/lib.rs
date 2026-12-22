@@ -39,6 +39,8 @@ pub mod condition {
         ImagePending,
         /// An image is being committed from the machine's disk: it neither starts nor goes.
         Committing,
+        /// No vCPUs or memory are free to run the machine: it waits for its turn.
+        RoomPending,
     }
 
     impl Reason {
@@ -50,6 +52,7 @@ pub mod condition {
                 Reason::EgressPending => "EgressPending",
                 Reason::ImagePending => "ImagePending",
                 Reason::Committing => "Committing",
+                Reason::RoomPending => "RoomPending",
             }
         }
     }

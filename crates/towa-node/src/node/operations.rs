@@ -8,6 +8,7 @@ use towa_node_proto::v1::{
 };
 
 use super::{Node, State, err, internal, now};
+use crate::runtime::Failure;
 
 impl Node {
     pub fn start_operation(
@@ -184,17 +185,19 @@ impl Node {
         let Some(kind) = op.spec.as_ref().and_then(|s| s.kind.clone()) else {
             return;
         };
+        // One begun before a restart goes on: what it made so far is there already.
+        let begun = op.state() == OperationState::Running;
         op.state = OperationState::Running as i32;
         self.save_operation(op.clone(), None).await;
         match kind {
-            operation_spec::Kind::ImportImage(imp) => self.import_image(op, &imp).await,
-            operation_spec::Kind::CommitImage(c) => self.commit_image(op, &c).await,
+            operation_spec::Kind::ImportImage(imp) => self.import_image(op, &imp, begun).await,
+            operation_spec::Kind::CommitImage(c) => self.commit_image(op, &c, begun).await,
             operation_spec::Kind::DeleteImage(del) => self.delete_image(op, &del).await,
         }
     }
 
     /// Imports an image from its registry; the machines waiting for it go on.
-    async fn import_image(&self, mut op: Operation, imp: &ImportImage) {
+    async fn import_image(&self, mut op: Operation, imp: &ImportImage, begun: bool) {
         let Some(towa_node_proto::v1::import_image::Source::Oci(oci)) = &imp.source else {
             return;
         };
@@ -209,11 +212,13 @@ impl Node {
             });
             node.report_progress(&p);
         };
-        let result = self
-            .inner
-            .images
-            .import(&imp.image_id, oci, &progress)
-            .await;
+        let result = match self.room_for_image(begun).await {
+            Ok(()) => {
+                let images = &self.inner.images;
+                images.import(&imp.image_id, oci, &progress).await
+            }
+            Err(f) => Err(f),
+        };
         op.finished_at = Some(now());
         let change = match result {
             Ok(imported) => {
@@ -243,8 +248,16 @@ impl Node {
         self.wake_for_image(&imp.image_id, None);
     }
 
+    /// Fails while the storage takes no new image, unless the operation had begun.
+    async fn room_for_image(&self, begun: bool) -> Result<(), Failure> {
+        if begun {
+            return Ok(());
+        }
+        self.check_storage().await
+    }
+
     /// Makes an image of a stopped machine's disk.
-    async fn commit_image(&self, mut op: Operation, c: &CommitImage) {
+    async fn commit_image(&self, mut op: Operation, c: &CommitImage, begun: bool) {
         let (parent, class) = {
             let st = self.state();
             let record = st.machines.get(&c.machine_id);
@@ -260,7 +273,10 @@ impl Node {
                     .iter()
                     .any(|x| x == towa_node_proto::capability::CLASS_GUEST_BLOCKS)
             });
-        let result = self.inner.images.commit(&c.image_id, &c.machine_id).await;
+        let result = match self.room_for_image(begun).await {
+            Ok(()) => self.inner.images.commit(&c.image_id, &c.machine_id).await,
+            Err(f) => Err(f),
+        };
         op.finished_at = Some(now());
         let change = match result {
             Ok(made) => {

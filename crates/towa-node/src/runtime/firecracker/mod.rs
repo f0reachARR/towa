@@ -301,7 +301,7 @@ impl Runtime for Firecracker {
             serde_json::from_str(&api(&sock, "GET", "/machine-config", &json!({})).await?)
                 .map_err(|e| internal(format!("machine-config: {e}")))?;
         let memory_bytes = config["mem_size_mib"].as_u64().unwrap_or(0) * MIB;
-        self.images.check_room(memory_bytes)?;
+        let _room = self.images.hold_room(memory_bytes)?;
         let dir = self.images.make(id)?;
         // Diff only on top of the base this VM was restored from (a cold start removes it).
         let diff = self.cfg.snapshot_editor.is_some() && dir.join(MEMORY).exists();
