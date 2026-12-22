@@ -32,6 +32,8 @@ pub(crate) fn node_json(r: &sqlx::any::AnyRow) -> Value {
         // What the node last said of applying the egress configuration to kanata: the
         // version it has, the one kanata took, and why not, if it did not.
         "egress": r.get::<Option<String>, _>("egress_status").and_then(|h| serde_json::from_str::<Value>(&h).ok()),
+        // How full its storage is, and whether it takes new machines, images and suspends.
+        "storage": crate::api::json_col(r, "storage"),
         "denials": {"store": r.get::<String, _>("denials_store"), "after": r.get::<i64, _>("denials_after")},
     })
 }

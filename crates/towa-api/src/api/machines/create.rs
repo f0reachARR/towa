@@ -239,7 +239,16 @@ async fn prepare(
     if let Some(parent) = &parent {
         check_within(tx, parent, size, fields.as_ref()).await?;
     }
-    let (node, hello) = place(tx, &image_id, &class, egress, req.idle.is_some(), size).await?;
+    let (node, hello) = place(
+        tx,
+        &image_id,
+        &class,
+        egress,
+        req.idle.is_some(),
+        size,
+        req.want == Desired::Running,
+    )
+    .await?;
     Ok(Prepared {
         template: t,
         image: image_id,
@@ -325,7 +334,8 @@ async fn place(
     class: &str,
     egress: bool,
     idle: bool,
-    (vcpus, memory, disk): Size,
+    size: Size,
+    runs: bool,
 ) -> ApiResult<(String, Hello)> {
     let image =
         sqlx::query("SELECT state, node, size_bytes, guest_written FROM images WHERE id = $1")
@@ -339,7 +349,7 @@ async fn place(
             "the template's image is not ready",
         ));
     }
-    if disk < image.get::<i64, _>("size_bytes") {
+    if size.2 < image.get::<i64, _>("size_bytes") {
         return Err(ApiError::invalid(
             "resources.disk_bytes",
             "smaller than the image",
@@ -352,12 +362,18 @@ async fn place(
         .bind(&node)
         .execute(&mut **tx)
         .await?;
-    let hello: Option<String> = sqlx::query("SELECT hello FROM nodes WHERE id = $1")
+    let row = sqlx::query("SELECT hello, storage FROM nodes WHERE id = $1")
         .bind(&node)
         .fetch_one(&mut **tx)
-        .await?
-        .get(0);
-    let hello = Hello::parse(hello.as_deref());
+        .await?;
+    let hello = Hello::parse(row.get::<Option<String>, _>(0).as_deref());
+    if !crate::control::storage_accepting(row.get::<Option<String>, _>(1).as_deref()) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            Kind::NoCapacity,
+            "the node's storage is almost full",
+        ));
+    }
     if !hello.has_class(class) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -386,26 +402,44 @@ async fn place(
         )
         .with("field", "idle_suspend_secs"));
     }
-    // What the node holds for machines not yet forgotten, against what
-    // it said it has.
+    room(tx, &node, &hello, size, runs).await?;
+    Ok((node, hello))
+}
+
+/// Fails unless the node has room for a machine of `size`, made to run or not (`runs`), beside
+/// those it has. vCPUs and memory count for the machines that run or are to: a stopped or
+/// suspended one holds none, and waits on the node for room to run again
+/// (docs/design/capacity.md). Disks and machine slots count for every machine not yet forgotten.
+async fn room(
+    tx: &mut Tx<'_>,
+    node: &str,
+    hello: &Hello,
+    (vcpus, memory, disk): Size,
+    runs: bool,
+) -> ApiResult<()> {
     let used = sqlx::query(
         // CAST: PostgreSQL's SUM is NUMERIC, which Any cannot read.
-        "SELECT COUNT(*), CAST(COALESCE(SUM(vcpus), 0) AS BIGINT), CAST(COALESCE(SUM(memory_bytes), 0) AS BIGINT), \
+        "SELECT COUNT(*), \
+         CAST(COALESCE(SUM(CASE WHEN desired = $2 OR phase = $3 THEN vcpus ELSE 0 END), 0) AS BIGINT), \
+         CAST(COALESCE(SUM(CASE WHEN desired = $2 OR phase = $3 THEN memory_bytes ELSE 0 END), 0) AS BIGINT), \
          CAST(COALESCE(SUM(disk_bytes), 0) AS BIGINT) FROM machines WHERE node = $1 AND forgotten = 0",
     )
-    .bind(&node)
+    .bind(node)
+    .bind(Desired::Running.as_str())
+    .bind(Phase::Running.as_str())
     .fetch_one(&mut **tx)
     .await?;
     let cap = &hello.value()["capacity"];
-    let over = |i: usize, add: i64, key: &str| {
-        used.get::<i64, _>(i)
-            .checked_add(add)
+    let over = |used: i64, add: i64, key: &str| {
+        used.checked_add(add)
             .is_none_or(|n| n > cap[key].as_i64().unwrap_or(0))
     };
-    if over(0, 1, "machines")
-        || over(1, vcpus, "vcpus")
-        || over(2, memory, "memory_bytes")
-        || over(3, disk, "disk_bytes")
+    // One made stopped must fit the node by itself: it could never run otherwise.
+    let running = |i: usize| if runs { used.get::<i64, _>(i) } else { 0 };
+    if over(used.get(0), 1, "machines")
+        || over(running(1), vcpus, "vcpus")
+        || over(running(2), memory, "memory_bytes")
+        || over(used.get(3), disk, "disk_bytes")
     {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -413,7 +447,7 @@ async fn place(
             "the node has no room for this machine",
         ));
     }
-    Ok((node, hello))
+    Ok(())
 }
 
 /// The machine's own token, made now and held by towa-broker as a Credential bound to the

@@ -68,6 +68,7 @@ pub struct TestNode {
     pub addr: SocketAddr,
     /// The most machines it takes.
     pub machines: u32,
+    pub vcpus: u32,
     /// How long finished operations stay in its `GetState` (set before `up`).
     pub operation_retention: Duration,
     /// kanata in memory, when the node has egress.
@@ -102,6 +103,7 @@ impl TestNode {
             images: Arc::new(FakeImages::new()),
             addr,
             machines: 64,
+            vcpus: 64,
             operation_retention: Duration::from_secs(3600),
             kanata,
             refuse_egress: Default::default(),
@@ -122,12 +124,13 @@ impl TestNode {
             max_backoff: Duration::from_millis(200),
             data_endpoint: format!("http://{}", self.addr),
             capacity: towa_node_proto::v1::Capacity {
-                vcpus: 64,
+                vcpus: self.vcpus,
                 memory_bytes: 64 * 1024 * MIB as u64,
                 disk_bytes: 1024 * 1024 * MIB as u64,
                 machines: self.machines,
             },
             operation_retention: self.operation_retention,
+            storage_poll: Duration::from_millis(50),
             ..NodeConfig::default()
         };
         let (runtime, images, dir, addr, kanata) = (

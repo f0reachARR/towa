@@ -27,9 +27,11 @@ mod egress;
 mod images;
 mod lineage;
 mod machines;
+mod storage;
 
 pub use egress::grants_expired;
 pub use lineage::delete_orphans;
+pub(crate) use storage::accepting as storage_accepting;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -565,6 +567,7 @@ async fn step(
     let mut woke = Woke::default();
     let egress = egress::sync(db, node, client, view, gate, &mut woke).await;
     let r = async {
+        storage::sync(db, node, view, &mut woke).await?;
         machines::sync(db, node, client, view, &mut woke).await?;
         images::sync(db, node, client, view, &mut woke).await
     }

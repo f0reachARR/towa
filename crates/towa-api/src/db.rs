@@ -548,6 +548,11 @@ DELETE FROM counters WHERE id = 'events_pruned';
 CREATE INDEX grants_revoked ON grants (revoked_ms);
 CREATE INDEX grants_ended ON grants (expires_ms) WHERE ended = 1;
 "#,
+    // What the node last said of its storage (NodeStatus.storage; crate::control::storage). None
+    // from a node that says nothing of it.
+    r#"
+ALTER TABLE nodes ADD COLUMN storage TEXT;
+"#,
 ];
 
 /// The PostgreSQL advisory lock that migrations hold (any number of its own: "towa" in ASCII).

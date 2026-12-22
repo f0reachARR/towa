@@ -73,6 +73,10 @@ crate::str_enum! {
         NodeEgressDenied = "node.egress_denied",
         NodeMismatch = "node.mismatch",
         NodeRegistered = "node.registered",
+        /// Its storage is almost full or takes no writes: no new machines, images or suspends.
+        NodeStorageLow = "node.storage_low",
+        /// Its storage takes new work again.
+        NodeStorageRecovered = "node.storage_recovered",
         NodeUnknownMachine = "node.unknown_machine",
         /// An operator registered or changed an OAuth App to log in to (stage 2g).
         OauthAppChanged = "oauth_app.changed",

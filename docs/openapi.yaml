@@ -2623,6 +2623,8 @@ components:
       - node.egress_denied
       - node.mismatch
       - node.registered
+      - node.storage_low
+      - node.storage_recovered
       - node.unknown_machine
       - oauth_app.changed
       - oauth_app.deleted
@@ -2980,6 +2982,7 @@ components:
       - node_id
       - hello
       - egress
+      - storage
       - denials
       properties:
         id:
@@ -3000,6 +3003,10 @@ components:
         egress:
           anyOf:
           - $ref: '#/components/schemas/NodeEgressStatus'
+          - type: 'null'
+        storage:
+          anyOf:
+          - $ref: '#/components/schemas/NodeStorageStatus'
           - type: 'null'
         denials:
           $ref: '#/components/schemas/NodeDenialsCursor'
@@ -3059,6 +3066,27 @@ components:
               format: int64
             machines:
               type: integer
+    NodeStorageStatus:
+      type: object
+      description: ノードが最後に報告した、ストレージの残り。報告しないノードでは Node.storage が null。
+      required:
+      - data_used_percent
+      - metadata_used_percent
+      - writable
+      - accepting
+      properties:
+        data_used_percent:
+          type: integer
+          description: データの使用率（切り捨て）。
+        metadata_used_percent:
+          type: integer
+          description: メタデータの使用率（切り捨て）。
+        writable:
+          type: boolean
+          description: false なら、書き込みを受け付けない状態になっている。
+        accepting:
+          type: boolean
+          description: マシンの作成、Image の取り込みと commit、suspend を受けるか。起動、復元、停止、削除は false でも受ける。
     NodeEgressStatus:
       type: object
       description: ノードが最後に報告した、egress の設定を kanata に適用した様子。egress の機能を持たないノードでは Node.egress が null。
