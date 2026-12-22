@@ -16,7 +16,7 @@ towa 自身はエージェントの段取り（どのエージェントに何を
 - [egress の設定がマシンにどう効くか](design/egress-config.md)
 - [段階 0 の PoC の記録](design/poc/README.md)
 - [設計のレビューと判断（2026-12-22）](review/2026-12-22-design-review.md)
-- [ノードの容量の数え方（案）](design/capacity.md)
+- [ノードの容量の数え方](design/capacity.md)
 - [Kubernetes に載せる方法（案）](design/kubernetes.md)
 
 ## 責務の線引き
@@ -233,8 +233,8 @@ towa は sandstorm のような自動の追い出しを持たないので、ノ�
 - 復元の受け付けを制御し、一度に戻す数を絞る（sandstorm は絞らずにノードを長時間メモリ不足にした。ADR 0009）。
 - suspended のマシンを戻すためのメモリは予約しない。空きがなければ復元を待たせ、待っていることをイベントで知らせる（2026-12-22 に決定）。
 - vCPU は、ノードの設定の倍率まで超過して割り当ててよい。メモリの超過は認めない（2026-12-22 に決定）。
-- 今の towa-api は stopped と suspended のマシンの vCPU とメモリも数えるので、数え方を改める（[容量の数え方の案](design/capacity.md)）。
-- dm-thin の pool の空きを監視し、閾値を下回ったら新しい作成と suspend を断る（[ADR 1](adr/0001-disk-model.md)）。まだ実装していない。
+- vCPU とメモリは、動いているか、動かそうとしているマシンの分だけを数える。待っているマシンは頼まれた順に並べ、追い越しは認めない（[容量の数え方](design/capacity.md)）。
+- dm-thin の pool の空きを監視し、データかメタデータの残りが 10%（設定で変えられる）を下回ったら、新しい作成、Image の取り込みと commit、suspend を断る（[ADR 1](adr/0001-disk-model.md)）。
 
 ## 段階
 
@@ -356,14 +356,14 @@ towa-broker と towa-mcp を先に作り、その上に、マシンの中のエ�
 段階 2 までの機能には、まだ使い手の上位アプリがない。
 段階 3 で資源を広げる前に、実際に使って API の過不足を確かめる（2026-12-22 に決定）。
 
-1. **容量と pool**：容量の数え方を改め、thin pool の空きを監視する（[容量の数え方の案](design/capacity.md)）。
+1. **容量と pool**（実装済み）：容量の数え方を改め、thin pool の空きを監視する（[容量の数え方](design/capacity.md)）。
 2. **薄い上位アプリ**：別リポジトリで、依頼を一つ最後まで処理するものを作る。マシンは作業場所（リポジトリや用件）ごとに一台とし、複数のセッションで使い回す。同時に使うときの衝突は上位アプリが防ぐ。
 3. **ログインの移動**：内蔵の GitHub のログイン（2g）を外の broker に移す（[ADR 6](adr/0006-machine-authority-and-broker.md#改訂の記録)）。それまで、内蔵のログインと外の broker 向けの API には機能を足さない。
 4. **段階 3**：上位アプリで要ると分かったものから作る。
 
 このあいだのノードの置き場所は、一台のホストか、すべての部品を載せた一台の EC2 とする。
 ノードをまたぐ mTLS、接続の向きの変更、Kubernetes への対応は、towa-api とノードを別のホストに置くときまで進めない。
-kanata の `towa-1e` ブランチが公開されたら、towa の参照を git のコミットの指定に替え、段階 1a で挙げた CI を作る。
+towa-api は kanata-policy を `towa-1e` ブランチの git のコミットで参照する。CI は `.github/workflows/ci.yml` にあり、KVM の要る試験は含まない。
 Project の中のサービス名（[案 A](design/services.md)、[案 B](design/services-kanata.md)）は保留し、試験用の DB は、データを入れた Image から各マシンに持たせる形を先に試す。
 
 ### 段階 3：資源を広げる

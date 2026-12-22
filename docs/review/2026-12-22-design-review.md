@@ -11,7 +11,7 @@ b665e6e の設計とコードを、chloe、sandstorm、sandswap、過去の会�
 | 論点 | 決定 | 反映先 |
 | --- | --- | --- |
 | 半年ほどのノードの置き場所 | 一台のホストと AWS の EC2。EC2 では一台にすべてを置く | 計画の「次に進める順」 |
-| suspended のマシンの復元 | 保証しない。空きがなければ待たせて知らせる | 計画の「容量」、[容量の案](../design/capacity.md) |
+| suspended のマシンの復元 | 保証しない。空きがなければ待たせて知らせる | 計画の「容量」、[容量の数え方](../design/capacity.md) |
 | vCPU の割り当ての超過 | 倍率をノードの設定で決める。メモリの超過は認めない | 同上 |
 | 次に作るもの | 段階 3 より先に、薄い上位アプリを作る | 計画の「次に進める順」 |
 | ノードの故障 | マシンのディスクを失ってよい | 計画の段階 4（元の決定のまま） |
@@ -27,10 +27,10 @@ b665e6e の設計とコードを、chloe、sandstorm、sandswap、過去の会�
 
 | ID | 指摘 | 扱い |
 | --- | --- | --- |
-| R1 | towa-api が stopped と suspended のマシンの vCPU とメモリも数えるので、suspend しても新しいマシンを作れない（`crates/towa-api/src/api/machines/create.rs`） | 直す（[容量の案](../design/capacity.md)） |
-| R2 | thin pool の空きとメタデータを監視していない。ADR 1 の決定に反する（`crates/towa-node/src/runtime/thin.rs` の `check_health`） | 直す（同上） |
-| R3 | towa-api が、push していない kanata のブランチ `towa-1e` の crate をパスで参照する。ほかの環境ではビルドできない | 利用者が push したら、参照を替える |
-| R4 | 段階 1a の完了条件にある CI がない | R3 のあとに作る |
+| R1 | towa-api が stopped と suspended のマシンの vCPU とメモリも数えるので、suspend しても新しいマシンを作れない（`crates/towa-api/src/api/machines/create.rs`） | 直した（[容量の数え方](../design/capacity.md)） |
+| R2 | thin pool の空きとメタデータを監視していない。ADR 1 の決定に反する（`crates/towa-node/src/runtime/thin.rs` の `check_health`） | 直した（同上） |
+| R3 | towa-api が、push していない kanata のブランチ `towa-1e` の crate をパスで参照する。ほかの環境ではビルドできない | 直した（git のコミットの指定） |
+| R4 | 段階 1a の完了条件にある CI がない | 作った（`.github/workflows/ci.yml`）。kanata を読む鍵を登録するまで、Rust のジョブは通らない |
 | R5 | ノードの間で共通の assertion の鍵、ノードを確かめない broker（台帳の S18）、接続の向き（S52）は、ノードが複数になると問題になる | 向きは決めた。鍵と broker は、複数にする前に決める（[Kubernetes の案](../design/kubernetes.md#共通の前提)） |
 | R6 | 計画の「Pod を入れ替えても VM は止まらない」は確かめていない | PoC を条件にする（[Kubernetes の案](../design/kubernetes.md#poc-の合格の条件)） |
 | R7 | 計画は towa-node の側から登録すると書くが、実装は towa-api からつなぐ | 計画に今の向きと、替える時期を書いた |
@@ -38,7 +38,6 @@ b665e6e の設計とコードを、chloe、sandstorm、sandswap、過去の会�
 
 ## 決めていないこと
 
-- [容量の案](../design/capacity.md#決めること)の細部。
 - 版の照合に使う値。今の `node_version` は crate の版（`0.0.0`）で、ビルドの違いを区別できない。
 - 同じ版だけを認めるあいだ、ノードのプロトコルの `v1` で互換を壊してよいか。今は `scripts/proto-check.sh` の決まりを変えない。
 - ノードの側からつなぐときの、データプレーンの中継の形。

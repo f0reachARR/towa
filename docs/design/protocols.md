@@ -141,7 +141,7 @@ towa-guest-agent がマシンの中で `127.0.0.1`（断られたら `[::1]`）�
 | `STALE_GENERATION` | すでに受け付けたものより古い世代の宣言 |
 | `INVALID_SPEC` | 変えられないフィールドを変えた、値が範囲外など |
 | `UNSUPPORTED` | 申告していない runtime class や capability を使う宣言 |
-| `NO_CAPACITY` | メモリ、ディスク、アドレスが足りない |
+| `NO_CAPACITY` | メモリ、vCPU、ディスク、アドレスが足りない。`MachineStatus.error` にあるときは、空くのを待っている（[容量の数え方](capacity.md)） |
 | `IMAGE_NOT_FOUND` | ノードが持っていない Image（`DELETING` のものを含む） |
 | `NODE_UNHEALTHY` | ストレージが読み込み専用になっているなど、ノードが新しい仕事を受けられない |
 | `GUEST_UNREACHABLE` | ゲストが応答しない、ゲストとの接続が切れた（報告の `conditions` にも出す） |
