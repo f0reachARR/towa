@@ -84,7 +84,6 @@ async fn only_running_machines_hold_vcpus_and_memory() {
         let told = kinds(&api, &ids[0]).await;
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert_eq!(kinds(&api, &ids[0]).await, told, "{name}: told once");
-        // It counts: no new machine goes before it.
         let b = format!("/v1/machines/{}", ids[1]);
         api.patch(&b, json!({"desired_state": "stopped"})).await;
         api.wait("restored", &a, |v| observed(v, "running", 3))
@@ -96,11 +95,87 @@ async fn only_running_machines_hold_vcpus_and_memory() {
 }
 
 #[tokio::test]
-async fn a_node_low_on_storage_is_told_and_takes_no_new_machine() {
+async fn a_waiting_machine_and_one_still_running_hold_their_room() {
     for (name, db, _d) in common::dbs().await {
-        let node = TestNode::start().await;
+        let mut node = TestNode::start().await;
+        node.down().await;
+        node.vcpus = 2;
+        node.up().await;
         let mut api = TestApi::start(db).await;
         let s = api.setup(&node).await;
+        let machines = format!("/v1/projects/{}/machines", s.project);
+        let sized = |vcpus: u32, desired: &str| {
+            json!({"template": s.template, "desired_state": desired, "idle_suspend_secs": 60,
+                   "resources": {"vcpus": vcpus, "memory_bytes": 256 * MIB, "disk_bytes": 1024 * MIB}})
+        };
+        let create = |key: &'static str, body: Value| {
+            let (api, machines) = (&api, &machines);
+            async move {
+                let (st, v) = api
+                    .call(&api.token, Method::POST, machines, Some(key), Some(body))
+                    .await;
+                (st, v["id"].as_str().unwrap_or_default().to_owned())
+            }
+        };
+        // Larger than the node: it could never run, even if made stopped.
+        assert_eq!(create("huge", sized(3, "stopped")).await.0, 409, "{name}");
+
+        let (st, id) = create("big", sized(2, "running")).await;
+        assert_eq!(st, 201, "{name}");
+        let big = format!("/v1/machines/{id}");
+        api.wait("running", &big, |v| observed(v, "running", 1))
+            .await;
+        api.patch(&big, json!({"desired_state": "suspended"})).await;
+        api.wait("suspended", &big, |v| observed(v, "suspended", 2))
+            .await;
+        let (st, small_id) = create("small", sized(1, "running")).await;
+        assert_eq!(st, 201, "{name}");
+        let small = format!("/v1/machines/{small_id}");
+        api.wait("running", &small, |v| observed(v, "running", 1))
+            .await;
+        api.patch(&big, json!({"desired_state": "running"})).await;
+        api.wait("waiting for room", &big, |v| {
+            v["observed"]["error"]["kind"] == "NO_CAPACITY"
+        })
+        .await;
+        // One vCPU is free, but the waiting machine is before any new one.
+        assert_eq!(create("late", sized(1, "running")).await.0, 409, "{name}");
+
+        // It waited longer than its idle time: that starts when it runs.
+        sqlx::query("UPDATE machines SET active_ms = 1 WHERE id = $1")
+            .bind(&id)
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        api.patch(&small, json!({"desired_state": "stopped"})).await;
+        api.wait("restored", &big, |v| observed(v, "running", 3))
+            .await;
+        towa_api::control::suspend_idle(&api.db).await.unwrap();
+        assert_eq!(api.get(&big).await["desired_state"], "running", "{name}");
+
+        // One that is to stop holds its room while it still runs.
+        node.down().await;
+        api.patch(&big, json!({"desired_state": "stopped"})).await;
+        assert_eq!(create("early", sized(1, "running")).await.0, 409, "{name}");
+        node.up().await;
+        api.wait("stopped", &big, |v| observed(v, "stopped", 4))
+            .await;
+        assert_eq!(create("then", sized(1, "running")).await.0, 201, "{name}");
+        api.down().await;
+    }
+}
+
+#[tokio::test]
+async fn a_node_low_on_storage_is_told_and_takes_no_new_machine() {
+    for (name, db, _d) in common::dbs().await {
+        let mut node = TestNode::start().await;
+        let mut api = TestApi::start(db).await;
+        let s = api.setup(&node).await;
+        let (_, m) = make(&api, &s, "idle", "running").await;
+        let idle = format!("/v1/machines/{}", m["id"].as_str().unwrap());
+        api.patch(&idle, json!({"idle_suspend_secs": 60})).await;
+        api.wait("running", &idle, |v| observed(v, "running", 1))
+            .await;
         let path = format!("/v1/nodes/{}", s.node);
         // A node that says nothing of its storage, as an older one: taken as having room.
         assert_eq!(api.get(&path).await["storage"], Value::Null, "{name}");
@@ -122,10 +197,35 @@ async fn a_node_low_on_storage_is_told_and_takes_no_new_machine() {
         node.images.set_free_percent(3);
         api.wait("fuller", &path, |v| v["storage"]["data_used_percent"] == 97)
             .await;
+        // An idle machine runs on: its suspend would be refused.
+        sqlx::query("UPDATE machines SET active_ms = 1 WHERE idle_suspend_ms IS NOT NULL")
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        towa_api::control::suspend_idle(&api.db).await.unwrap();
+        assert_eq!(api.get(&idle).await["desired_state"], "running", "{name}");
+        // A node that started again and cannot tell yet: still low, and nothing is told.
+        node.down().await;
+        node.images.forget_storage();
+        node.up().await;
+        api.patch(&idle, json!({"restore_policy": "cold_boot"}))
+            .await;
+        api.wait("the node back", &idle, |v| observed(v, "running", 2))
+            .await;
+        assert_eq!(api.get(&path).await["storage"]["accepting"], false);
         node.images.set_free_percent(40);
         api.wait("room again", &path, |v| v["storage"]["accepting"] == true)
             .await;
         assert_eq!(make(&api, &s, "c", "stopped").await.0, 201, "{name}");
+        // (The node's restart may have counted as its start.)
+        sqlx::query("UPDATE machines SET active_ms = 1 WHERE idle_suspend_ms IS NOT NULL")
+            .execute(&api.db.pool)
+            .await
+            .unwrap();
+        api.wait("suspended for being idle", &idle, |v| {
+            v["desired_state"] == "suspended"
+        })
+        .await;
         let told: Vec<String> = kinds(&api, &s.node)
             .await
             .into_iter()

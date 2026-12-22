@@ -177,8 +177,11 @@ async fn observe(
     let old_error: Option<String> = m.row.get("error");
     // Only from what was read: of two loops on one machine (two towa-api), one writes and
     // tells.
+    // One that comes to run is active from then on: it may have waited for room longer than its
+    // idle time.
     let n = sqlx::query(
-        "UPDATE machines SET phase = $1, observed_generation = $2, error = $3, updated_ms = $4 \
+        "UPDATE machines SET phase = $1, observed_generation = $2, error = $3, updated_ms = $4, \
+         active_ms = CASE WHEN $1 = $9 AND phase <> $9 AND active_ms < $4 THEN $4 ELSE active_ms END \
          WHERE id = $5 AND phase = $6 AND observed_generation = $7 AND COALESCE(error, '') = $8",
     )
     .bind(o.phase)
@@ -189,6 +192,7 @@ async fn observe(
     .bind(m.row.get::<String, _>("phase"))
     .bind(m.row.get::<i64, _>("observed_generation"))
     .bind(old_error.as_deref().unwrap_or(""))
+    .bind(states::Phase::Running.as_str())
     .execute(&mut **tx)
     .await?
     .rows_affected();

@@ -549,6 +549,11 @@ pub struct FakeImages {
 }
 
 impl FakeImages {
+    /// The storage's use cannot be told from now on, as before it is first read.
+    pub fn forget_storage(&self) {
+        *self.storage.lock().unwrap() = None;
+    }
+
     /// The storage has `free` percent of its data free from now on.
     pub fn set_free_percent(&self, free: u64) {
         *self.storage.lock().unwrap() = Some(super::StorageUse {

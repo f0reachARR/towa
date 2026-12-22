@@ -152,7 +152,7 @@ pub async fn suspend_idle(db: &Db) -> anyhow::Result<usize> {
     let now = now_ms();
     let rows = sqlx::query(concat!(
         "SELECT machines.id, machines.project, machines.generation, machines.idle_suspend_ms, \
-         machines.runtime_class, nodes.hello FROM machines JOIN nodes ON nodes.id = machines.node WHERE ",
+         machines.runtime_class, nodes.hello, nodes.storage FROM machines JOIN nodes ON nodes.id = machines.node WHERE ",
         idle!()
     ))
     .bind(now)
@@ -169,6 +169,12 @@ pub async fn suspend_idle(db: &Db) -> anyhow::Result<usize> {
         let hello = crate::hello::Hello::parse(r.get::<Option<String>, _>(5).as_deref());
         if !hello.suspends(&r.get::<String, _>(4)) {
             tracing::debug!(machine = %id, "idle, but its node no longer suspends its class");
+            continue;
+        }
+        // Its node would refuse, and it would run on as one that is to be suspended, which
+        // nobody can connect to.
+        if !storage_accepting(r.get::<Option<String>, _>(6).as_deref()) {
+            tracing::debug!(machine = %id, "idle, but its node's storage is almost full");
             continue;
         }
         let mut tx = db.begin().await?;

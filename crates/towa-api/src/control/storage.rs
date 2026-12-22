@@ -19,7 +19,7 @@ fn storage_json(s: &StorageStatus) -> Value {
 }
 
 /// Whether a node with this `nodes.storage` takes new work. One that says nothing of its
-/// storage (an older version, or none reported yet) does.
+/// storage does.
 pub(crate) fn accepting(storage: Option<&str>) -> bool {
     storage
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
@@ -27,32 +27,32 @@ pub(crate) fn accepting(storage: Option<&str>) -> bool {
 }
 
 pub(super) async fn sync(db: &Db, node: &str, view: &View, woke: &mut Woke) -> anyhow::Result<()> {
-    let Some(reported) = &view.node else {
+    // None: it has not read it yet since it started, or cannot. What it said last holds: a pool
+    // that cannot be read has not recovered.
+    let Some(reported) = view.node.as_ref().and_then(|n| n.storage.as_ref()) else {
         return Ok(());
     };
-    let now = reported
-        .storage
-        .as_ref()
-        .map(|s| storage_json(s).to_string());
+    let data = storage_json(reported);
+    let now = data.to_string();
     let was: Option<String> = sqlx::query("SELECT storage FROM nodes WHERE id = $1")
         .bind(node)
         .fetch_one(&db.pool)
         .await?
         .get(0);
-    if now == was {
+    if was.as_ref() == Some(&now) {
         return Ok(());
     }
     let mut tx = db.begin().await?;
-    // Only from what was read: of two loops on one node, one writes and tells.
+    // Only from what was read: another writer's change is not overwritten unseen.
     let n =
         sqlx::query("UPDATE nodes SET storage = $1 WHERE id = $2 AND COALESCE(storage, '') = $3")
-            .bind(now.as_deref())
+            .bind(&now)
             .bind(node)
             .bind(was.as_deref().unwrap_or(""))
             .execute(&mut *tx)
             .await?
             .rows_affected();
-    let (before, after) = (accepting(was.as_deref()), accepting(now.as_deref()));
+    let (before, after) = (accepting(was.as_deref()), reported.accepting);
     let told = n == 1 && before != after;
     if told {
         let kind = if after {
@@ -60,7 +60,6 @@ pub(super) async fn sync(db: &Db, node: &str, view: &View, woke: &mut Woke) -> a
         } else {
             EventKind::NodeStorageLow
         };
-        let data = reported.storage.as_ref().map_or(json!({}), storage_json);
         emit(&mut tx, None, kind, node, data, &Actor::default()).await?;
     }
     tx.commit().await?;

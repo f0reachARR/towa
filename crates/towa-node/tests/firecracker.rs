@@ -1756,6 +1756,44 @@ async fn both_classes_share_a_node_and_an_image() {
     h.host.assert_no_leftovers("after deleting both");
 }
 
+/// The pool's real use is read and reported, and new work is refused by it: with all of the
+/// pool to be kept free, its own metadata is already too much.
+#[tokio::test]
+async fn the_pool_s_use_is_told_and_refuses_new_work() {
+    if !enabled() {
+        return;
+    }
+    let config = Config {
+        min_free_percent: 100,
+        ..fc_node_config()
+    };
+    let mut h = Fc::with_config(Host::new(), config).await;
+    let s = h
+        .wait_for("the storage's use", 20, |s| {
+            s.node.as_ref().is_some_and(|n| n.storage.is_some())
+        })
+        .await;
+    let told = s.node.unwrap().storage.unwrap();
+    assert!(told.writable && !told.accepting, "{told:?}");
+    assert!(told.data_used_percent < 5 && told.metadata_used_percent < 50);
+    let source = format!("file://{}", env("TOWA_FC_IMAGE").display());
+    h.client
+        .start_operation(StartOperationRequest {
+            id: "import".into(),
+            spec: Some(import_op("img", &source)),
+        })
+        .await
+        .unwrap();
+    let s = h
+        .wait_for("the import refused", 20, |s| {
+            op(s, "import").is_some_and(|o| o.error.is_some())
+        })
+        .await;
+    let e = op(&s, "import").unwrap().error.clone().unwrap();
+    assert_eq!(e.kind(), ErrorKind::NoCapacity, "{e:?}");
+    assert_eq!(h.host.used_blocks(), 0, "nothing was written");
+}
+
 /// Imports of the same content, by any image id, share one copy of its blocks and fetch it
 /// once, also when they run at once and across a restart; each image still has a disk of its
 /// own and is deleted alone. A source that cannot be named by its content is never shared.
